@@ -59,6 +59,7 @@ mod doctor_cmd;
 mod edge_ai_cmd;
 mod elf_addr;
 mod elf_inspect;
+mod elf_symbols;
 mod emulate_cmd;
 mod emulate_config;
 mod emulate_gc;
@@ -106,6 +107,13 @@ mod sink_discovery_cmd;
 mod source_map_cmd;
 mod startup_map_cmd;
 mod style;
+mod symbol_diff;
+mod symbol_elf;
+mod symbol_enrich;
+mod symbol_format;
+mod symbol_input;
+mod symbol_model;
+mod symbol_selection;
 mod taint_cmd;
 mod taint_cross_cmd;
 mod taint_query_cmd;
@@ -2121,6 +2129,8 @@ enum BootloaderCommand {
     },
 }
 
+// clap derives a flat variant for each subcommand; only one is constructed per invocation.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Subcommand)]
 enum InspectCommand {
     /// Inspect BMC flash layout, FIT metadata, and stored U-Boot environments.
@@ -2158,6 +2168,73 @@ enum InspectCommand {
         file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// List ELF symbols with their sizes in hex and decimal, and total the matched bytes.
+    Symbols {
+        /// ELF file to inspect; repeat with --diff to compare two files.
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Only include symbols whose names contain this text.
+        #[arg(long, conflicts_with_all = ["names", "names_file", "regex"])]
+        filter: Option<String>,
+        /// Include only these exact symbol names; repeat for more than one.
+        #[arg(long = "name", conflicts_with_all = ["filter", "names_file"])]
+        names: Vec<String>,
+        /// Read exact symbol names from a file, or `-` for stdin.
+        #[arg(long = "names-file", conflicts_with = "filter")]
+        names_file: Option<String>,
+        /// Include symbols whose names match this regular expression.
+        #[arg(long, conflicts_with = "filter")]
+        regex: Option<String>,
+        /// Drop symbols whose names contain any of these strings.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        #[arg(long = "min-size")]
+        /// Only include symbols with at least this many bytes (decimal, 0x hex, or KiB/MiB/GiB).
+        min_size: Option<String>,
+        #[arg(long = "max-size")]
+        /// Only include symbols with at most this many bytes, in the same units as --min-size.
+        max_size: Option<String>,
+        #[arg(long = "type")]
+        /// Only include this ELF symbol type: object, func, or any.
+        symbol_type: Option<String>,
+        #[arg(long)]
+        writable: bool,
+        #[arg(long = "in-ram")]
+        /// Restrict to writable RAM regions.
+        in_ram: bool,
+        #[arg(long = "in-flash")]
+        /// Restrict to flash-backed read-only and executable regions.
+        in_flash: bool,
+        #[arg(long, default_value = "address")]
+        sort: String,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long = "requested-order")]
+        requested_order: bool,
+        #[arg(long = "no-requested-order")]
+        no_requested_order: bool,
+        #[arg(long, default_value = "table")]
+        format: String,
+        #[arg(long = "no-color")]
+        no_color: bool,
+        #[arg(long, default_value_t = 0)]
+        /// Include up to N leading file bytes per symbol as hex; 0 disables (max 64).
+        preview: usize,
+        #[arg(long)]
+        demangle: bool,
+        #[arg(long)]
+        /// Prefer .dynsym over .symtab when both symbol tables exist.
+        dynsym: bool,
+        #[arg(long = "fail-on-missing")]
+        fail_on_missing: bool,
+        #[arg(long)]
+        diff: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        /// Terminal width used for table output.
+        width: Option<usize>,
     },
     Envelope {
         #[arg(long)]
@@ -3051,6 +3128,59 @@ fn run() -> DynResult<()> {
                 file,
                 json,
             } => inspect_cmd::run_layout(project.as_deref(), file.as_deref(), json),
+            InspectCommand::Symbols {
+                files,
+                filter,
+                names,
+                names_file,
+                regex,
+                exclude,
+                min_size,
+                max_size,
+                symbol_type,
+                writable,
+                in_ram,
+                in_flash,
+                sort,
+                reverse,
+                requested_order,
+                no_requested_order,
+                format,
+                no_color,
+                preview,
+                demangle,
+                dynsym,
+                fail_on_missing,
+                diff,
+                json,
+                width,
+            } => inspect_cmd::run_symbols(inspect_cmd::SymbolsArgs {
+                files: &files,
+                filter: filter.as_deref(),
+                names: &names,
+                names_file: names_file.as_deref(),
+                regex: regex.as_deref(),
+                exclude: &exclude,
+                min_size: min_size.as_deref(),
+                max_size: max_size.as_deref(),
+                symbol_type: symbol_type.as_deref(),
+                writable,
+                in_ram,
+                in_flash,
+                sort: &sort,
+                reverse,
+                requested_order,
+                no_requested_order,
+                format: &format,
+                no_color,
+                preview,
+                demangle,
+                dynsym,
+                fail_on_missing,
+                diff,
+                json,
+                width,
+            }),
             InspectCommand::Envelope {
                 file,
                 reference,

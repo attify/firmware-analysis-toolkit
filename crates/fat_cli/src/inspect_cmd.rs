@@ -196,6 +196,180 @@ pub fn run_layout(
     Ok(())
 }
 
+pub struct SymbolsArgs<'a> {
+    pub files: &'a [std::path::PathBuf],
+    pub filter: Option<&'a str>,
+    pub names: &'a [String],
+    pub names_file: Option<&'a str>,
+    pub regex: Option<&'a str>,
+    pub exclude: &'a [String],
+    pub min_size: Option<&'a str>,
+    pub max_size: Option<&'a str>,
+    pub symbol_type: Option<&'a str>,
+    pub writable: bool,
+    pub in_ram: bool,
+    pub in_flash: bool,
+    pub sort: &'a str,
+    pub reverse: bool,
+    pub requested_order: bool,
+    pub no_requested_order: bool,
+    pub format: &'a str,
+    pub no_color: bool,
+    pub preview: usize,
+    pub demangle: bool,
+    pub dynsym: bool,
+    pub fail_on_missing: bool,
+    pub diff: bool,
+    pub json: bool,
+    pub width: Option<usize>,
+}
+
+fn emit(text: &str) -> DynResult<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
+    use crate::symbol_model::SelectionInfo;
+    use std::io::IsTerminal;
+
+    if args.diff {
+        if args.files.len() != 2 {
+            return Err("--diff requires exactly two --file arguments".into());
+        }
+        let incompatible = [
+            ("--filter", args.filter.is_some()),
+            ("--name", !args.names.is_empty()),
+            ("--names-file", args.names_file.is_some()),
+            ("--regex", args.regex.is_some()),
+            ("--exclude", !args.exclude.is_empty()),
+            ("--min-size", args.min_size.is_some()),
+            ("--max-size", args.max_size.is_some()),
+            ("--type", args.symbol_type.is_some()),
+            ("--writable", args.writable),
+            ("--in-ram", args.in_ram),
+            ("--in-flash", args.in_flash),
+            ("--sort", args.sort != "address"),
+            ("--reverse", args.reverse),
+            ("--requested-order", args.requested_order),
+            ("--no-requested-order", args.no_requested_order),
+            ("--format", args.format != "table"),
+            ("--no-color", args.no_color),
+            ("--preview", args.preview != 0),
+            ("--demangle", args.demangle),
+            ("--fail-on-missing", args.fail_on_missing),
+            ("--width", args.width.is_some()),
+        ];
+        let rejected: Vec<&str> = incompatible
+            .iter()
+            .filter_map(|(flag, set)| set.then_some(*flag))
+            .collect();
+        if !rejected.is_empty() {
+            return Err(format!("--diff does not support: {}", rejected.join(", ")).into());
+        }
+        let a = crate::elf_symbols::inspect_symbols(&args.files[0], args.dynsym, 0)?;
+        let b = crate::elf_symbols::inspect_symbols(&args.files[1], args.dynsym, 0)?;
+        let report = crate::symbol_diff::diff(&a, &b);
+        if args.json {
+            emit(&format!("{}\n", serde_json::to_string_pretty(&report)?))?;
+        } else {
+            emit(&crate::symbol_diff::render(&report))?;
+        }
+        return Ok(());
+    }
+
+    if args.files.len() != 1 {
+        return Err("exactly one --file is required; use --diff to compare two files".into());
+    }
+    if args.preview > crate::symbol_elf::MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "--preview cannot exceed {} bytes",
+            crate::symbol_elf::MAX_PREVIEW_BYTES
+        )
+        .into());
+    }
+    let file = &args.files[0];
+    let full = match crate::elf_symbols::inspect_symbols(file, args.dynsym, args.preview) {
+        Ok(report) => report,
+        Err(error) => {
+            if error.to_string().contains("no symbol table") {
+                let hint =
+                    crate::symbol_input::stripped_elf_hint(crate::elf_symbols::has_dynsym(file));
+                return Err(format!("{error}. {hint}").into());
+            }
+            return Err(error);
+        }
+    };
+
+    let mut base = full;
+    if args.demangle {
+        crate::symbol_enrich::demangle(&mut base.symbols)?;
+    }
+
+    let names = match args.names_file {
+        Some(source) => crate::symbol_input::load_names(source)?,
+        None => args.names.to_vec(),
+    };
+    let parse_bound = |raw: Option<&str>| -> DynResult<Option<u64>> {
+        raw.map(crate::symbol_selection::parse_size)
+            .transpose()
+            .map_err(Into::into)
+    };
+    let symbol_type = match args.symbol_type {
+        Some(raw) => Some(crate::symbol_selection::parse_symbol_type(raw)?),
+        None => None,
+    };
+    let sort = crate::symbol_selection::parse_sort(args.sort)?;
+    let requested_order = args.requested_order
+        || (!args.no_requested_order && sort == "address" && !names.is_empty());
+    let selection = SelectionInfo {
+        names,
+        filter: args.filter.map(str::to_string),
+        regex: args.regex.map(str::to_string),
+        exclude: args.exclude.to_vec(),
+        min_size: parse_bound(args.min_size)?,
+        max_size: parse_bound(args.max_size)?,
+        symbol_type,
+        writable_only: args.writable || args.in_ram,
+        in_ram_only: args.in_ram,
+        in_flash_only: args.in_flash,
+        sort,
+        reverse: args.reverse,
+        requested_order,
+    };
+
+    let selected = crate::symbol_selection::select(&base, &selection);
+    if args.fail_on_missing && !selected.missing_names.is_empty() {
+        let messages: Vec<String> = selected
+            .missing_names
+            .iter()
+            .map(|name| crate::symbol_input::missing_name_message(name))
+            .collect();
+        return Err(messages.join("; ").into());
+    }
+    if args.json {
+        emit(&format!("{}\n", serde_json::to_string_pretty(&selected)?))?;
+    } else {
+        let format = crate::symbol_format::parse_format(args.format)?;
+        let color = !args.no_color && std::io::stdout().is_terminal();
+        let width = args.width.unwrap_or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(100)
+        });
+        emit(&crate::symbol_format::render(
+            &selected, format, color, width,
+        ))?;
+    }
+    Ok(())
+}
+
 pub fn run_envelope(file: &Path, reference: Option<&Path>, json: bool) -> DynResult<()> {
     envelope_cmd::run(file, reference, json)
 }
