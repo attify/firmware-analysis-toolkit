@@ -58,6 +58,10 @@ Presentation flags do not change analysis or JSON.
 Descriptions state concrete observations and applicability conditions directly.
 Avoid generic proof disclaimers such as "presence is not established"; use precise labels and fields to distinguish static accesses, constants, and profile matches.
 
+## ELF symbol inspection
+
+`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules.
+
 ## Decompilation
 
 `fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run. `--script` files are

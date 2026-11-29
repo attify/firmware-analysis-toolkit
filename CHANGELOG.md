@@ -8,6 +8,8 @@
   `inspect layout`, including custom table locations, optional MD5 validation,
   legacy tables, and separate file offsets and flash addresses.
 
+- `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, text/CSV/JSON output, and two-file symbol diffs.
+
 ## [2.1.0]
 
 See the [release notes](release-notes/v2.1.0.md) for installation and upgrade instructions.
