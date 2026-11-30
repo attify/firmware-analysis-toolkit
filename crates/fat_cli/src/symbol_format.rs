@@ -5,7 +5,9 @@
 //! CSV, or JSONL output. Borders and rule lines are drawn regardless of color.
 
 use crate::style::Palette;
-use crate::symbol_model::{SelectedSymbols, SymbolRow, SCHEMA_VERSION};
+use crate::symbol_model::{
+    group_digits, human_size, percent, SelectedSymbols, SymbolRow, SCHEMA_VERSION,
+};
 use serde_json::json;
 
 const HEADERS: [&str; 7] = [
@@ -18,7 +20,18 @@ const NAME_INDEX: usize = 6;
 const PREVIEW_INDEX: usize = 7;
 const MIN_CELL: usize = 4;
 const MAX_TERMS: usize = 8;
-const LEGEND: &str = "B = writable .bss, D = writable .data, r = read-only, T = code, U = undefined, A = absolute, C = common, ? = unknown";
+const LEGEND: [(&str, &str); 8] = [
+    ("B", "writable .bss"),
+    ("D", "writable .data"),
+    ("r", "read-only"),
+    ("T", "code"),
+    ("U", "undefined"),
+    ("A", "absolute"),
+    ("C", "common"),
+    ("?", "unknown"),
+];
+const SECTION_HEADERS: [&str; 4] = ["Section", "Symbols", "Bytes", "Share"];
+const SECTION_ALIGN: [bool; 4] = [false, true, true, true];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -76,7 +89,19 @@ fn render_table(
     if selected.symbols.is_empty() {
         lines.push("No matching symbols.".to_string());
         push_warnings(&mut lines, selected, palette);
+        push_hidden(&mut lines, selected, palette);
         return finish(lines);
+    }
+
+    // A truncated listing hides most of the selection, so lead with where
+    // the bytes are before showing the largest individual symbols.
+    if selected.omitted_count > 0 {
+        if selected.sections.len() > 1 {
+            lines.push(palette.heading("Bytes by section"));
+            lines.extend(section_table(selected, width, markdown));
+            lines.push(String::new());
+        }
+        lines.push(palette.heading(listing_heading(selected)));
     }
 
     let show_preview = selected.symbols.iter().any(|row| row.preview.is_some());
@@ -98,34 +123,156 @@ fn render_table(
     for (index, header) in headers.iter_mut().enumerate() {
         *header = truncate_cell(header, widths[index]);
     }
-    if markdown {
-        lines.push(table_row(&headers, &widths, '|'));
-        lines.push(markdown_separator(&widths));
-    } else {
-        lines.push(box_border(&widths, "┌", "┬", "┐"));
-        lines.push(table_row(&headers, &widths, '│'));
-        lines.push(box_border(&widths, "├", "┼", "┤"));
-    }
-    for row in &rows {
-        lines.push(table_row(row, &widths, if markdown { '|' } else { '│' }));
-    }
-    if !markdown {
-        lines.push(box_border(&widths, "└", "┴", "┘"));
-    }
+    lines.extend(grid(&headers, &rows, &widths, &RIGHT_ALIGN, markdown));
 
     lines.push(String::new());
+    if selected.omitted_count > 0 {
+        lines.push(palette.muted(format!(
+            "… {} more not shown; --limit N shows more, --limit 0 or --all shows every row",
+            group_digits(selected.omitted_count as u64)
+        )));
+    }
     push_warnings(&mut lines, selected, palette);
-    lines.push(LEGEND.to_string());
+    push_hidden(&mut lines, selected, palette);
+    lines.push(legend(selected));
     if let Some(arithmetic) = arithmetic_footer(selected) {
         lines.push(arithmetic);
     }
-    let total = selected.total_size.to_string();
-    lines.push(format!(
-        "Total matched bytes: {} ({})",
+    let total = group_digits(selected.total_size);
+    let mut total_line = format!(
+        "Total matched bytes: {} ({}) in {} symbol{}",
         palette.good(total.as_str()),
-        selected.total_size_hex
-    ));
+        selected.total_size_hex,
+        group_digits(selected.symbol_count as u64),
+        if selected.symbol_count == 1 { "" } else { "s" }
+    );
+    if selected.overlap_size > 0 {
+        total_line.push_str(&format!(
+            "; {} B of aliased ranges counted once",
+            group_digits(selected.overlap_size)
+        ));
+    }
+    lines.push(total_line);
     finish(lines)
+}
+
+fn listing_heading(selected: &SelectedSymbols) -> String {
+    let shown = group_digits(selected.symbols.len() as u64);
+    let count = group_digits(selected.symbol_count as u64);
+    let selection = &selected.selection;
+    if selection.requested_order {
+        return format!("First {shown} of {count} symbols in requested order");
+    }
+    match (selection.sort.as_str(), selection.reverse) {
+        ("size", false) => format!("Largest {shown} of {count} symbols"),
+        ("size", true) => format!("Smallest {shown} of {count} symbols"),
+        (key, false) => format!("First {shown} of {count} symbols by {key}"),
+        (key, true) => format!("Last {shown} of {count} symbols by {key}"),
+    }
+}
+
+fn section_table(selected: &SelectedSymbols, width: usize, markdown: bool) -> Vec<String> {
+    let mut rows: Vec<Vec<String>> = selected
+        .sections
+        .iter()
+        .map(|section| {
+            let name = if section.section.is_empty() {
+                "(no section)".to_string()
+            } else {
+                section.section.clone()
+            };
+            vec![
+                name,
+                group_digits(section.symbol_count as u64),
+                human_size(section.size),
+                format!("{:.1}%", percent(section.size, selected.total_size)),
+            ]
+        })
+        .collect();
+    let headers: Vec<String> = SECTION_HEADERS.iter().map(|h| (*h).to_string()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(cell.chars().count());
+        }
+    }
+    let natural = 3 * widths.len() + 1 + widths.iter().sum::<usize>();
+    widths[0] = widths[0]
+        .saturating_sub(natural.saturating_sub(width))
+        .max(MIN_CELL);
+    for row in &mut rows {
+        row[0] = truncate_cell(&row[0], widths[0]);
+    }
+    grid(&headers, &rows, &widths, &SECTION_ALIGN, markdown)
+}
+
+fn grid(
+    headers: &[String],
+    rows: &[Vec<String>],
+    widths: &[usize],
+    align: &[bool],
+    markdown: bool,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(rows.len() + 4);
+    if markdown {
+        lines.push(table_row(headers, widths, align, '|'));
+        lines.push(markdown_separator(widths, align));
+    } else {
+        lines.push(box_border(widths, "┌", "┬", "┐"));
+        lines.push(table_row(headers, widths, align, '│'));
+        lines.push(box_border(widths, "├", "┼", "┤"));
+    }
+    for row in rows {
+        lines.push(table_row(
+            row,
+            widths,
+            align,
+            if markdown { '|' } else { '│' },
+        ));
+    }
+    if !markdown {
+        lines.push(box_border(widths, "└", "┴", "┘"));
+    }
+    lines
+}
+
+fn push_hidden(lines: &mut Vec<String>, selected: &SelectedSymbols, palette: &Palette) {
+    let hidden = selected.hidden;
+    if hidden.total() == 0 {
+        return;
+    }
+    let parts: Vec<String> = [
+        (hidden.zero_size, "zero-size"),
+        (hidden.absolute, "absolute"),
+        (hidden.undefined, "undefined"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{} {label}", group_digits(*count as u64)))
+    .collect();
+    lines.push(palette.muted(format!(
+        "Hidden: {} symbol{} that occupy no bytes in this image; --all includes them",
+        parts.join(", "),
+        if hidden.total() == 1 { "" } else { "s" }
+    )));
+}
+
+/// Legend for the type letters that appear in the shown rows.
+fn legend(selected: &SelectedSymbols) -> String {
+    let entries: Vec<String> = LEGEND
+        .iter()
+        .filter(|(kind, _)| selected.symbols.iter().any(|row| row.kind == *kind))
+        .map(|(kind, meaning)| format!("{kind} = {meaning}"))
+        .collect();
+    entries.join(", ")
+}
+
+fn full_legend() -> String {
+    LEGEND
+        .iter()
+        .map(|(kind, meaning)| format!("{kind} = {meaning}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn push_warnings(lines: &mut Vec<String>, selected: &SelectedSymbols, palette: &Palette) {
@@ -225,12 +372,12 @@ fn pad(cell: &str, width: usize, right: bool) -> String {
     }
 }
 
-fn table_row(cells: &[String], widths: &[usize], pipe: char) -> String {
+fn table_row(cells: &[String], widths: &[usize], align: &[bool], pipe: char) -> String {
     let mut line = String::new();
     line.push(pipe);
     for (index, cell) in cells.iter().enumerate() {
         line.push(' ');
-        line.push_str(&pad(cell, widths[index], RIGHT_ALIGN[index]));
+        line.push_str(&pad(cell, widths[index], align[index]));
         line.push(' ');
         line.push(pipe);
     }
@@ -249,12 +396,12 @@ fn box_border(widths: &[usize], left: &str, joint: &str, right: &str) -> String 
     line
 }
 
-fn markdown_separator(widths: &[usize]) -> String {
+fn markdown_separator(widths: &[usize], align: &[bool]) -> String {
     let mut line = String::from("|");
     for (index, cell_width) in widths.iter().enumerate() {
         let dashes = (*cell_width).max(3);
         line.push(' ');
-        if RIGHT_ALIGN[index] {
+        if align[index] {
             line.push_str(&"-".repeat(dashes - 1));
             line.push(':');
         } else {
@@ -267,30 +414,28 @@ fn markdown_separator(widths: &[usize]) -> String {
     line
 }
 
+/// Spell out the sum for small, complete selections. Large, truncated or
+/// alias-overlapping selections rely on the total line alone, since a long
+/// or partial sum would not match it.
 fn arithmetic_footer(selected: &SelectedSymbols) -> Option<String> {
-    if selected.symbols.is_empty() || selected.total_size == 0 {
+    if selected.symbols.len() < 2
+        || selected.symbols.len() > MAX_TERMS
+        || selected.total_size == 0
+        || selected.omitted_count > 0
+        || selected.overlap_size > 0
+    {
         return None;
     }
     const MAX_TERM_NAME: usize = 24;
-    let count = selected.symbols.len();
-    if count > MAX_TERMS {
-        let names: Vec<String> = selected
-            .symbols
-            .iter()
-            .take(3)
-            .map(|row| truncate_cell(&row.name, MAX_TERM_NAME))
-            .collect();
-        return Some(format!(
-            "{count} sizes summed: {} … = {}",
-            names.join(", "),
-            selected.total_size
-        ));
-    }
     let terms: Vec<String> = selected
         .symbols
         .iter()
+        .filter(|row| row.size > 0)
         .map(|row| format!("{} ({})", row.size, truncate_cell(&row.name, MAX_TERM_NAME)))
         .collect();
+    if terms.len() < 2 {
+        return None;
+    }
     Some(format!("{} = {}", terms.join(" + "), selected.total_size))
 }
 
@@ -333,9 +478,13 @@ fn render_jsonl(selected: &SelectedSymbols) -> String {
         "symbol_count": selected.symbol_count,
         "total_size": selected.total_size,
         "total_size_hex": selected.total_size_hex.as_str(),
+        "overlap_size": selected.overlap_size,
+        "sections": &selected.sections,
+        "hidden": selected.hidden,
+        "omitted_count": selected.omitted_count,
         "missing_names": &selected.missing_names,
         "warnings": &selected.warnings,
-        "legend": LEGEND,
+        "legend": full_legend(),
         "arithmetic": arithmetic_footer(selected),
     });
     lines.push(summary.to_string());
@@ -345,7 +494,7 @@ fn render_jsonl(selected: &SelectedSymbols) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol_model::SelectionInfo;
+    use crate::symbol_model::{HiddenCounts, SectionTotal, SelectionInfo};
 
     fn row(name: &str, size: u64, section: &str) -> SymbolRow {
         SymbolRow {
@@ -377,6 +526,10 @@ mod tests {
             symbol_count,
             total_size,
             total_size_hex: format!("0x{total_size:x}"),
+            overlap_size: 0,
+            sections: Vec::new(),
+            hidden: HiddenCounts::default(),
+            omitted_count: 0,
             missing_names: Vec::new(),
             warnings: Vec::new(),
         }
@@ -453,16 +606,88 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_caps_at_eight_terms() {
+    fn arithmetic_only_for_small_complete_selections() {
+        let small = selection(vec![row("a", 1, ".data"), row("b", 2, ".data")]);
+        let out = render(&small, OutputFormat::Table, false, 400);
+        assert!(out.contains("1 (a) + 2 (b) = 3"), "{out}");
+
         let rows: Vec<SymbolRow> = (1..=9)
             .map(|index| row(&format!("n{index}"), index, ".data"))
             .collect();
-        let selected = selection(rows);
-        let out = render(&selected, OutputFormat::Table, false, 400);
-        assert!(out.contains("9 sizes summed:"), "{out}");
-        assert!(out.contains("…"), "{out}");
-        assert!(out.contains("= 45"), "{out}");
+        let large = selection(rows);
+        let out = render(&large, OutputFormat::Table, false, 400);
         assert!(!out.contains(" + "), "{out}");
+        assert!(!out.contains("sizes summed"), "{out}");
+        assert!(
+            out.contains("Total matched bytes: 45 (0x2d) in 9 symbols"),
+            "{out}"
+        );
+
+        let mut aliased = selection(vec![row("a", 4, ".data"), row("b", 4, ".data")]);
+        aliased.total_size = 4;
+        aliased.total_size_hex = "0x4".into();
+        aliased.overlap_size = 4;
+        let out = render(&aliased, OutputFormat::Table, false, 400);
+        assert!(!out.contains(" + "), "{out}");
+        assert!(out.contains("4 B of aliased ranges counted once"), "{out}");
+    }
+
+    #[test]
+    fn truncated_listing_leads_with_sections_and_says_what_is_hidden() {
+        let mut selected = selection(vec![row("big", 64, ".bss"), row("mid", 32, ".text")]);
+        selected.selection.sort = "size".into();
+        selected.symbol_count = 40;
+        selected.total_size = 200;
+        selected.omitted_count = 38;
+        selected.sections = vec![
+            SectionTotal {
+                section: ".text".into(),
+                region: "executable".into(),
+                symbol_count: 30,
+                size: 150,
+            },
+            SectionTotal {
+                section: ".bss".into(),
+                region: "writable".into(),
+                symbol_count: 10,
+                size: 50,
+            },
+        ];
+        selected.hidden = HiddenCounts {
+            zero_size: 2_837,
+            absolute: 99,
+            undefined: 0,
+        };
+        let out = render(&selected, OutputFormat::Table, false, 100);
+
+        let sections = out.find("Bytes by section").expect(&out);
+        let heading = out.find("Largest 2 of 40 symbols").expect(&out);
+        let symbol_table = out.find("Address").expect(&out);
+        assert!(sections < heading && heading < symbol_table, "{out}");
+        assert!(out.contains("75.0%"), "{out}");
+        assert!(out.contains("… 38 more not shown"), "{out}");
+        assert!(
+            out.contains("Hidden: 2,837 zero-size, 99 absolute symbols that occupy no bytes"),
+            "{out}"
+        );
+        // Only the type letters that appear in the table are explained.
+        assert!(out.contains("D = writable .data"), "{out}");
+        assert!(!out.contains("U = undefined"), "{out}");
+
+        let mut complete = selected.clone();
+        complete.omitted_count = 0;
+        let out = render(&complete, OutputFormat::Table, false, 100);
+        assert!(!out.contains("Bytes by section"), "{out}");
+        assert!(!out.contains("more not shown"), "{out}");
+    }
+
+    #[test]
+    fn empty_result_still_reports_hidden_symbols() {
+        let mut selected = selection(Vec::new());
+        selected.hidden.absolute = 3;
+        let out = render(&selected, OutputFormat::Table, false, 80);
+        assert!(out.contains("No matching symbols."), "{out}");
+        assert!(out.contains("Hidden: 3 absolute symbols"), "{out}");
     }
 
     #[test]

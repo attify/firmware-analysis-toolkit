@@ -8,7 +8,7 @@
   `inspect layout`, including custom table locations, optional MD5 validation,
   legacy tables, and separate file offsets and flash addresses.
 
-- `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, text/CSV/JSON output, and two-file symbol diffs.
+- `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, text/CSV/JSON output, and two-file symbol diffs. The default table shows the 25 largest symbols with a bytes-by-section summary, hides zero-size, absolute, and undefined symbols (`--all` restores them, `--limit N` changes the row count), and counts aliased address ranges once in the total. Text diffs list only changed, added, and removed symbols.
 
 ## [2.1.0]
 
