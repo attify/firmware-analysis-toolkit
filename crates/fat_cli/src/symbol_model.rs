@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: &str = "elf-symbols/v2";
+pub const SCHEMA_VERSION: &str = "elf-symbols/v3";
 
 pub const DIFF_SCHEMA_VERSION: &str = "elf-symbol-diff/v1";
 
@@ -81,6 +81,35 @@ pub struct SelectionInfo {
     pub sort: String,
     pub reverse: bool,
     pub requested_order: bool,
+    /// Keep zero-size, absolute and undefined symbols, which are hidden by
+    /// default unless exact names are requested.
+    pub include_all: bool,
+}
+
+/// Symbols that matched every filter but were hidden because they occupy no
+/// bytes in the image: zero-size labels, absolute symbols (linker constants,
+/// register offsets, ROM functions) and undefined references.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct HiddenCounts {
+    pub zero_size: usize,
+    pub absolute: usize,
+    pub undefined: usize,
+}
+
+impl HiddenCounts {
+    pub fn total(&self) -> usize {
+        self.zero_size + self.absolute + self.undefined
+    }
+}
+
+/// Bytes covered by the selected symbols in one section.
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionTotal {
+    /// Section name; empty for symbols without a section.
+    pub section: String,
+    pub region: String,
+    pub symbol_count: usize,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,9 +118,19 @@ pub struct SelectedSymbols {
     pub file: String,
     pub selection: SelectionInfo,
     pub symbols: Vec<SymbolRow>,
+    /// Number of selected symbols, including any dropped by a row limit.
     pub symbol_count: usize,
+    /// Bytes covered by the selected symbols; aliases that share an address
+    /// range are counted once.
     pub total_size: u64,
     pub total_size_hex: String,
+    /// Bytes that per-symbol sizes count more than once because of aliases.
+    pub overlap_size: u64,
+    /// Covered bytes per section, largest first.
+    pub sections: Vec<SectionTotal>,
+    pub hidden: HiddenCounts,
+    /// Selected symbols left out of `symbols` by a row limit.
+    pub omitted_count: usize,
     /// Requested exact names that did not match a symbol.
     pub missing_names: Vec<String>,
     /// Non-fatal observations such as aliases sharing an address range.

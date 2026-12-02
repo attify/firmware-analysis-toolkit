@@ -209,10 +209,12 @@ pub struct SymbolsArgs<'a> {
     pub writable: bool,
     pub in_ram: bool,
     pub in_flash: bool,
-    pub sort: &'a str,
+    pub sort: Option<&'a str>,
     pub reverse: bool,
     pub requested_order: bool,
     pub no_requested_order: bool,
+    pub limit: Option<usize>,
+    pub all: bool,
     pub format: &'a str,
     pub no_color: bool,
     pub preview: usize,
@@ -234,6 +236,9 @@ fn emit(text: &str) -> DynResult<()> {
     }
 }
 
+/// Rows shown by `fat inspect symbols` tables when no --limit is given.
+const DEFAULT_SYMBOL_ROWS: usize = 25;
+
 pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
     use crate::symbol_model::SelectionInfo;
     use std::io::IsTerminal;
@@ -254,10 +259,12 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
             ("--writable", args.writable),
             ("--in-ram", args.in_ram),
             ("--in-flash", args.in_flash),
-            ("--sort", args.sort != "address"),
+            ("--sort", args.sort.is_some()),
             ("--reverse", args.reverse),
             ("--requested-order", args.requested_order),
             ("--no-requested-order", args.no_requested_order),
+            ("--limit", args.limit.is_some()),
+            ("--all", args.all),
             ("--format", args.format != "table"),
             ("--no-color", args.no_color),
             ("--preview", args.preview != 0),
@@ -324,9 +331,9 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
         Some(raw) => Some(crate::symbol_selection::parse_symbol_type(raw)?),
         None => None,
     };
-    let sort = crate::symbol_selection::parse_sort(args.sort)?;
+    let sort = crate::symbol_selection::parse_sort(args.sort.unwrap_or_default())?;
     let requested_order = args.requested_order
-        || (!args.no_requested_order && sort == "address" && !names.is_empty());
+        || (!args.no_requested_order && args.sort.is_none() && !names.is_empty());
     let selection = SelectionInfo {
         names,
         filter: args.filter.map(str::to_string),
@@ -341,9 +348,11 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
         sort,
         reverse: args.reverse,
         requested_order,
+        include_all: args.all,
     };
+    let requested_names = !selection.names.is_empty();
 
-    let selected = crate::symbol_selection::select(&base, &selection);
+    let mut selected = crate::symbol_selection::select(&base, &selection);
     if args.fail_on_missing && !selected.missing_names.is_empty() {
         let messages: Vec<String> = selected
             .missing_names
@@ -352,10 +361,24 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
             .collect();
         return Err(messages.join("; ").into());
     }
+    // Only human-facing tables are capped by default; machine formats stay
+    // complete unless a limit is asked for.
+    let format = crate::symbol_format::parse_format(args.format)?;
+    let tabular = !args.json
+        && matches!(
+            format,
+            crate::symbol_format::OutputFormat::Table
+                | crate::symbol_format::OutputFormat::Markdown
+        );
+    let limit = match args.limit {
+        Some(limit) => limit,
+        None if args.all || requested_names || !tabular => 0,
+        None => DEFAULT_SYMBOL_ROWS,
+    };
+    crate::symbol_selection::truncate(&mut selected, limit);
     if args.json {
         emit(&format!("{}\n", serde_json::to_string_pretty(&selected)?))?;
     } else {
-        let format = crate::symbol_format::parse_format(args.format)?;
         let color = !args.no_color && std::io::stdout().is_terminal();
         let width = args.width.unwrap_or_else(|| {
             std::env::var("COLUMNS")

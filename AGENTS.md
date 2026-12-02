@@ -66,7 +66,7 @@ Avoid generic proof disclaimers such as "presence is not established"; use preci
 
 ## ELF symbol inspection
 
-`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules.
+`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules. Totals are the union of symbol ranges per section, so aliases count once; the default table is capped at 25 rows and hides symbols that occupy no image bytes, while CSV, JSONL, and `--json` stay complete unless `--limit` is given.
 
 ## Decompilation
 

@@ -153,7 +153,14 @@ pub fn render(report: &DiffReport) -> String {
         report.unchanged
     );
 
-    if report.rows.is_empty() {
+    // Unchanged rows are counted in the summary and kept in JSON; listing
+    // them would bury the differences.
+    let differing: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|row| row.status != "same")
+        .collect();
+    if differing.is_empty() {
         return format!("{summary}\n");
     }
 
@@ -166,8 +173,7 @@ pub fn render(report: &DiffReport) -> String {
         "Address A".to_string(),
         "Address B".to_string(),
     ];
-    let body: Vec<[String; 7]> = report
-        .rows
+    let body: Vec<[String; 7]> = differing
         .iter()
         .map(|row| {
             [
@@ -392,6 +398,30 @@ mod tests {
         assert!(lines[2].contains("new"));
         assert!(lines[2].contains("added"));
         assert!(lines.iter().any(|line| line.contains("gone")));
+    }
+
+    #[test]
+    fn render_lists_only_differences() {
+        let a = report(
+            "a.elf",
+            vec![symbol("keep", 0x10, 10), symbol("grow", 0x40, 40)],
+        );
+        let b = report(
+            "b.elf",
+            vec![symbol("keep", 0x10, 10), symbol("grow", 0x40, 45)],
+        );
+        let result = diff(&a, &b);
+        assert_eq!(result.rows.len(), 2, "JSON keeps unchanged rows");
+        let text = render(&result);
+        assert!(text.contains("grow"), "{text}");
+        assert!(!text.contains("keep"), "{text}");
+        assert!(
+            text.ends_with("1 changed, 0 added, 0 removed, 1 unchanged\n"),
+            "{text}"
+        );
+
+        let identical = render(&diff(&a, &a));
+        assert_eq!(identical, "0 changed, 0 added, 0 removed, 2 unchanged\n");
     }
 
     #[test]

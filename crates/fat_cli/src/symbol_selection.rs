@@ -3,12 +3,13 @@
 //! Analysis stays immutable: every row that leaves this module is a copy with
 //! presentation fields refreshed against the selected total.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use regex::Regex;
 
 use crate::symbol_model::{
-    address_range, human_size, percent, FullSymbolReport, SelectedSymbols, SelectionInfo, SymbolRow,
+    address_range, human_size, percent, FullSymbolReport, HiddenCounts, SectionTotal,
+    SelectedSymbols, SelectionInfo, SymbolRow,
 };
 
 /// Parse a byte size: decimal, `0x` hex, or a `KiB`/`MiB`/`GiB` suffix.
@@ -49,11 +50,11 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size '{raw}' is too large"))
 }
 
-/// Parse the sort key. Empty input means the default, `address`.
+/// Parse the sort key. Empty input means the default, `size` (largest first).
 pub fn parse_sort(raw: &str) -> Result<String, String> {
     let value = raw.trim().to_ascii_lowercase();
     if value.is_empty() {
-        return Ok("address".to_string());
+        return Ok("size".to_string());
     }
     match value.as_str() {
         "address" | "size" | "name" => Ok(value),
@@ -157,6 +158,24 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
         .cloned()
         .collect();
 
+    // Exact names are an explicit request, so they bypass the default hiding.
+    let mut hidden = HiddenCounts::default();
+    if !selection.include_all && requested.is_empty() {
+        matched.retain(|row| {
+            let counter = if row.size == 0 {
+                &mut hidden.zero_size
+            } else if row.kind == "A" {
+                &mut hidden.absolute
+            } else if row.kind == "U" {
+                &mut hidden.undefined
+            } else {
+                return true;
+            };
+            *counter += 1;
+            false
+        });
+    }
+
     let mut symbols = if selection.requested_order && !requested.is_empty() {
         let mut ordered = Vec::with_capacity(matched.len());
         for name in &requested {
@@ -170,7 +189,7 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
         ordered
     } else {
         match selection.sort.as_str() {
-            "size" => matched.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.name.cmp(&b.name))),
+            "size" => matched.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name))),
             "name" => matched.sort_by(|a, b| a.name.cmp(&b.name)),
             _ => {
                 matched.sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.name.cmp(&b.name)))
@@ -183,10 +202,15 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
         symbols.reverse();
     }
 
-    let total_size = symbols
+    let summed = symbols
         .iter()
         .fold(0_u64, |sum, row| sum.saturating_add(row.size));
+    let sections = section_totals(&symbols);
+    let total_size = sections
+        .iter()
+        .fold(0_u64, |sum, section| sum.saturating_add(section.size));
     let total_size_hex = format!("0x{total_size:x}");
+    let overlap_size = summed.saturating_sub(total_size);
     let symbol_count = symbols.len();
 
     for row in &mut symbols {
@@ -196,26 +220,63 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
         row.size_human = human_size(row.size);
     }
 
-    // One warning for all aliases, naming every symbol in a colliding group.
-    let mut nonzero_at: HashMap<u64, usize> = HashMap::new();
+    // Aliases are grouped per section so that relocatable objects, whose
+    // addresses restart at zero in every section, do not collide.
+    let mut alias_groups: Vec<Vec<&str>> = Vec::new();
+    let mut group_at: HashMap<(Option<u32>, u64), usize> = HashMap::new();
     for row in &symbols {
-        if row.size != 0 {
-            *nonzero_at.entry(row.address).or_insert(0) += 1;
+        if row.size == 0 || row.kind == "C" {
+            continue;
+        }
+        let index = *group_at
+            .entry((row.section_index, row.address))
+            .or_insert_with(|| {
+                alias_groups.push(Vec::new());
+                alias_groups.len() - 1
+            });
+        if !alias_groups[index].contains(&row.name.as_str()) {
+            alias_groups[index].push(row.name.as_str());
         }
     }
-    let mut alias_names: Vec<&str> = Vec::new();
-    for row in &symbols {
-        if row.size != 0
-            && nonzero_at.get(&row.address).copied().unwrap_or(0) >= 2
-            && !alias_names.contains(&row.name.as_str())
-        {
-            alias_names.push(row.name.as_str());
-        }
-    }
-    if !alias_names.is_empty() {
+    alias_groups.retain(|group| group.len() >= 2);
+    if !alias_groups.is_empty() {
+        const EXAMPLES: usize = 3;
+        const EXAMPLE_NAME: usize = 32;
+        let short = |name: &&str| -> String {
+            if name.chars().count() <= EXAMPLE_NAME {
+                (*name).to_string()
+            } else {
+                let head: String = name.chars().take(EXAMPLE_NAME - 1).collect();
+                format!("{head}…")
+            }
+        };
+        let examples: Vec<String> = alias_groups
+            .iter()
+            .take(EXAMPLES)
+            .map(|group| {
+                const GROUP_NAMES: usize = 3;
+                let names: Vec<String> = group.iter().take(GROUP_NAMES).map(short).collect();
+                let joined = names.join(" = ");
+                if group.len() > GROUP_NAMES {
+                    format!("{joined} (+{} more)", group.len() - GROUP_NAMES)
+                } else {
+                    joined
+                }
+            })
+            .collect();
+        let more = if alias_groups.len() > EXAMPLES {
+            ", …"
+        } else {
+            ""
+        };
+        let subject = if alias_groups.len() == 1 {
+            "1 address is".to_string()
+        } else {
+            format!("{} addresses are", alias_groups.len())
+        };
         warnings.push(format!(
-            "alias risk: {} share an address with nonzero size; sizes may be double-counted",
-            alias_names.join(", ")
+            "{subject} shared by aliases ({}{more}); shared bytes are counted once in the total",
+            examples.join("; ")
         ));
     }
     if symbols.iter().any(|row| row.size == 0) {
@@ -230,9 +291,95 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
         symbol_count,
         total_size,
         total_size_hex,
+        overlap_size,
+        sections,
+        hidden,
+        omitted_count: 0,
         missing_names,
         warnings,
     }
+}
+
+/// Keep the first `limit` rows; 0 keeps every row. Totals still describe the
+/// whole selection.
+pub fn truncate(selected: &mut SelectedSymbols, limit: usize) {
+    if limit > 0 && selected.symbols.len() > limit {
+        selected.omitted_count += selected.symbols.len() - limit;
+        selected.symbols.truncate(limit);
+    }
+}
+
+/// Covered bytes per section: the union of symbol ranges, so overlapping
+/// aliases count once. Common symbols carry an alignment rather than an
+/// address in `st_value`, so their sizes are added without merging.
+fn section_totals(rows: &[SymbolRow]) -> Vec<SectionTotal> {
+    struct Accumulator {
+        section: String,
+        region: String,
+        symbol_count: usize,
+        common: u64,
+        ranges: Vec<(u64, u64)>,
+    }
+
+    let mut by_section: BTreeMap<(Option<u32>, String), Accumulator> = BTreeMap::new();
+    for row in rows {
+        let entry = by_section
+            .entry((row.section_index, row.section.clone()))
+            .or_insert_with(|| Accumulator {
+                section: row.section.clone(),
+                region: row.region.clone(),
+                symbol_count: 0,
+                common: 0,
+                ranges: Vec::new(),
+            });
+        entry.symbol_count += 1;
+        if row.kind == "C" {
+            entry.common = entry.common.saturating_add(row.size);
+        } else if row.size > 0 {
+            entry
+                .ranges
+                .push((row.address, row.address.saturating_add(row.size)));
+        }
+    }
+
+    // Distinct section indices can share a name (several `.text` sections in
+    // a relocatable object), so merge by name after the per-index unions.
+    let mut totals: Vec<SectionTotal> = Vec::new();
+    for mut entry in by_section.into_values() {
+        entry.ranges.sort_unstable();
+        let mut covered = entry.common;
+        let mut current: Option<(u64, u64)> = None;
+        for (start, end) in entry.ranges {
+            current = match current {
+                Some((open, close)) if start <= close => Some((open, close.max(end))),
+                Some((open, close)) => {
+                    covered = covered.saturating_add(close - open);
+                    Some((start, end))
+                }
+                None => Some((start, end)),
+            };
+        }
+        if let Some((open, close)) = current {
+            covered = covered.saturating_add(close - open);
+        }
+        match totals
+            .iter_mut()
+            .find(|total| total.section == entry.section && total.region == entry.region)
+        {
+            Some(total) => {
+                total.symbol_count += entry.symbol_count;
+                total.size = total.size.saturating_add(covered);
+            }
+            None => totals.push(SectionTotal {
+                section: entry.section,
+                region: entry.region,
+                symbol_count: entry.symbol_count,
+                size: covered,
+            }),
+        }
+    }
+    totals.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.section.cmp(&b.section)));
+    totals
 }
 
 #[cfg(test)]
@@ -290,7 +437,7 @@ mod tests {
 
     #[test]
     fn parse_sort_and_symbol_type_validate_input() {
-        assert_eq!(parse_sort(""), Ok("address".to_string()));
+        assert_eq!(parse_sort(""), Ok("size".to_string()));
         assert_eq!(parse_sort(" SIZE "), Ok("size".to_string()));
         assert_eq!(parse_sort("name"), Ok("name".to_string()));
         assert!(parse_sort("date").is_err());
@@ -470,7 +617,7 @@ mod tests {
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["zeta", "mid", "alpha"]
+            vec!["alpha", "mid", "zeta"]
         );
 
         let by_name = select(
@@ -514,23 +661,32 @@ mod tests {
             row("alias_b", 0x100, 60, "read-only", "func"),
             row("empty", 0x200, 0, "read-only", "notype"),
         ]);
-        let result = select(&full, &SelectionInfo::default());
+        let result = select(
+            &full,
+            &SelectionInfo {
+                include_all: true,
+                ..SelectionInfo::default()
+            },
+        );
 
+        // The aliases overlap in [0x100, 0x128), so the total is the 60-byte
+        // union rather than the 100-byte sum.
         assert_eq!(result.symbol_count, 3);
-        assert_eq!(result.total_size, 100);
-        assert_eq!(result.total_size_hex, "0x64");
-        let share_sum: f64 = result.symbols.iter().map(|row| row.share_percent).sum();
-        assert_eq!(share_sum, 100.0);
-        assert_eq!(result.symbols[0].share_percent, 40.0);
-        assert_eq!(result.symbols[1].share_percent, 60.0);
+        assert_eq!(result.total_size, 60);
+        assert_eq!(result.total_size_hex, "0x3c");
+        assert_eq!(result.overlap_size, 40);
+        assert_eq!(result.symbols[1].share_percent, 100.0);
         assert_eq!(result.symbols[2].share_percent, 0.0);
         assert_eq!(result.symbols[0].range, "[0x100, 0x128)");
         assert_eq!(result.symbols[0].size_hex, "0x28");
         assert_eq!(result.symbols[0].size_human, "40 B");
 
         assert_eq!(result.warnings.len(), 2);
-        assert!(result.warnings[0].contains("alias_a"));
-        assert!(result.warnings[0].contains("alias_b"));
+        assert!(
+            result.warnings[0].contains("1 address is shared by aliases (alias_a = alias_b)"),
+            "{}",
+            result.warnings[0]
+        );
         assert!(result.warnings[1].contains("zero size"));
 
         // The input report is untouched.
@@ -546,7 +702,135 @@ mod tests {
             &SelectionInfo::default(),
         );
         assert!(clean.warnings.is_empty());
+        assert_eq!(clean.overlap_size, 0);
     }
+
+    #[test]
+    fn default_hides_symbols_that_occupy_no_image_bytes() {
+        let mut absolute = row("rom_printf", 0x4000_0000, 0x100, "absolute", "func");
+        absolute.kind = "A".into();
+        absolute.section_index = None;
+        let mut undefined = row("ext_fn", 0, 8, "undefined", "func");
+        undefined.kind = "U".into();
+        undefined.section_index = None;
+        let full = report(vec![
+            row("real", 0x100, 16, "read-only", "func"),
+            row("label", 0x110, 0, "read-only", "notype"),
+            absolute,
+            undefined,
+        ]);
+
+        let result = select(&full, &SelectionInfo::default());
+        assert_eq!(result.symbol_count, 1);
+        assert_eq!(result.symbols[0].name, "real");
+        assert_eq!(
+            result.hidden,
+            HiddenCounts {
+                zero_size: 1,
+                absolute: 1,
+                undefined: 1,
+            }
+        );
+        assert_eq!(result.total_size, 16);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+
+        // Hiding is counted only among rows that passed the other filters.
+        let filtered = select(
+            &full,
+            &SelectionInfo {
+                filter: Some("rom_".into()),
+                ..SelectionInfo::default()
+            },
+        );
+        assert_eq!(filtered.symbol_count, 0);
+        assert_eq!(filtered.hidden.total(), 1);
+
+        let all = select(
+            &full,
+            &SelectionInfo {
+                include_all: true,
+                ..SelectionInfo::default()
+            },
+        );
+        assert_eq!(all.symbol_count, 4);
+        assert_eq!(all.hidden.total(), 0);
+
+        let named = select(
+            &full,
+            &SelectionInfo {
+                names: vec!["label".into(), "rom_printf".into()],
+                ..SelectionInfo::default()
+            },
+        );
+        assert_eq!(named.symbol_count, 2);
+        assert!(named.missing_names.is_empty());
+    }
+
+    #[test]
+    fn section_totals_merge_overlaps_per_section_only() {
+        let mut data = row("in_data", 0x0, 8, "writable", "object");
+        data.section = ".data".into();
+        data.section_index = Some(2);
+        let mut text_a = row("text_a", 0x0, 8, "executable", "func");
+        text_a.section = ".text".into();
+        let mut text_b = row("text_b", 0x4, 8, "executable", "func");
+        text_b.section = ".text".into();
+        let result = select(
+            &report(vec![text_a, text_b, data]),
+            &SelectionInfo::default(),
+        );
+
+        // .text covers [0x0, 0xc); .data starts at the same address but is a
+        // different section, so it neither merges nor raises an alias warning.
+        assert_eq!(result.total_size, 12 + 8);
+        assert_eq!(result.overlap_size, 4);
+        assert_eq!(result.sections.len(), 2);
+        assert_eq!(result.sections[0].section, ".text");
+        assert_eq!(result.sections[0].size, 12);
+        assert_eq!(result.sections[0].symbol_count, 2);
+        assert_eq!(result.sections[1].section, ".data");
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[test]
+    fn truncate_keeps_totals_and_counts_omitted_rows() {
+        let full = report(
+            (1..=5)
+                .map(|index| {
+                    row(
+                        &format!("s{index}"),
+                        index * 0x10,
+                        index,
+                        "read-only",
+                        "func",
+                    )
+                })
+                .collect(),
+        );
+        let mut result = select(
+            &full,
+            &SelectionInfo {
+                sort: "size".into(),
+                ..SelectionInfo::default()
+            },
+        );
+        truncate(&mut result, 2);
+        assert_eq!(
+            result
+                .symbols
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s5", "s4"]
+        );
+        assert_eq!(result.omitted_count, 3);
+        assert_eq!(result.symbol_count, 5);
+        assert_eq!(result.total_size, 15);
+
+        truncate(&mut result, 0);
+        assert_eq!(result.symbols.len(), 2);
+    }
+
     #[test]
     fn in_flash_includes_executable_regions() {
         let full = report(vec![
