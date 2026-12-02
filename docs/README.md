@@ -1,32 +1,52 @@
-# FAT — Firmware Analysis Toolkit
+<div class="fat-hero">
+  <p class="fat-eyebrow">Firmware security research</p>
+  <h1><span class="fat-wordmark">FAT</span><span class="fat-title">Firmware Analysis Toolkit</span></h1>
+  <p class="fat-lede">Classify unknown images, extract filesystems, map trust-relevant code and data flow, and coordinate emulation — from one CLI, with structured evidence at every step.</p>
+  <div class="fat-actions">
+    <a class="fat-button fat-button-primary" href="quickstart.html">Quick start <span aria-hidden="true">→</span></a>
+    <a class="fat-button" href="commands.html">Command reference</a>
+  </div>
+</div>
 
-FAT is a security research toolkit for investigating firmware on IoT, edge AI, mobile, robotics, and BMC targets. It classifies unknown images, extracts filesystems, maps trust-relevant code and data flow, and coordinates emulation — from one CLI, with structured output at every step.
+## Start where you are
 
 <div class="fat-grid">
-  <div class="fat-card">
+  <a class="fat-card" href="quickstart.html">
+    <span class="fat-card-index">01</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>New to FAT</h3>
-    <p><a href="quickstart.html">Quick start</a> installs the CLI and runtime data, then walks through a first investigation.</p>
-  </div>
-  <div class="fat-card">
+    <p>Install the CLI and runtime data, then walk through a first investigation.</p>
+  </a>
+  <a class="fat-card" href="guides/first-contact.html">
+    <span class="fat-card-index">02</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>Unknown image</h3>
-    <p><a href="guides/first-contact.html">First contact</a> identifies containers, filesystems, MCU images, update envelopes, and BMC flash.</p>
-  </div>
-  <div class="fat-card">
+    <p>Identify containers, filesystems, MCU images, update envelopes, and BMC flash.</p>
+  </a>
+  <a class="fat-card" href="guides/filesystem.html">
+    <span class="fat-card-index">03</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>Extracted rootfs</h3>
-    <p><a href="guides/filesystem.html">Filesystem analysis</a> inventories startup, credentials, crypto material, trust paths, and Edge AI artifacts.</p>
-  </div>
-  <div class="fat-card">
+    <p>Inventory startup, credentials, crypto material, trust paths, and Edge AI artifacts.</p>
+  </a>
+  <a class="fat-card" href="guides/binary-analysis.html">
+    <span class="fat-card-index">04</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>Binary or script</h3>
-    <p><a href="guides/binary-analysis.html">Binary triage</a> and <a href="guides/taint.html">taint analysis</a> rank sinks and trace source-to-sink flow.</p>
-  </div>
-  <div class="fat-card">
+    <p>Triage, decompile, and trace source-to-sink flow through binaries and shell.</p>
+  </a>
+  <a class="fat-card" href="bmc-inspection.html">
+    <span class="fat-card-index">05</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>BMC flash</h3>
-    <p><a href="bmc-inspection.html">BMC inspection</a> reads FIT metadata and U-Boot environments; <a href="bmc-emulation.html">BMC emulation</a> boots supported images.</p>
-  </div>
-  <div class="fat-card">
+    <p>Read FIT metadata and U-Boot environments, then boot supported images.</p>
+  </a>
+  <a class="fat-card" href="guides/ci.html">
+    <span class="fat-card-index">06</span>
+    <span class="fat-card-arrow" aria-hidden="true">↗</span>
     <h3>Automation</h3>
-    <p><a href="guides/ci.html">CI and automation</a> covers JSON, SARIF, exit gates, and pinned external campaign replays.</p>
-  </div>
+    <p>JSON, SARIF, exit gates, and pinned external campaign replays.</p>
+  </a>
 </div>
 
 ## Quick start
