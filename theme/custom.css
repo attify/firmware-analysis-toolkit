@@ -1,0 +1,47 @@
+/* FAT documentation theme. Uses mdBook variables so light and dark themes stay coherent. */
+
+.fat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.75rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.fat-card {
+  border: 1px solid var(--table-border-color);
+  border-radius: 6px;
+  padding: 0.7rem 0.95rem 0.85rem;
+  background: var(--quote-bg);
+}
+
+.fat-card h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.fat-card p {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+/* Keep wide command and schema tables readable without changing their content. */
+.content table {
+  width: 100%;
+}
+
+.content td,
+.content th {
+  vertical-align: top;
+}
+
+/* Inline code in tables should wrap rather than force horizontal scrolling. */
+.content td code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .fat-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -223,7 +223,7 @@ merged commit `d024d01` (PR #113) for the corrected extraction. Use
 an input matching the hash table. The ordinary, detailed, and structured reports consume the same
 analysis:
 
-```sh
+```bash
 fat inspect bmc --file "$image"
 fat inspect bmc --file "$image" --details
 fat inspect bmc --file "$image" --json > inspection.json

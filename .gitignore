@@ -30,8 +30,9 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
-# Generated documentation (MkDocs)
+# Generated documentation (MkDocs legacy, mdBook)
 /site/
+/book/
 
 # Local development workspaces and temporary files
 # Put additional personal ignore rules in .git/info/exclude.

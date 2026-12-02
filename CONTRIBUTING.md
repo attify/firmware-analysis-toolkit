@@ -42,8 +42,11 @@ python3 scripts/build-runtime-data-bundle.py --check
 python3 -m unittest discover -s tests/release -p 'test_install*.py'
 ```
 
-Documentation is published as Markdown in this repository.
-When changing it, check relative links and preview tables and code blocks in GitHub's rendered view.
+Documentation is an mdBook built from `docs/` and published to [GitHub Pages](https://attify.github.io/firmware-analysis-toolkit/).
+`docs/SUMMARY.md` defines the navigation; add new pages there.
+Preview with `mdbook serve` and open <http://localhost:3000>.
+Fence code blocks with a language (`bash`, `json`, `yaml`, `text`) so mdBook applies syntax highlighting.
+Before opening a documentation PR, run `mdbook build` and `python3 scripts/check-doc-links.py` to catch broken chapters, links, and anchors.
 
 The clippy policy lives in the root `Cargo.toml` under `[workspace.lints]`. A handful of design-level lints are allowed there; everything else has to pass.
 

@@ -2,6 +2,12 @@
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification.
 
+## Documentation
+
+`docs/` is the mdBook source and `docs/SUMMARY.md` defines the navigation.
+Build with `mdbook build`; check chapters, links, and anchors with `python3 scripts/check-doc-links.py`.
+`.github/workflows/docs.yml` publishes the book to [GitHub Pages](https://attify.github.io/firmware-analysis-toolkit/) on `master`.
+
 ## Rust workspace
 
 Workspace crates use Rust 2024, Cargo resolver 3, and a minimum compiler version of Rust 1.91.

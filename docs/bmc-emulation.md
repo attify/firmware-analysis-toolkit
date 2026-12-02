@@ -77,7 +77,7 @@ Runtime outputs also contain `bmc-service-state.json` with the latest timestampe
 
 ## Add another BMC image
 
-Copy a profile from [`crates/fat_cli/assets/bmc`](../crates/fat_cli/assets/bmc), or export `fat rehost profiles show <id> --json` and use its `pack` object as a local YAML/JSON profile. Set its own ID, exact source digest, flash offset/size and a compatible [QEMU ASPEED board](https://www.qemu.org/docs/master/system/arm/aspeed.html). Machine names and versions alone do not establish compatibility.
+Copy a profile from [`crates/fat_cli/assets/bmc`](https://github.com/attify/firmware-analysis-toolkit/tree/master/crates/fat_cli/assets/bmc), or export `fat rehost profiles show <id> --json` and use its `pack` object as a local YAML/JSON profile. Set its own ID, exact source digest, flash offset/size and a compatible [QEMU ASPEED board](https://www.qemu.org/docs/master/system/arm/aspeed.html). Machine names and versions alone do not establish compatibility.
 
 Start with full flash. If a direct boot experiment is needed, specify FIT-relative kernel, DTB and optional initrd node names plus explicit boot arguments in `vendor_kernel`. `fit_offset` is relative to the carved flash, while `flash_offset` is relative to the original input. This version supports inline, uncompressed FIT payload declarations with SHA-256 hashes, not external FIT data or automatic decompression. Declare `modified_fixture: true` for vendor-kernel boot, including when its original DTB is unchanged. Missing nodes, corrupt hashes and out-of-range regions fail before QEMU starts.
 

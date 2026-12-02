@@ -1,0 +1,82 @@
+name: Documentation
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "book.toml"
+      - "docs/**"
+      - "theme/**"
+      - "INSTALL.md"
+      - "CONTRIBUTING.md"
+      - "CODE_OF_CONDUCT.md"
+      - "DEVELOPMENT.md"
+      - "RELEASING.md"
+      - "SECURITY.md"
+      - "LICENSING.md"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_NOTICES.md"
+      - "release-notes/**"
+      - "scripts/check-doc-links.py"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "book.toml"
+      - "docs/**"
+      - "theme/**"
+      - "INSTALL.md"
+      - "CONTRIBUTING.md"
+      - "CODE_OF_CONDUCT.md"
+      - "DEVELOPMENT.md"
+      - "RELEASING.md"
+      - "SECURITY.md"
+      - "LICENSING.md"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_NOTICES.md"
+      - "release-notes/**"
+      - "scripts/check-doc-links.py"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: "0.5.4"
+      - name: Build the book
+        run: mdbook build
+      - name: Check chapters, links, and anchors
+        run: python3 scripts/check-doc-links.py book
+      - name: Configure Pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: book
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
