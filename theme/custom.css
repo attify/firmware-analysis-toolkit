@@ -1,47 +1,482 @@
-/* FAT documentation theme. Uses mdBook variables so light and dark themes stay coherent. */
+/* FAT documentation theme: warm paper, graphite, one signal color.
+   Uses mdBook variables so every built-in theme stays coherent. */
 
-.fat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 0.75rem;
-  margin: 1.25rem 0 1.75rem;
+:root {
+  --content-max-width: 860px;
+  --sidebar-target-width: 282px;
+  --fat-radius: 2px;
+  --fat-accent: #c2410c;
+  --fat-accent-rgb: 194, 65, 12;
+  --fat-accent-contrast: #ffffff;
+  --fat-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
-.fat-card {
-  border: 1px solid var(--table-border-color);
-  border-radius: 6px;
-  padding: 0.7rem 0.95rem 0.85rem;
-  background: var(--quote-bg);
+html.coal,
+html.navy,
+html.ayu {
+  --fat-accent: #ff8a5c;
+  --fat-accent-rgb: 255, 138, 92;
+  --fat-accent-contrast: #191919;
 }
 
-.fat-card h3 {
-  margin: 0 0 0.35rem;
-  font-size: 1rem;
+/* Light: rust and light share one paper palette. */
+html.rust,
+html.light,
+html:not(.js) {
+  --bg: #f8f8f6;
+  --fg: #1b1d21;
+  --sidebar-bg: #f2f2ee;
+  --sidebar-fg: #3b3f45;
+  --sidebar-non-existant: #96999f;
+  --sidebar-active: var(--fat-accent);
+  --sidebar-spacer: #e2e2dc;
+  --links: var(--fat-accent);
+  --inline-code-color: #9a3412;
+  --quote-bg: #efefeb;
+  --quote-border: #d9d9d2;
+  --table-border-color: #deded7;
+  --table-header-bg: #ecece6;
+  --table-alternate-bg: #f3f3ef;
+  --icons: #7a7e85;
+  --icons-hover: #1b1d21;
+  --theme-popup-bg: #f8f8f6;
+  --theme-popup-border: #d5d5ce;
+  --theme-hover: #ecece6;
+  --searchbar-border-color: #c9c9c1;
+  --searchbar-bg: #ffffff;
+  --searchbar-fg: #1b1d21;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #6d7178;
+  --searchresults-border-color: #d5d5ce;
+  --searchresults-li-bg: #efefeb;
+  --search-mark-bg: rgba(194, 65, 12, 0.2);
+  --sidebar-header-border-color: #d5d5ce;
+  --color-scheme: light;
 }
 
-.fat-card p {
-  margin: 0;
-  font-size: 0.92rem;
+/* Dark: coal, navy, and ayu share one graphite palette. */
+html.coal,
+html.navy,
+html.ayu {
+  --bg: #0c0d0f;
+  --fg: #d7d9dd;
+  --sidebar-bg: #0f1113;
+  --sidebar-fg: #a7abb3;
+  --sidebar-non-existant: #5f646c;
+  --sidebar-active: var(--fat-accent);
+  --sidebar-spacer: #1d2024;
+  --links: var(--fat-accent);
+  --inline-code-color: #ffb18f;
+  --quote-bg: #121417;
+  --quote-border: #24272c;
+  --table-border-color: #22252a;
+  --table-header-bg: #17191d;
+  --table-alternate-bg: #101215;
+  --icons: #666c75;
+  --icons-hover: #e6e8eb;
+  --theme-popup-bg: #121417;
+  --theme-popup-border: #2b2f35;
+  --theme-hover: #1a1d21;
+  --searchbar-border-color: #363b42;
+  --searchbar-bg: #15181b;
+  --searchbar-fg: #e6e8eb;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #8b9098;
+  --searchresults-border-color: #2b2f35;
+  --searchresults-li-bg: #15181b;
+  --search-mark-bg: rgba(255, 138, 92, 0.25);
+  --sidebar-header-border-color: #2b2f35;
+  --color-scheme: dark;
+}
+
+/* Typography and rhythm. */
+body {
+  font-family: var(--fat-sans);
+  font-feature-settings: "kern", "liga";
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.content main {
+  max-width: var(--content-max-width);
+}
+
+.content p,
+.content ol,
+.content ul {
+  line-height: 1.7;
+}
+
+.content h1,
+.content h2,
+.content h3,
+.content h4 {
+  font-weight: 680;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.content h1 {
+  margin: 2.4rem 0 1.1rem;
+  font-size: 2.15rem;
+}
+
+.content h2 {
+  margin: 2.8rem 0 1rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--table-border-color);
+  font-size: 1.35rem;
+}
+
+.content h3 {
+  margin: 1.9rem 0 0.7rem;
+  font-size: 1.05rem;
+}
+
+.content a {
+  text-decoration: none;
+}
+
+.content p a,
+.content li a,
+.content td a {
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.content p a:hover,
+.content li a:hover,
+.content td a:hover {
+  text-decoration: underline;
+}
+
+::selection {
+  background: rgba(var(--fat-accent-rgb), 0.22);
+}
+
+/* Chrome: flat, hairline, one signal line. */
+.menu-bar {
+  background: var(--bg);
+  border-top: 2px solid var(--fat-accent);
+  box-shadow: inset 0 -1px 0 var(--table-border-color);
+}
+
+.menu-title {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.sidebar {
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--table-border-color);
+}
+
+.sidebar .sidebar-scrollbox {
+  padding: 1.35rem 0.85rem 2.5rem;
+}
+
+.chapter {
   line-height: 1.45;
 }
 
-/* Keep wide command and schema tables readable without changing their content. */
-.content table {
-  width: 100%;
+.chapter li.chapter-item {
+  margin: 0.12rem 0;
 }
 
-.content td,
-.content th {
-  vertical-align: top;
+.chapter li a {
+  display: block;
+  padding: 0.32rem 0.55rem;
+  border-radius: var(--fat-radius);
+  font-size: 0.875rem;
+  transition: background 120ms ease;
 }
 
-/* Inline code in tables should wrap rather than force horizontal scrolling. */
+.chapter li a:hover {
+  background: rgba(var(--fat-accent-rgb), 0.07);
+}
+
+.chapter li a.active {
+  font-weight: 650;
+  background: rgba(var(--fat-accent-rgb), 0.07);
+  box-shadow: inset 2px 0 0 var(--fat-accent);
+}
+
+.chapter li.part-title {
+  margin: 1.55rem 0.55rem 0.45rem;
+  font-size: 0.65rem;
+  font-weight: 750;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--sidebar-non-existant);
+}
+
+.nav-chapters,
+.mobile-nav-chapters {
+  transition: color 120ms ease;
+}
+
+.nav-chapters:hover,
+.mobile-nav-chapters:hover {
+  color: var(--fat-accent);
+}
+
+/* Code and data. */
+:not(pre) > code {
+  padding: 0.12em 0.35em;
+  border-radius: var(--fat-radius);
+  background: rgba(var(--fat-accent-rgb), 0.08);
+  color: var(--inline-code-color);
+}
+
+pre {
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--table-border-color);
+  border-radius: var(--fat-radius);
+  background: var(--quote-bg);
+}
+
+pre code {
+  background: transparent;
+}
+
 .content td code {
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 720px) {
+/* Tables. */
+.table-wrapper {
+  border: 1px solid var(--table-border-color);
+  border-radius: var(--fat-radius);
+  overflow-x: auto;
+}
+
+.content table {
+  width: 100%;
+  margin: 0;
+  border: 0;
+}
+
+.content th {
+  padding: 0.65rem 0.85rem;
+  font-size: 0.68rem;
+  font-weight: 750;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.content td {
+  padding: 0.65rem 0.85rem;
+  vertical-align: top;
+}
+
+.content th,
+.content td {
+  border-color: var(--table-border-color);
+}
+
+.content tbody tr:hover {
+  background: rgba(var(--fat-accent-rgb), 0.04);
+}
+
+blockquote {
+  border-inline-start: 2px solid var(--fat-accent);
+  border-radius: 0 var(--fat-radius) var(--fat-radius) 0;
+}
+
+/* Landing hero. */
+.fat-hero {
+  margin: 0 0 2.25rem;
+  padding: 2.8rem 0 2.3rem;
+  border-bottom: 1px solid var(--table-border-color);
+}
+
+.fat-hero::before {
+  content: "";
+  display: block;
+  width: 44px;
+  height: 3px;
+  margin-bottom: 1.5rem;
+  background: var(--fat-accent);
+}
+
+.fat-eyebrow {
+  margin: 0 0 0.9rem;
+  color: var(--fat-accent);
+  font-size: 0.68rem;
+  font-weight: 750;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.fat-hero h1 {
+  margin: 0;
+  font-size: clamp(2.5rem, 6vw, 4rem);
+  font-weight: 780;
+  letter-spacing: -0.055em;
+  line-height: 0.98;
+}
+
+.fat-wordmark {
+  display: block;
+}
+
+.fat-title {
+  display: block;
+  margin-top: 0.9rem;
+  font-size: 0.82rem;
+  font-weight: 650;
+  letter-spacing: 0.2em;
+  line-height: 1.4;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
+.fat-lede {
+  max-width: 640px;
+  margin: 1.5rem 0 0;
+  font-size: 1.04rem;
+  line-height: 1.7;
+  opacity: 0.82;
+}
+
+.fat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 1.7rem;
+}
+
+.fat-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.58rem 0.95rem;
+  border: 1px solid var(--table-border-color);
+  border-radius: var(--fat-radius);
+  color: var(--fg);
+  font-size: 0.8rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.fat-button:hover {
+  border-color: var(--fat-accent);
+  color: var(--fat-accent);
+  text-decoration: none;
+}
+
+.fat-button-primary {
+  border-color: var(--fat-accent);
+  background: var(--fat-accent);
+  color: var(--fat-accent-contrast);
+}
+
+.fat-button-primary:hover {
+  background: transparent;
+  color: var(--fat-accent);
+}
+
+.content a.fat-button {
+  color: var(--fg);
+}
+
+.content a.fat-button:hover {
+  color: var(--fat-accent);
+}
+
+.content a.fat-button-primary,
+.content a.fat-button-primary:visited {
+  color: var(--fat-accent-contrast);
+}
+
+.content a.fat-button-primary:hover {
+  color: var(--fat-accent);
+}
+
+/* Landing paths: flat, numbered, sharp. */
+.fat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 1.5rem 0 2rem;
+  border-top: 1px solid var(--table-border-color);
+  border-left: 1px solid var(--table-border-color);
+}
+
+.fat-card {
+  position: relative;
+  display: block;
+  min-height: 168px;
+  padding: 1.15rem 1.15rem 1.3rem;
+  border-right: 1px solid var(--table-border-color);
+  border-bottom: 1px solid var(--table-border-color);
+  color: var(--fg);
+  transition: background 140ms ease;
+}
+
+.fat-card:hover {
+  background: rgba(var(--fat-accent-rgb), 0.05);
+  text-decoration: none;
+}
+
+.fat-card-index {
+  color: var(--fat-accent);
+  font-family: var(--mono-font);
+  font-size: 0.68rem;
+  letter-spacing: 0.12em;
+}
+
+.fat-card-arrow {
+  position: absolute;
+  top: 1.05rem;
+  right: 1.05rem;
+  color: var(--fat-accent);
+  opacity: 0;
+  transform: translate(-4px, 4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.fat-card:hover .fat-card-arrow {
+  opacity: 1;
+  transform: translate(0, 0);
+}
+
+.fat-card h3 {
+  margin: 1.5rem 0 0.45rem;
+  font-size: 0.98rem;
+  letter-spacing: -0.015em;
+}
+
+.fat-card p {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  opacity: 0.76;
+}
+
+@media (max-width: 960px) {
+  .fat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
   .fat-grid {
     grid-template-columns: 1fr;
+  }
+
+  .fat-hero {
+    padding-top: 2rem;
+  }
+
+  .fat-hero h1 {
+    font-size: 2.5rem;
+  }
+}
+
+@media print {
+  .fat-actions,
+  .fat-card-arrow {
+    display: none;
   }
 }
