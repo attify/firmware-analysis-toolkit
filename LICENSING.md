@@ -1,6 +1,6 @@
 # FAT licensing
 
-FAT 2.0's first-party code, profiles, backend adapter documentation, and runtime data use [FSL-1.1-ALv2](https://github.com/attify/firmware-analysis-toolkit/blob/master/LICENSE), except for the components listed below.
+FAT 2.0's first-party code, profiles, backend adapter documentation, and runtime data use [FSL-1.1-ALv2](LICENSE), except for the components listed below.
 This page explains the arrangement; the actual license text controls.
 
 ## Use and contributions
@@ -41,7 +41,7 @@ Before conversion, describe FAT as source available, not OSI-approved open sourc
 ## Component exceptions
 
 - `scripts/fat-hook-plugin.c` is a separate optional component under GPL-2.0-or-later.
-  See [LICENSES/GPL-2.0-or-later.txt](https://github.com/attify/firmware-analysis-toolkit/blob/master/LICENSES/GPL-2.0-or-later.txt).
+  See [LICENSES/GPL-2.0-or-later.txt](LICENSES/GPL-2.0-or-later.txt).
   Its QEMU API headers and linked dependencies keep their own terms.
   FSL and commercial permissions from Attify do not replace those obligations.
   FAT releases must not include a compiled hook or QEMU binary without a separate distribution/compliance review.
