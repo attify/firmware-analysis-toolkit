@@ -8816,6 +8816,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("group should terminate");
 
@@ -8830,6 +8831,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("first stop terminates the group");
 
@@ -8840,6 +8842,7 @@ mod termination_tests {
             "test",
             Duration::from_millis(200),
             Duration::from_millis(200),
+            None,
         )
         .expect("an absent group is not a failure");
     }
