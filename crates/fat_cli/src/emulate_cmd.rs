@@ -436,7 +436,17 @@ fn launch_session(
     let pack_overlay = selected_pack
         .as_ref()
         .map(fat_core::rehosting_pack_overlay::PackOverlay::from_pack);
+    if backend.as_deref() == Some("docker-native") {
+        return Err("Docker Native has no emulation launch adapter".into());
+    }
     let family_guess = fat_family::classify(target_signals.iter().map(String::as_str));
+    let identity = fat_family::classifier::classify_for_preflight(&target_signals);
+    if identity.family_id != family_guess.family_id {
+        eprintln!(
+            "preflight identity: {}. Using {} only as a compatibility hint for planning.",
+            identity.family_id, family_guess.family_id
+        );
+    }
     let probe = PathCommandProbe;
     let docker_binary = probe
         .command_path("docker")
@@ -3113,8 +3123,16 @@ fn launch_service_user_mode_session(
         .architecture
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
-    let qemu_binary = find_first_command(probe, qemu_user_candidates_for_arch(&architecture))
-        .unwrap_or_else(|| project_dir.join("work").join("missing-qemu-user"));
+    let candidates = qemu_user_candidates_for_arch(&architecture);
+    let Some(qemu_binary) = find_first_command(probe, candidates) else {
+        return persist_failed_launch(
+            project_dir,
+            store,
+            &recipe,
+            plan.launch(),
+            missing_service_runtime_diagnostic(&run_id, &architecture, candidates),
+        );
+    };
     let manager = ServiceUserModeManager::new();
     let prepared = match manager.prepare(
         ServiceUserModeRequest::new(
@@ -4040,6 +4058,35 @@ fn native_system_preparation_error(
     )
 }
 
+fn missing_service_runtime_diagnostic(
+    run_id: &str,
+    arch: &str,
+    candidates: &[&str],
+) -> DiagnosticRecord {
+    let detail = if candidates.is_empty() {
+        format!("no user-mode emulator is defined for architecture {arch}")
+    } else {
+        format!(
+            "missing user-mode emulator for {arch}. Expected {}",
+            candidates.join(" or ")
+        )
+    };
+    DiagnosticRecord::new(
+        run_id.to_string(),
+        DiagnosticPhase::Preparation,
+        DiagnosticOwner::Substrate,
+        DiagnosticClass::SubstrateUnavailable,
+        Some("qemu-user-missing".into()),
+        DiagnosticSeverity::High,
+        DiagnosticConfidence::High,
+        DiagnosticActionability::RequiresSubstrateFix,
+        detail,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
 fn missing_qemu_runtime_diagnostic(run_id: &str, family_id: &str) -> DiagnosticRecord {
     DiagnosticRecord::new(
         run_id.to_string(),
@@ -4050,10 +4097,10 @@ fn missing_qemu_runtime_diagnostic(run_id: &str, family_id: &str) -> DiagnosticR
         DiagnosticSeverity::High,
         DiagnosticConfidence::High,
         DiagnosticActionability::RequiresSubstrateFix,
-        format!("no compatible QEMU executable was found for family {family_id}"),
+        format!("no executable service or fat-qemu-direct wrapper for {family_id}. Stock QEMU cannot run the wrapper protocol"),
         Vec::new(),
         Vec::new(),
-        vec!["install the required QEMU system emulator and rerun `fat doctor`".to_string()],
+        vec!["check the service executable or select a compatible system profile".to_string()],
     )
 }
 
@@ -4713,6 +4760,21 @@ mod tests {
                 "/bin/init".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn service_candidates_never_cross_word_size_or_byte_order() {
+        for arch in ["arm64", "aarch64"] {
+            assert_eq!(
+                super::qemu_user_candidates_for_arch(arch),
+                &["qemu-aarch64"]
+            );
+        }
+        assert_eq!(
+            super::qemu_user_candidates_for_arch("mipsel"),
+            &["qemu-mipsel"]
+        );
+        assert!(super::qemu_user_candidates_for_arch("unknown").is_empty());
     }
 
     #[test]
@@ -5558,7 +5620,9 @@ fn launch_qemu_direct_session(
     probe: &impl CommandProbe,
 ) -> DynResult<()> {
     let readiness_goals = plan.readiness_goals.clone();
-    let Some(qemu_binary) = find_first_command(probe, qemu_candidates_for_family(family_id)) else {
+    // This legacy adapter speaks FAT's --family/--placement protocol.
+    // A stock qemu-system-* binary cannot consume these arguments.
+    let Some(qemu_binary) = probe.command_path("fat-qemu-direct") else {
         let run_id = plan.run.record.run_id.clone();
         return persist_failed_launch(
             project_dir,
@@ -7301,33 +7365,14 @@ fn architecture_for_signals(signals: &[String]) -> String {
     "unknown".to_string()
 }
 
-fn qemu_candidates_for_family(family_id: &str) -> &'static [&'static str] {
-    match family_id {
-        "linux-router-arm" | "linux-medical-appliance-arm" => {
-            &["qemu-system-arm", "qemu-system-aarch64"]
-        }
-        "linux-gateway-arm64" => &["qemu-system-aarch64", "qemu-system-arm"],
-        "linux-router-mips" | "linux-camera-mips" => &[
-            "qemu-system-mipsel",
-            "qemu-system-mips",
-            "qemu-system-mipseb",
-        ],
-        _ => &[
-            "qemu-system-arm",
-            "qemu-system-aarch64",
-            "qemu-system-mipsel",
-        ],
-    }
-}
-
 fn qemu_user_candidates_for_arch(architecture: &str) -> &'static [&'static str] {
     match architecture {
         "armel" | "armhf" | "arm" => &["qemu-arm"],
-        "aarch64" | "arm64" => &["qemu-aarch64", "qemu-arm"],
-        "mipsel" => &["qemu-mipsel", "qemu-mips"],
+        "aarch64" | "arm64" => &["qemu-aarch64"],
+        "mipsel" => &["qemu-mipsel"],
         "mips" | "mipseb" => &["qemu-mips", "qemu-mipseb"],
         "x86_64" => &["qemu-x86_64"],
-        _ => &["qemu-arm", "qemu-aarch64", "qemu-mipsel", "qemu-mips"],
+        _ => &[],
     }
 }
 

@@ -167,6 +167,14 @@ impl StrategyEngine {
         let mut filtered_out = Vec::new();
 
         for contract in self.registry.driver_contracts() {
+            if contract.backend_id == "docker-native" {
+                filtered_out.push(StrategyRejectedCandidate {
+                    backend_id: contract.backend_id.clone(),
+                    display_name: contract.display_name.clone(),
+                    reasons: vec!["Docker Native has no emulation launch adapter".into()],
+                });
+                continue;
+            }
             let mut hard_reasons = Vec::new();
 
             if let Some(requested_backend) = request.requested_backend.as_deref() {

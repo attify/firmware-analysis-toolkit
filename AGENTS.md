@@ -97,6 +97,10 @@ Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 
 Raw bootloader text analysis stores assignments in `BootloaderSnapshot.raw_env_hints`; these are unvalidated strings, not boot-policy findings or emulation inputs. Keep imported/legacy `env_variables` separate from those hints and from `BootEnvScan` CRC-validated regions. Older snapshots must remain readable.
 
+## Emulation launch contracts
+
+Keep the legacy `fat-qemu-direct` wrapper protocol separate from stock QEMU system arguments. User-mode candidate selection must preserve architecture and byte order. A backend registry entry alone does not establish CLI launch support.
+
 ## BMC emulation
 
 `fat_core::bmc_boot` owns the explicit, hash-pinned flash/vendor-kernel contract. `fat_emulate::bmc_runner` owns native launch arguments; `fat_cli::bmc_emulate` stages private inputs and performs bounded loopback Redfish observations. Reuse FAT native process ownership and lifecycle. FIT boot assets use the validated FDT reader and require SHA-256 integrity checks; never conflate this with signature verification. Record boot-chain bypass, exact asset hashes and each DTB adaptation. Never seed these modes from raw environment hints. Keep NIC subnets distinct and forwarding on loopback. Current BMC validators are the canonical Redfish ServiceRoot probe; reject unsupported validators. Current service readiness must be refreshed and kept separate from process state and historical observations. Vendor images and validation filesystems stay outside Git.

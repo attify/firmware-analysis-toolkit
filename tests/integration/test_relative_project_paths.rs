@@ -18,7 +18,7 @@ fn emulate_relative_project_records_absolute_paths() {
     std::fs::create_dir_all(&projects_dir).expect("projects dir");
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
     make_executable(
-        path_dir.path().join("qemu-system-arm"),
+        path_dir.path().join("fat-qemu-direct"),
         "#!/bin/sh\nprintf 'launch failed\\n' >&2\nexit 7\n",
     );
 

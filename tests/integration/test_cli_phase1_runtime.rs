@@ -15,7 +15,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"firmware-bytes").expect("firmware file");
     make_executable(
-        path_dir.path().join("qemu-system-arm"),
+        path_dir.path().join("fat-qemu-direct"),
         "#!/bin/sh\nprintf 'phase1-launch-ok\\n'\nexit 0\n",
     );
     let ssh_args_log = path_dir.path().join("ssh-args.log");

@@ -34,6 +34,7 @@
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
+- QEMU selection rejects incompatible ARM64 and MIPS fallbacks. Stock QEMU no longer receives legacy wrapper flags, and Docker Native is unavailable for emulation.
 - `analyze` supplies the full inventory of ELF executables and shared objects
   to plugins and reports the number of records provided.
 - `analyze` measures userspace architecture and counts executables and shared
