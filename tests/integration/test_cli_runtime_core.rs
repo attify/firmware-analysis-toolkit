@@ -3915,3 +3915,78 @@ where
         })
         .collect()
 }
+
+#[test]
+fn finite_service_without_runtime_handoff_finishes_without_live_endpoints() {
+    for output in ["finished", r#"{"endpoints":[]}"#] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let firmware = root.join("demo.bin");
+        std::fs::write(&firmware, b"fixture").unwrap();
+        let fat = || Command::new(env!("CARGO_BIN_EXE_fat"));
+        let new = fat()
+            .arg("new")
+            .arg(&firmware)
+            .arg("--projects-dir")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(new.status.success(), "{new:?}");
+        let project = root.join("demo");
+        std::fs::write(
+            project.join("analysis/signals.txt"),
+            "arch:armel\nfs:squashfs\nservice:/usr/sbin/sample\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join("extracted/usr/sbin")).unwrap();
+        make_executable(project.join("extracted/usr/sbin/sample"));
+        make_executable_with_contents(
+            root.join("qemu-arm"),
+            &format!("#!/bin/sh\necho '{output}'\n"),
+        );
+        let emulate = |args: &[&str]| {
+            fat()
+                .env("PATH", root)
+                .args(["emulate", "--project"])
+                .arg(&project)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let launch = emulate(&[
+            "--backend",
+            "qemu-direct",
+            "--substrate-policy",
+            "service-first",
+            "--port",
+            "31415",
+        ]);
+        assert!(launch.status.success(), "{launch:?}");
+        let fields = parse_keyed_output(&String::from_utf8_lossy(&launch.stdout));
+        let store = RuntimeStore::open(&project).unwrap();
+        let sid = &fields["session"];
+        let rid = &fields["run"];
+        let run = store.read_run(sid, rid).unwrap();
+        assert_eq!(run.status, fat_core::runs::RunStatus::Completed);
+        assert!(run.active_endpoints.is_empty());
+        assert_ne!(
+            ProjectDb::open(&project)
+                .unwrap()
+                .get("demo")
+                .unwrap()
+                .unwrap()
+                .status,
+            ProjectStatus::Emulating
+        );
+        assert_ne!(
+            run.goal_progress_delta.to,
+            fat_core::sessions::GoalProgress::Achieved
+        );
+        let status = emulate(&["--status"]);
+        assert!(status.status.success(), "{status:?}");
+        assert!(String::from_utf8_lossy(&status.stdout).contains("run-status: completed"));
+        let artifacts = store.read_run_artifacts(sid, rid).unwrap();
+        assert!(!artifacts.iter().any(|a| a.subkind == "http-probe-state"));
+        assert!(artifacts.iter().any(|a| a.subkind == "launch-stdout"));
+    }
+}

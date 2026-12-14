@@ -248,7 +248,7 @@ pub fn run(
     }
     parse_substrate_preference(substrate_policy.as_deref())?;
 
-    let result = launch_session(
+    let status = launch_session(
         &project_dir,
         &store,
         &project_record,
@@ -261,13 +261,13 @@ pub fn run(
         experimental_rehosting,
         accept_degraded_rehosting,
         kernel_class,
-    );
-    if result.is_ok() {
+    )?;
+    if status != RunStatus::Completed {
         let mut running_project = project_record;
         running_project.status = ProjectStatus::Emulating;
         db.save(&running_project)?;
     }
-    result
+    Ok(())
 }
 
 fn resolve_project_dir(project: Option<PathBuf>) -> DynResult<PathBuf> {
@@ -404,7 +404,7 @@ fn launch_session(
     experimental_rehosting: bool,
     accept_degraded_rehosting: bool,
     kernel_class: Option<String>,
-) -> DynResult<()> {
+) -> DynResult<RunStatus> {
     // Resolve an explicit --pack up front so an invalid one fails fast, before
     // any session records are written.
     let explicit_pack = crate::rehost_cmd::resolve_pack_for_emulate(pack.as_deref(), &[])?;
@@ -593,7 +593,7 @@ fn launch_session(
         }
         let run = store.read_run(plan.session.session_id.as_str(), current_run_id.as_str())?;
         if !run_status_is_failed(run.status) {
-            return Ok(());
+            return Ok(run.status);
         }
         let diagnostics = store
             .read_run_diagnostics(plan.session.session_id.as_str(), current_run_id.as_str())?;
@@ -1588,7 +1588,7 @@ pub(crate) fn stop_session(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string());
+        .stopped_at(current_timestamp_string());
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
     fat_plugin_host::dispatch_run_analysis(
@@ -3106,19 +3106,31 @@ fn launch_service_user_mode_session(
         }
     };
 
-    let mut active = plan
-        .launch()
+    // launch() has already waited for the launcher. Only an explicit,
+    // nonempty handoff describes a separate runtime after that exit.
+    let handoff = launch_result.launch_manifest.as_ref().is_some_and(|m| {
+        !m.endpoints.is_empty() || !m.processes.is_empty() || !m.services.is_empty()
+    });
+    let mut session = plan.launch();
+    if !handoff {
+        session.run.record.active_endpoints.clear();
+    }
+    let mut active = session
         .into_active_run()
         .preparing_at(current_timestamp_string())
         .launching_at(current_timestamp_string())
-        .running_at(current_timestamp_string())
-        .with_supervision(
+        .running_at(current_timestamp_string());
+    if handoff {
+        active = active.with_supervision(
             fat_core::runs::SupervisionMode::ProbeOnStatus,
             fat_core::runs::HealthState::Unknown,
             None,
         );
-    for endpoint in &launch_result.endpoints {
-        active = active.reattach_endpoint(endpoint.clone());
+        for endpoint in &launch_result.endpoints {
+            active = active.reattach_endpoint(endpoint.clone());
+        }
+    } else {
+        active = active.stopped_at(current_timestamp_string());
     }
 
     store.write_recipe(active.session().session_id(), &recipe)?;
@@ -3132,7 +3144,11 @@ fn launch_service_user_mode_session(
         &readiness_goals,
         active.run_record().active_endpoints.as_slice(),
         SurfaceReadiness::Ready,
-        "service runner launched with qemu-user staging",
+        if handoff {
+            "service runner returned a runtime manifest"
+        } else {
+            "service launcher exited without a runtime handoff"
+        },
     ))?;
 
     write_runtime_log_artifact(
@@ -6192,7 +6208,7 @@ fn stop_managed_linux_vm_session(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string())
+        .stopped_at(current_timestamp_string())
         .with_supervisor_runtime(None, None, None);
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
@@ -6392,7 +6408,7 @@ fn complete_supervised_session_stop(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string())
+        .stopped_at(current_timestamp_string())
         .with_supervisor_runtime(None, None, None);
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
@@ -7248,7 +7264,7 @@ fn attempt_idle_stop(
         view.session,
         fat_emulate::EmulationRun::new(view.run),
     );
-    let completed = session.into_active_run().completed_at(stopped_at.clone());
+    let completed = session.into_active_run().stopped_at(stopped_at.clone());
     let _ = store.write_session(completed.session_record());
     let _ = store.write_run(completed.run_record());
     let _ = store.append_diagnostic_index(&DiagnosticRecord::new(
