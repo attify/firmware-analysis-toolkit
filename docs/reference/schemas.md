@@ -56,3 +56,14 @@ Structured output carries a `schema_version` (or an equivalent manifest version)
 - Presentation flags (`--details`, `--width`, color) do not change the JSON model.
 - Diagnostics are part of the model. Rejected candidates and unresolved branches are intentionally retained rather than suppressed.
 - Runtime-data manifests use their own `data_version` and per-file SHA-256 pins. See [Runtime data](../runtime.md).
+
+## Envelope measurements
+
+The report compares the first 32 bytes with the mean entropy of the next
+2 to 32 complete windows of the same size. `lower_entropy_prefix_len` is 32
+when the first sample is more than one bit per byte below that mean and the
+whole file measures at least 6.5 bits per byte. Otherwise the field is null.
+`reference_prefix_len` counts
+matching bytes against a supplied reference. Neither measurement establishes
+a header boundary. The legacy `likely_plaintext_header_len` field remains
+present with a null value.

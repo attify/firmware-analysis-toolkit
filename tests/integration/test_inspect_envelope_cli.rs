@@ -266,7 +266,7 @@ fn fat_inspect_envelope_json_exposes_schema_version() {
 }
 
 #[test]
-fn fat_inspect_envelope_detects_shared_plaintext_header_with_opaque_payload() {
+fn fat_inspect_envelope_labels_entropy_sample_without_guessing_a_header() {
     let dir = tempdir().expect("tempdir");
     let blob = dir.path().join("wrapped.bin");
 
@@ -293,9 +293,10 @@ fn fat_inspect_envelope_detects_shared_plaintext_header_with_opaque_payload() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("plaintext header"));
     for needle in [
         "Opaque wrapper likely",
-        "Likely plaintext header span: 0x20",
+        "Lower-entropy prefix sample: 32 bytes",
     ] {
         assert!(
             stdout.contains(needle),

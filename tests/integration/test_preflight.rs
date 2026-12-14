@@ -91,9 +91,10 @@ fn test_preflight_cli_renders_ranked_report() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("linux-router-arm"));
-    assert!(stdout.contains("family linux-router-arm"));
+    assert!(stdout.contains("primary family: linux-router-arm"));
+    assert!(stdout.contains("architecture input: arch:armel (supplied)"));
     assert!(stdout.contains("preferred backend:"));
-    assert!(stdout.contains("FirmAE [firmae] (0.95) - unavailable"));
+    assert!(stdout.contains("FirmAE [firmae] (score 0.95) - unavailable"));
     assert!(stdout.contains("available backends:"));
     assert!(stdout.contains("unavailable backends:"));
 }
@@ -272,7 +273,7 @@ fn test_preflight_cli_surfaces_incomplete_native_arm64_firmae_recipe() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("FirmAE [firmae] (0.95) - unavailable"),
+        stdout.contains("FirmAE [firmae] (score 0.95) - unavailable"),
         "{stdout}"
     );
     assert!(
@@ -311,11 +312,11 @@ fn test_preflight_cli_requires_upstream_recipe_when_managed_bundle_exists() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("FirmAE [firmae] (0.95) - unavailable"),
+        stdout.contains("FirmAE [firmae] (score 0.95) - unavailable"),
         "{stdout}"
     );
     assert!(
-        !stdout.contains("FirmAE [firmae] (0.95) - available"),
+        !stdout.contains("FirmAE [firmae] (score 0.95) - available"),
         "{stdout}"
     );
 }
@@ -649,7 +650,7 @@ fn test_preflight_cli_does_not_fallback_to_firmae_command_without_bundle() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("FirmAE [firmae] (0.95) - unavailable"),
+        stdout.contains("FirmAE [firmae] (score 0.95) - unavailable"),
         "{stdout}"
     );
     assert!(
@@ -657,7 +658,7 @@ fn test_preflight_cli_does_not_fallback_to_firmae_command_without_bundle() {
         "{stdout}"
     );
     assert!(
-        !stdout.contains("FirmAE [firmae] (0.95) - available"),
+        !stdout.contains("FirmAE [firmae] (score 0.95) - available"),
         "{stdout}"
     );
 }

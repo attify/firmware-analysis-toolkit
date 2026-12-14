@@ -17,6 +17,15 @@
 
 ### Fixed
 
+- `analyze` measures userspace architecture and counts executables and shared
+  libraries from ELF headers. It distinguishes a configured init path from
+  BusyBox presence. `preflight` reports the architecture signal's source.
+- `extract` separates root filesystem totals from all output, reports partial
+  artifact counts and excludes systemd units from kernel candidates.
+- `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
+  matched files and wraps long rows. `observe net` and `debug suggest` identify
+  saved endpoints and their recorded run status.
+
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
   accepted node. A run does not establish a partition boundary.

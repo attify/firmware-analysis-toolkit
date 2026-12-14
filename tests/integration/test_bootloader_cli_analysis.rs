@@ -256,7 +256,7 @@ fn fat_analyze_prefers_explicit_artifact_signals_over_loose_strings() {
     let signals = std::fs::read_to_string(project_dir.join("analysis").join("signals.txt"))
         .expect("signals file");
     assert!(signals.contains("arch:armel"), "{signals}");
-    assert!(signals.contains("init:busybox"), "{signals}");
+    assert!(signals.contains("busybox:present"), "{signals}");
     assert!(signals.contains("web:cgi"), "{signals}");
     assert!(signals.contains("fs:jffs2"), "{signals}");
     assert!(!signals.contains("arch:mips"), "{signals}");

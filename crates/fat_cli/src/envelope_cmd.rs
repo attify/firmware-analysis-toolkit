@@ -18,7 +18,9 @@ pub struct EnvelopeReport {
     pub ecb_assessment: String,
     pub reason: String,
     pub evidence: Vec<String>,
+    // Retain the legacy key. This heuristic does not parse a header boundary.
     pub likely_plaintext_header_len: Option<usize>,
+    pub lower_entropy_prefix_len: Option<usize>,
     pub reference_prefix_len: Option<usize>,
     pub repetition: RepetitionMeasurements,
 }
@@ -36,8 +38,6 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
     let duplicate_block_count = repetition.duplicate_block_count;
     let total_block_count = repetition.total_block_count;
     let reference_prefix_len = reference.map(|other| common_prefix_len(bytes, other));
-    let likely_plaintext_header_len =
-        reference_prefix_len.or_else(|| detect_plaintext_header_len(bytes, entropy));
 
     let mut evidence = vec![
         format!("Entropy: {:.2}/8.0", entropy),
@@ -67,8 +67,14 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
         evidence.push(format!("Shared prefix with reference: {prefix_len} bytes"));
     }
 
-    if let Some(header_len) = likely_plaintext_header_len {
-        evidence.push(format!("Likely plaintext header span: 0x{header_len:X}"));
+    let lower_entropy_prefix_len = prefix_samples(bytes).and_then(|(first, mean, count)| {
+        evidence.push(format!(
+            "32-byte entropy samples: first {first:.2}, next {count} average {mean:.2} bits/byte"
+        ));
+        (entropy >= 6.5 && first + 1.0 < mean).then_some(32)
+    });
+    if let Some(sample_len) = lower_entropy_prefix_len {
+        evidence.push(format!("Lower-entropy prefix sample: {sample_len} bytes"));
     }
 
     let (classification, ecb_assessment, confidence, reason) =
@@ -117,7 +123,8 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
         ecb_assessment,
         reason,
         evidence,
-        likely_plaintext_header_len,
+        likely_plaintext_header_len: None,
+        lower_entropy_prefix_len,
         reference_prefix_len,
         repetition,
     }
@@ -234,19 +241,17 @@ fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
         .count()
 }
 
-fn detect_plaintext_header_len(bytes: &[u8], total_entropy: f64) -> Option<usize> {
-    if bytes.len() < 96 {
+// A 32-byte sample can have at most 5 bits/byte of empirical entropy.
+// Comparing it with a single large window biases even uniform random data.
+fn prefix_samples(bytes: &[u8]) -> Option<(f64, f64, usize)> {
+    let mut samples = bytes.chunks_exact(32);
+    let first = shannon_entropy(samples.next()?);
+    let count = samples.len().min(32);
+    if count < 2 {
         return None;
     }
-    let header = &bytes[..32];
-    let body = &bytes[32..usize::min(bytes.len(), 32 + 1024)];
-    let header_entropy = shannon_entropy(header);
-    let body_entropy = shannon_entropy(body);
-    if header_entropy + 1.0 < body_entropy && total_entropy >= 6.5 {
-        Some(32)
-    } else {
-        None
-    }
+    let mean = samples.take(count).map(shannon_entropy).sum::<f64>() / count as f64;
+    Some((first, mean, count))
 }
 
 #[cfg(test)]
@@ -354,6 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn uniformly_distributed_bytes_have_no_low_entropy_prefix() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        let report = analyze_envelope(&bytes, None);
+        assert_eq!(report.lower_entropy_prefix_len, None);
+        assert!(report
+            .evidence
+            .iter()
+            .any(|s| s.contains("first 5.00, next 32 average 5.00")));
+        assert!(super::prefix_samples(&bytes[..95]).is_none());
+    }
+
+    #[test]
     fn reference_comparison_reports_longest_common_prefix() {
         let mut left = vec![0x55, 0xAA, 0x01, 0x02];
         left.extend_from_slice(&pseudo_random_bytes(512));
@@ -362,6 +379,8 @@ mod tests {
 
         let report = analyze_envelope(&left, Some(&right));
         assert_eq!(report.reference_prefix_len, Some(4));
+        assert_eq!(report.likely_plaintext_header_len, None);
+        assert_eq!(report.lower_entropy_prefix_len, None);
     }
 
     #[test]
