@@ -66,12 +66,25 @@ fn runtime_validation_distinguishes_listener_bind_from_http_reply_and_process_ch
             )
             .with_uri("http://127.0.0.1:8080")
             .with_port(8080),
+            RuntimeSurfaceRecord::new(
+                "demo",
+                "target-demo",
+                "session-1",
+                "run-1",
+                "web",
+                "service",
+                "http://127.0.0.2:8080",
+                SurfaceReadiness::Ready,
+            )
+            .with_uri("http://127.0.0.2:8080")
+            .with_port(8080),
         ],
     )
     .with_summary("service listener is bound but no reply yet");
     let snapshot = RuntimeValidationSnapshot {
         shell_surface_ready: true,
         service_surface_ready: true,
+        listener_surface_ids: vec![readiness.surfaces[1].surface_id.clone()],
         process_snapshot_present: true,
         process_chain_observed: true,
         ..RuntimeValidationSnapshot::default()
@@ -97,6 +110,10 @@ fn runtime_validation_distinguishes_listener_bind_from_http_reply_and_process_ch
         .find(|surface| surface.kind == "service")
         .expect("service surface");
     assert_eq!(service_surface.readiness, SurfaceReadiness::Validated);
+    assert_eq!(updated.surfaces[2], readiness.surfaces[2]);
+    // The historical goal may persist without validating any other row.
+    let replay = apply_runtime_validation(&recipe, &updated, &RuntimeValidationSnapshot::default());
+    assert_eq!(replay.surfaces, updated.surfaces);
     assert_eq!(
         service_surface.validation_note.as_deref(),
         Some("listener bind observed")

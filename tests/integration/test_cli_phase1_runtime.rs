@@ -130,7 +130,25 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     );
     assert_eq!(readiness.session_id, session_id.as_str());
     assert_eq!(readiness.target_id, target_id);
-    assert!(!readiness.surfaces.is_empty());
+    // The launcher stub only declares a forward. It never starts a service.
+    assert!(readiness
+        .requested_goals
+        .iter()
+        .any(|goal| goal == "listener-bind"));
+    assert!(!readiness
+        .validated_goals
+        .iter()
+        .any(|goal| goal == "listener-bind"));
+    let forward = readiness
+        .surfaces
+        .iter()
+        .find(|surface| surface.name == "port-8080")
+        .expect("recorded forward");
+    assert_eq!(
+        forward.readiness,
+        fat_core::rehosting::SurfaceReadiness::Ready
+    );
+    assert!(forward.validation_note.is_none());
 
     let status_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -188,9 +206,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(debug_stdout.contains("surface shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(debug_stdout.contains("surface debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(debug_stdout.contains("surface monitor [monitor] state=ready: tcp://127.0.0.1:10024"));
-    assert!(
-        debug_stdout.contains("surface port-8080 [forwarded-port] state=validated: 127.0.0.1:8080")
-    );
+    assert!(debug_stdout.contains("surface port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
     assert!(debug_stdout.contains("capability: observe-supported"));
     assert!(debug_stdout.contains("capability: diagnostics-supported"));
 
@@ -231,7 +247,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(observe_net_stdout
         .contains("network debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(observe_net_stdout
-        .contains("network port-8080 [forwarded-port] state=validated: 127.0.0.1:8080"));
+        .contains("network port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
 
     let debug_shell_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())

@@ -22,6 +22,7 @@ pub struct RuntimeValidationSnapshot {
     pub process_names: Vec<String>,
     pub existing_paths: Vec<String>,
     pub listener_ports: Vec<u16>,
+    pub listener_surface_ids: Vec<String>,
     pub http_reply_ports: Vec<u16>,
 }
 
@@ -122,7 +123,8 @@ pub fn apply_runtime_validation(
                     .iter()
                     .any(|goal| goal == "reference-bootstrap"),
                 "service" | "port-forward" => {
-                    validated_goals.iter().any(|goal| goal == "listener-bind")
+                    (validated_goals.iter().any(|goal| goal == "listener-bind")
+                        && snapshot.listener_surface_ids.contains(&surface.surface_id))
                         || (validated_goals.iter().any(|goal| goal == "http-validation")
                             && surface
                                 .uri

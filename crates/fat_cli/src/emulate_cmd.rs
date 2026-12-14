@@ -1521,6 +1521,7 @@ fn prepare_emux_reference_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -1680,6 +1681,7 @@ fn refresh_native_system_status(
             &project_record,
             view.session.session_id.as_str(),
             view.run.run_id.as_str(),
+            &[],
         )?;
         return load_runtime_view(store, Some(view.session.session_id.as_str()))?
             .ok_or_else(|| "native system runtime view disappeared during refresh".into());
@@ -1979,6 +1981,7 @@ fn promote_runtime_validation_state(
     project_record: &fat_core::project::Project,
     session_id: &str,
     run_id: &str,
+    observed_endpoints: &[fat_core::runs::RuntimeEndpoint],
 ) -> DynResult<()> {
     let Some(recipe) = load_rehosting_recipe_record(store, session_id, run_id)? else {
         return Ok(());
@@ -2034,7 +2037,13 @@ fn promote_runtime_validation_state(
     let artifacts = store
         .read_run_artifacts(session_id, run_id)
         .unwrap_or_default();
-    let snapshot = runtime_validation_snapshot(&readiness, &run, &artifacts, connected.as_ref());
+    let snapshot = runtime_validation_snapshot(
+        &readiness,
+        &run,
+        &artifacts,
+        connected.as_ref(),
+        observed_endpoints,
+    );
     let validated = apply_runtime_validation(&recipe, &readiness, &snapshot);
     store.write_readiness_report(&validated)?;
 
@@ -2063,6 +2072,7 @@ fn runtime_validation_snapshot(
     run: &fat_core::runs::RunRecord,
     artifacts: &[ArtifactRecord],
     connected: Option<&HttpProbeTarget>,
+    observed_endpoints: &[fat_core::runs::RuntimeEndpoint],
 ) -> RuntimeValidationSnapshot {
     let mut snapshot = RuntimeValidationSnapshot::default();
 
@@ -2081,16 +2091,28 @@ fn runtime_validation_snapshot(
             // Only a direct service reached in this validation pass supplies
             // a listener port. A saved state or a host forward is insufficient.
             "service" if matches!(run.status, RunStatus::Running | RunStatus::DegradedRunning) => {
-                if let Some(target) = connected
-                    && surface.session_id == run.session_id
-                    && surface.run_id == run.run_id
-                    && surface.name == target.surface_name
-                    && surface.host.as_deref() == Some(target.host.as_str())
-                    && surface.port == Some(target.port)
+                let (Some(host), Some(port)) = (&surface.host, surface.port) else {
+                    continue;
+                };
+                let observed = connected.is_some_and(|target| {
+                    target.surface_name == surface.name
+                        && &target.host == host
+                        && target.port == port
+                }) || observed_endpoints.iter().any(|endpoint| {
+                    endpoint.kind == fat_core::runs::RuntimeEndpointKind::Service
+                        && endpoint.name == surface.name
+                        && &endpoint.host == host
+                        && endpoint.port == port
+                });
+                if observed && surface.session_id == run.session_id && surface.run_id == run.run_id
                 {
                     snapshot.service_surface_ready = true;
                     snapshot.service_listener_bound = true;
-                    push_unique(&mut snapshot.listener_ports, target.port);
+                    push_unique(&mut snapshot.listener_ports, port);
+                    push_unique(
+                        &mut snapshot.listener_surface_ids,
+                        surface.surface_id.clone(),
+                    );
                 }
             }
             _ => {}
@@ -3153,6 +3175,7 @@ fn launch_service_user_mode_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -4445,7 +4468,7 @@ mod tests {
             if let Some(contents) = contents {
                 std::fs::write(&path, contents).unwrap();
             }
-            let snapshot = runtime_validation_snapshot(&report, &run, &captures, None);
+            let snapshot = runtime_validation_snapshot(&report, &run, &captures, None, &[]);
             assert!(snapshot.service_snapshot_present && snapshot.network_snapshot_present);
             assert!(!snapshot.service_surface_ready);
             assert!(!snapshot.service_listener_bound);
@@ -4467,12 +4490,29 @@ mod tests {
             .with_port(443),
         );
         let connected = super::select_http_probe_target(&report).unwrap();
-        let current = runtime_validation_snapshot(&report, &run, &captures, Some(&connected));
+        let other_host = RuntimeSurfaceRecord::new(
+            "project",
+            "target",
+            "session",
+            &run.run_id,
+            "current",
+            "service",
+            "other:443",
+            SurfaceReadiness::Ready,
+        )
+        .with_host("other")
+        .with_port(443);
+        report.surfaces.push(other_host);
+        let current = runtime_validation_snapshot(&report, &run, &captures, Some(&connected), &[]);
         assert!(current.service_surface_ready && current.service_listener_bound);
         assert_eq!(current.listener_ports, [443]);
+        assert_eq!(
+            current.listener_surface_ids,
+            [report.surfaces[0].surface_id.clone()]
+        );
 
         let assert_unverified = |run: &RunRecord, report: &ReadinessReport, measured| {
-            let snapshot = runtime_validation_snapshot(report, run, &captures, measured);
+            let snapshot = runtime_validation_snapshot(report, run, &captures, measured, &[]);
             assert!(!snapshot.service_surface_ready);
             assert!(!snapshot.service_listener_bound);
             assert!(snapshot.listener_ports.is_empty());
@@ -5580,6 +5620,7 @@ fn launch_qemu_direct_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -6072,6 +6113,13 @@ fn prepare_managed_linux_vm_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        if upstream_launch_result.is_some() {
+            // Only the upstream observation contains the services reached
+            // during this launch. The planned forwards are separate.
+            &runtime_status.endpoints
+        } else {
+            &[]
+        },
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
