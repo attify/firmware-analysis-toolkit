@@ -23,10 +23,6 @@
 
 ### Fixed
 
-- Runtime confidence includes pack goals, distinguishes partial validation and flags missing guest file checks.
-
-- Finite service launches without a runtime handoff finish with no active endpoints. Stopping a run preserves goal progress.
-
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
@@ -40,6 +36,8 @@
   architecture guess from incomplete evidence.
 - `extract` separates root filesystem totals from all output, reports partial
   artifact counts and excludes systemd units from kernel candidates.
+- Runtime confidence includes pack goals, distinguishes partial validation and flags missing guest file checks.
+- Finite service launches without a runtime handoff finish with no active endpoints. Stopping a run preserves goal progress.
 - Native JFFS2 extraction skips device metadata without discarding valid
   regular files. The extraction summary groups repeated failure reasons.
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
