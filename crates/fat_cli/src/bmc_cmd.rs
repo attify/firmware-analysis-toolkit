@@ -3,9 +3,19 @@ use fat_analyze::{
     bmc::{inspect_bytes, BmcOptions},
     boot_env::EnvScanOptions,
 };
-use fat_core::bmc::BmcInspectionReport;
+use fat_core::{
+    bmc::BmcInspectionReport,
+    boot_env::BootEnvironment,
+    fit::{FitBlob, FitConfiguration},
+};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, error::Error, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
@@ -78,6 +88,9 @@ fn render(report: &BmcInspectionReport, details: bool) -> String {
         .unwrap_or_default()
         .to_string_lossy();
     let mut view = Report::new(&format!("BMC inspection · {name}"));
+    for blob in &report.fit.blobs {
+        render_fit(&mut view, blob, details);
+    }
     if !report.identity.is_empty() {
         view.section("Platform evidence");
         for item in &report.identity {
@@ -123,90 +136,6 @@ fn render(report: &BmcInspectionReport, details: bool) -> String {
             .collect::<Vec<_>>();
         view.table(&["Offset", "Format", "Size"], &rows);
     }
-    if !report.fit.blobs.is_empty() {
-        view.section("FIT authentication metadata");
-        for blob in &report.fit.blobs {
-            view.kv(
-                "FIT",
-                format!("0x{:08x} · {} bytes", blob.offset, blob.size),
-            );
-            if let Some(description) = &blob.description {
-                view.kv("Description", description);
-            }
-            if let Some(config) = &blob.default_configuration {
-                view.kv("Default configuration", config);
-            }
-            if !blob.complete {
-                view.kv("Metadata", "Incomplete; see JSON diagnostics");
-            }
-            let rows = blob
-                .images
-                .iter()
-                .map(|image| {
-                    let algorithms = image
-                        .hashes
-                        .iter()
-                        .filter_map(|h| h.algorithm.as_deref())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    vec![
-                        image.name.clone(),
-                        algorithms,
-                        image.signatures.len().to_string(),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                view.table(&["Image", "Hash algorithms", "Signature nodes"], &rows);
-            }
-            for config in &blob.configurations {
-                if details || blob.default_configuration.as_deref() == Some(&config.name) {
-                    let references = config
-                        .references
-                        .iter()
-                        .map(|r| format!("{}={}", r.property, r.images.join(", ")))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if !references.is_empty() {
-                        view.kv(&config.name, references);
-                    }
-                    for sig in &config.signatures {
-                        view.kv(
-                            "Configuration signature",
-                            format!(
-                                "{}: {} ({} bytes)",
-                                sig.node_path,
-                                sig.algorithm.as_deref().unwrap_or("unspecified algorithm"),
-                                sig.value_size
-                            ),
-                        );
-                    }
-                }
-            }
-            if details {
-                for image in &blob.images {
-                    for hash in &image.hashes {
-                        if let Some(value) = &hash.value_hex {
-                            view.kv(&hash.node_path, value);
-                        }
-                    }
-                    for sig in &image.signatures {
-                        view.kv(
-                            &sig.node_path,
-                            format!(
-                                "{} · key {} · {} bytes",
-                                sig.algorithm.as_deref().unwrap_or("unspecified algorithm"),
-                                sig.key_name_hint.as_deref().unwrap_or("unspecified"),
-                                sig.value_size
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-    }
     if !report.fit.control_keys.is_empty() {
         view.section("Device-tree key metadata");
         for key in &report.fit.control_keys {
@@ -224,41 +153,7 @@ fn render(report: &BmcInspectionReport, details: bool) -> String {
         }
     }
     if !report.environment_scan.environments.is_empty() {
-        view.section("Stored U-Boot environments");
-        for env in &report.environment_scan.environments {
-            view.kv(
-                "Region",
-                format!(
-                    "0x{:08x} · {} bytes · {} · CRC valid ({})",
-                    env.offset, env.size, env.format, env.crc_endianness
-                ),
-            );
-            if let Some(flag) = env.redundancy_flag {
-                view.kv("Redundancy flag", format!("0x{flag:02x}"));
-            }
-            view.kv("Variables", env.variables.len().to_string());
-            let rows = env
-                .variables
-                .iter()
-                .filter(|v| {
-                    details
-                        || matches!(
-                            v.key.as_str(),
-                            "bootcmd" | "bootargs" | "verify" | "sig_check" | "bootdelay"
-                        )
-                })
-                .map(|v| {
-                    vec![
-                        v.key.clone(),
-                        v.value.clone(),
-                        format!("0x{:08x}", v.offset),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                view.table(&["Variable", "Stored value", "Offset"], &rows);
-            }
-        }
+        render_environments(&mut view, &report.environment_scan.environments, details);
     }
     if details && !report.trust_markers.is_empty() {
         view.section("Located trust markers");
@@ -294,6 +189,159 @@ fn render(report: &BmcInspectionReport, details: bool) -> String {
         }
     }
     view.finish()
+}
+
+fn render_fit(view: &mut Report, blob: &FitBlob, details: bool) {
+    view.section("FIT · stored metadata (unverified)");
+    view.kv(
+        "FIT",
+        format!("0x{:08x} · {} bytes", blob.offset, blob.size),
+    );
+    if !blob.complete {
+        view.kv("Metadata", "Incomplete, see JSON diagnostics");
+    }
+    if let Some(name) = &blob.default_configuration {
+        view.kv("Default configuration", name);
+        if let Some(config) = blob.configurations.iter().find(|c| &c.name == name) {
+            render_components(view, "Components", config);
+        }
+    }
+    if let Some(description) = &blob.description {
+        view.kv("Description", description);
+    }
+    let rows = blob
+        .images
+        .iter()
+        .map(|image| {
+            let algorithms = image
+                .hashes
+                .iter()
+                .filter_map(|h| h.algorithm.as_deref())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            vec![
+                image.name.clone(),
+                algorithms,
+                image.signatures.len().to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        view.table(&["Image", "Hash algorithms", "Signature nodes"], &rows);
+    }
+    for config in &blob.configurations {
+        if blob.default_configuration.as_deref() != Some(config.name.as_str()) {
+            if !details {
+                continue;
+            }
+            render_components(view, &config.name, config);
+        }
+        for sig in &config.signatures {
+            view.kv(
+                "Configuration signature",
+                format!(
+                    "{}: {} ({} bytes)",
+                    sig.node_path,
+                    sig.algorithm.as_deref().unwrap_or("unspecified algorithm"),
+                    sig.value_size
+                ),
+            );
+        }
+        if details {
+            for hash in &config.hashes {
+                if let Some(value) = &hash.value_hex {
+                    view.kv(&hash.node_path, value);
+                }
+            }
+        }
+    }
+    if details {
+        for image in &blob.images {
+            for hash in &image.hashes {
+                if let Some(value) = &hash.value_hex {
+                    view.kv(&hash.node_path, value);
+                }
+            }
+            for sig in &image.signatures {
+                view.kv(
+                    &sig.node_path,
+                    format!(
+                        "{} · key {} · {} bytes",
+                        sig.algorithm.as_deref().unwrap_or("unspecified algorithm"),
+                        sig.key_name_hint.as_deref().unwrap_or("unspecified"),
+                        sig.value_size
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn render_components(view: &mut Report, label: &str, config: &FitConfiguration) {
+    let references = config
+        .references
+        .iter()
+        .map(|r| format!("{}={}", r.property, r.images.join(", ")))
+        .collect::<Vec<_>>();
+    if !references.is_empty() {
+        view.kv(label, references.join(" · "));
+    }
+}
+
+fn render_environments(view: &mut Report, environments: &[BootEnvironment], details: bool) {
+    view.section("Stored U-Boot environments");
+    let mut regions = Vec::new();
+    // A key can have different values across regions. Retain each source location.
+    let mut variables = BTreeMap::new();
+    for (index, env) in environments.iter().enumerate() {
+        let region = format!("#{}", index + 1);
+        let header = match env.redundancy_flag {
+            Some(flag) => format!("{} 0x{flag:02x}", env.format),
+            None => env.format.clone(),
+        };
+        regions.push(vec![
+            region.clone(),
+            format!("0x{:08x}", env.offset),
+            env.size.to_string(),
+            header,
+            format!("0x{} ({})", env.stored_crc32, env.crc_endianness),
+            env.variables.len().to_string(),
+        ]);
+        for variable in &env.variables {
+            if details
+                || matches!(
+                    variable.key.as_str(),
+                    "bootcmd" | "bootargs" | "verify" | "sig_check" | "bootdelay"
+                )
+            {
+                variables
+                    .entry((&variable.key, &variable.value))
+                    .or_insert_with(Vec::new)
+                    .push(format!("{region} @ 0x{:08x}", variable.offset));
+            }
+        }
+    }
+    view.table(
+        &[
+            "Region",
+            "Offset",
+            "Bytes",
+            "Header / flag",
+            "Valid CRC32",
+            "Vars",
+        ],
+        &regions,
+    );
+    if !variables.is_empty() {
+        let rows = variables
+            .into_iter()
+            .map(|((key, value), locations)| vec![key.clone(), value.clone(), locations.join("\n")])
+            .collect::<Vec<_>>();
+        view.section("Stored variables");
+        view.table(&["Variable", "Stored value", "Region @ offset"], &rows);
+    }
 }
 
 fn sarif_report(report: &BmcInspectionReport, file: &Path) -> DynResult<Value> {

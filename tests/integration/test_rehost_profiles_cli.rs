@@ -290,3 +290,48 @@ fn an_explicitly_named_source_discovers_its_packs() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("example/camera"), "{stdout}");
 }
+
+#[test]
+fn profile_list_labels_columns_and_keeps_long_machine_names_when_stacked() {
+    let list = |width: &str, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .envs([("FAT_COLOR", "never"), ("COLUMNS", width)])
+            .args(["rehost", "profiles", "list"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = list("40", &["--json"]);
+    assert_eq!(json, list("100", &["--json"]));
+    let packs: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert!(packs
+        .iter()
+        .any(|p| p["runtime"]["bmc_boot"]["machine"].as_str().unwrap().len() > 30));
+    for width in [40, 80, 100] {
+        let text = list(&width.to_string(), &[]);
+        assert!(!text.contains('\x1b'));
+        assert!(
+            text.lines().all(|line| line.chars().count() <= width),
+            "{text}"
+        );
+        assert_eq!(text.starts_with('┌'), width >= 64);
+        for label in [
+            "Profile",
+            "Boot mode",
+            "Machine",
+            "full-flash",
+            "vendor-kernel",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+        assert!(text.contains("fmc-model=mx66u51235f"), "{text}");
+        let joined = text.replace('│', "").split_whitespace().collect::<String>();
+        for pack in &packs {
+            for value in [&pack["id"], &pack["runtime"]["bmc_boot"]["machine"]] {
+                assert!(joined.contains(value.as_str().unwrap()), "{text}");
+            }
+        }
+    }
+}
