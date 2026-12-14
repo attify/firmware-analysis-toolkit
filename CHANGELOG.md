@@ -28,6 +28,10 @@
   architecture and filesystem inputs with their sources.
 - `analyze` supplies the full inventory of ELF executables and shared objects
   to plugins and reports the number of records provided.
+- Runtime confidence includes pack goals and distinguishes partial validation.
+  Guest file checks are marked degraded until a runtime collector is available.
+- Finite service launches without a runtime handoff finish with no active
+  endpoints. Stopping a run preserves goal progress.
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.
@@ -36,8 +40,6 @@
   architecture guess from incomplete evidence.
 - `extract` separates root filesystem totals from all output, reports partial
   artifact counts and excludes systemd units from kernel candidates.
-- Runtime confidence includes pack goals, distinguishes partial validation and flags missing guest file checks.
-- Finite service launches without a runtime handoff finish with no active endpoints. Stopping a run preserves goal progress.
 - Native JFFS2 extraction skips device metadata without discarding valid
   regular files. The extraction summary groups repeated failure reasons.
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
