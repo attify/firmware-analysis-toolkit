@@ -5014,21 +5014,13 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         .iter()
         .map(|signal| signal.signal.clone())
         .collect();
-    // Keep plugin selection separate from the complete userspace report.
+    // The inventory has already checked the ELF header and file type. Neither
+    // a basename nor the display limit determines which records are supplied.
     let snapshot = AnalysisSnapshot {
-        binaries: inventory
-            .binaries
-            .iter()
-            .filter(|b| {
-                matches!(
-                    b.name.as_str(),
-                    "alphapd" | "busybox" | "httpd" | "boa" | "goahead"
-                )
-            })
-            .cloned()
-            .collect(),
+        binaries: inventory.binaries.clone(),
         findings: Vec::new(),
     };
+    let plugin_input_count = snapshot.binaries.len();
 
     fs::create_dir_all(project_dir.join("analysis"))?;
     fs::write(project_signals_path(&project_dir), signals.join("\n"))?;
@@ -5066,6 +5058,8 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         .into_iter()
         .map(|line| format!("  {line}")),
     );
+
+    summary_lines.push(plugin_input_summary(plugin_input_count));
 
     // Findings are only known once the analyzer engine has run below, and the
     // summary is registered as a target artifact before dispatch, so the file is
@@ -5139,6 +5133,7 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
             &project_dir,
             &derived_signals,
             &inventory,
+            plugin_input_count,
             findings_count,
         ));
     }
@@ -5148,6 +5143,7 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
             &palette,
             &derived_signals,
             &inventory,
+            plugin_input_count,
             &analysis,
             manifest.rootfs_path.as_deref().unwrap_or(&project_dir),
         );
@@ -5164,11 +5160,19 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     Ok(())
 }
 
+fn plugin_input_summary(count: usize) -> String {
+    format!(
+        "plugin input: {count} ELF {}",
+        if count == 1 { "record" } else { "records" }
+    )
+}
+
 fn analyze_json(
     project: &Project,
     project_dir: &Path,
     signals: &[DerivedSignal],
     inventory: &rootfs_inventory::Inventory,
+    plugin_input_count: usize,
     findings: usize,
 ) -> serde_json::Value {
     let binaries: Vec<serde_json::Value> = inventory
@@ -5194,6 +5198,7 @@ fn analyze_json(
             "signals": signals,
             "binaries": binaries,
             "elf_architectures": inventory.counts,
+            "plugin_input_count": plugin_input_count,
             "unreadable_entries": inventory.unreadable,
             "configured_init": inventory.init.as_deref().map(|path| path.display().to_string()),
             "findings": findings,
@@ -5208,6 +5213,7 @@ fn analyze_panel_lines(
     palette: &crate::style::Palette,
     derived_signals: &[DerivedSignal],
     inventory: &rootfs_inventory::Inventory,
+    plugin_input_count: usize,
     analysis: &fat_plugin_api::AnalysisResult,
     project_dir: &Path,
 ) -> Vec<String> {
@@ -5248,6 +5254,7 @@ fn analyze_panel_lines(
     }
 
     lines.push(String::new());
+    lines.push(plugin_input_summary(plugin_input_count));
     if analysis.findings.is_empty() {
         lines.push(format!(
             "{} {}",
@@ -7043,7 +7050,7 @@ mod tests {
             init: Some(OsStr::from_bytes(b"/sbin/init-\xff").into()),
             ..Default::default()
         };
-        let report = super::analyze_json(&project, Path::new("."), &[], &inventory, 0);
+        let report = super::analyze_json(&project, Path::new("."), &[], &inventory, 0, 0);
         assert_eq!(report["configured_init"], "/sbin/init-\u{fffd}");
     }
 

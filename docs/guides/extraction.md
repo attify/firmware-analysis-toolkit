@@ -67,6 +67,11 @@ init path comes from resolving `/sbin/init` inside the tree.
 these in `signal_evidence`. It labels command-line inputs `supplied` and
 uses `unknown` when saved evidence is absent or disagrees with the list.
 
+The analysis snapshot supplies the full ELF inventory to plugins, including
+files with unfamiliar names. The text list shows up to ten entries. In JSON,
+`plugin_input_count` counts records supplied to the plugin host. Individual
+plugins may use only some records, so this count does not measure their coverage.
+
 ## Native format support
 
 | Format | Support |
