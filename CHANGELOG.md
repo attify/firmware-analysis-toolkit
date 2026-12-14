@@ -4,6 +4,8 @@
 
 ### Added
 
+- `fat sensor-demo` checks a bundled Cortex-M3 UART receiver in QEMU with a digit trace and a masked interrupt control.
+
 - `observe net` and `debug suggest` include recorded run status, network
   source and available timestamps in JSON and saved reports.
 
