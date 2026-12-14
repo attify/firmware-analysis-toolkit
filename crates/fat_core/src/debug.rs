@@ -150,6 +150,9 @@ pub struct ObservedNetworkEntry {
     pub port: u16,
     pub target_port: Option<u16>,
     pub uri: Option<String>,
+    /// State from the run's matching readiness record, never a fresh probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_state: Option<DebugSurfaceState>,
 }
 
 impl ObservedNetworkEntry {
@@ -166,6 +169,7 @@ impl ObservedNetworkEntry {
             port,
             target_port: None,
             uri: None,
+            recorded_state: None,
         }
     }
 

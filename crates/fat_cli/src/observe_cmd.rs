@@ -79,16 +79,20 @@ fn render_process_snapshot(snapshot: &fat_core::debug::ObservedProcessSnapshot) 
 
 pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
     let context = load_context(project_dir, session_id)?;
-    let (snapshot, observed_at) = build_network_snapshot(&context)?;
+    let (mut snapshot, observed_at) = build_network_snapshot(&context)?;
+    if let Some(report) =
+        load_latest_readiness_report(&context.store, &snapshot.session_id, &snapshot.run_id)?
+        && report.session_id == snapshot.session_id
+        && report.run_id == snapshot.run_id
+    {
+        for endpoint in &mut snapshot.endpoints {
+            endpoint.recorded_state = readiness_state_for_network_entry(&report, endpoint);
+        }
+    }
     let contents = crate::debug_cmd::session_report_json(
         &snapshot,
         &context.view.run,
         observed_at.as_deref(),
-    )?;
-    let readiness_report = load_latest_readiness_report(
-        &context.store,
-        &context.view.session.session_id,
-        &context.view.run.run_id,
     )?;
     write_runtime_json_artifact(
         &context.store,
@@ -109,10 +113,7 @@ pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynR
         println!("{contents}");
     } else {
         println!("{}", crate::debug_cmd::session_context(&context.view.run));
-        print!(
-            "{}",
-            render_network_snapshot(&snapshot, readiness_report.as_ref())
-        );
+        print!("{}", render_network_snapshot(&snapshot));
     }
     Ok(())
 }
@@ -138,38 +139,36 @@ fn render_service_snapshot(snapshot: &fat_core::debug::ObservedServiceSnapshot) 
     output
 }
 
-fn render_network_snapshot(
-    snapshot: &fat_core::debug::ObservedNetworkSnapshot,
-    readiness_report: Option<&fat_core::rehosting::ReadinessReport>,
-) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", snapshot.session_id));
-    output.push_str(&format!("run: {}\n", snapshot.run_id));
-    output.push_str(&format!("backend: {}\n", snapshot.backend_id));
-    output.push_str(&format!(
-        "network endpoint count: {}\n",
+fn render_network_snapshot(snapshot: &fat_core::debug::ObservedNetworkSnapshot) -> String {
+    let width = crate::report::terminal_width();
+    let mut output = format!(
+        "backend: {}\nnetwork endpoint count: {}\n",
+        snapshot.backend_id,
         snapshot.endpoints.len()
-    ));
+    );
     for endpoint in &snapshot.endpoints {
-        let rendered = endpoint
+        let address = endpoint
             .uri
-            .as_deref()
-            .map(str::to_string)
+            .clone()
             .unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port));
-        match readiness_state_for_network_entry(readiness_report, endpoint) {
-            Some(state) => output.push_str(&format!(
-                "network {} [{}] state={}: {}\n",
-                endpoint.name,
-                endpoint.surface_kind.as_str(),
-                state.as_str(),
-                rendered
-            )),
-            None => output.push_str(&format!(
-                "network {} [{}]: {}\n",
-                endpoint.name,
-                endpoint.surface_kind.as_str(),
-                rendered
-            )),
+        let state = endpoint
+            .recorded_state
+            .map(|s| format!(" recorded-state={}", s.as_str()))
+            .unwrap_or_default();
+        let row = format!(
+            "network {} [{}]{state}: {address}",
+            endpoint.name,
+            endpoint.surface_kind.as_str()
+        );
+        for (index, line) in crate::terminal_text::wrap(&row, width, false)
+            .iter()
+            .enumerate()
+        {
+            if index > 0 && crate::terminal_text::display_width(line) + 2 <= width {
+                output.push_str("  ");
+            }
+            output.push_str(line.trim_end());
+            output.push('\n');
         }
     }
     output

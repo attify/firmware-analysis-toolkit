@@ -112,6 +112,36 @@ pub(crate) fn session_report_json(
     })
 }
 
+fn display_timestamp(raw: &str) -> String {
+    let Some(timestamp) = raw
+        .strip_prefix("unix-ms:")
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|ms| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+        })
+    else {
+        return raw.to_owned();
+    };
+    let fraction = match timestamp.millisecond() {
+        0 => String::new(),
+        ms => format!(".{ms:03}"),
+    };
+    format!(
+        "{} {:02}:{:02}:{:02}{fraction} UTC",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second()
+    )
+}
+
+fn compact_id(id: &str) -> String {
+    match id.char_indices().rev().nth(9) {
+        Some((start, _)) if start > 0 => format!("…{}", &id[start..]),
+        _ => id.to_owned(),
+    }
+}
+
 /// Stored run state is not a fresh liveness check. EMUX samples its
 /// endpoints separately, so do not call that network result historical.
 pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
@@ -120,19 +150,28 @@ pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
         run_status_label(run.status)
     )];
     if let Some(end) = &run.finished_at {
-        lines.push(format!("Run finished: {end}"));
+        lines.push(format!("Run finished: {}", display_timestamp(end)));
     } else if let Some(start) = &run.started_at {
-        lines.push(format!("Run started: {start}"));
+        lines.push(format!("Run started: {}", display_timestamp(start)));
     }
     if let Some(check) = &run.last_health_check_at {
-        lines.push(format!("Last health check: {check}"));
+        lines.push(format!("Last health check: {}", display_timestamp(check)));
     }
     if run.backend_driver == "emux" {
         lines.push("Network source: EMUX helper".into());
     } else {
         lines.push("Network source: saved endpoints · current availability unchecked".into());
     }
-    lines.join("\n")
+    lines.push(format!(
+        "session: {} · run: {}",
+        compact_id(&run.session_id),
+        compact_id(&run.run_id)
+    ));
+    crate::terminal_text::wrap(&lines.join("\n"), crate::report::terminal_width(), false)
+        .iter()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
@@ -1119,10 +1158,9 @@ fn runtime_surface_record_matches_surface(
 }
 
 pub(crate) fn readiness_state_for_network_entry(
-    readiness_report: Option<&ReadinessReport>,
+    readiness_report: &ReadinessReport,
     endpoint: &ObservedNetworkEntry,
 ) -> Option<DebugSurfaceState> {
-    let readiness_report = readiness_report?;
     let surface = DebugSurface::new(
         endpoint.surface_kind,
         DebugSurfaceState::Registered,
@@ -1141,7 +1179,11 @@ pub(crate) fn readiness_state_for_network_entry(
     readiness_report
         .surfaces
         .iter()
-        .find(|record| runtime_surface_record_matches_surface(record, &surface))
+        .find(|record| {
+            record.session_id == readiness_report.session_id
+                && record.run_id == readiness_report.run_id
+                && runtime_surface_record_matches_surface(record, &surface)
+        })
         .map(|record| debug_surface_state_from_readiness(record.readiness))
 }
 
@@ -1426,19 +1468,31 @@ fn render_surface_report(report: &DebugSurfaceReport) -> String {
 }
 
 fn render_suggestion_report(report: &DebugSuggestionReport) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", report.session_id));
-    output.push_str(&format!("run: {}\n", report.run_id));
-    output.push_str(&format!("backend: {}\n", report.backend_id));
-    output.push_str(&format!("suggestion count: {}\n", report.suggestions.len()));
+    let width = crate::report::terminal_width();
+    let palette = crate::style::Palette::stdout();
+    let mut lines = vec![
+        format!("backend: {}", report.backend_id),
+        format!("suggestion count: {}", report.suggestions.len()),
+    ];
     for suggestion in &report.suggestions {
-        output.push_str(&format!("suggestion: {}\n", suggestion.summary));
-        output.push_str(&format!("  rationale: {}\n", suggestion.rationale));
+        for (prefix, text) in [
+            ("suggestion: ", &suggestion.summary),
+            ("  rationale: ", &suggestion.rationale),
+        ] {
+            lines.extend(crate::terminal_text::prefixed(
+                prefix,
+                &" ".repeat(prefix.len()),
+                text,
+                width,
+                palette,
+            ));
+        }
         if let Some(command) = &suggestion.command {
-            output.push_str(&format!("  command: {command}\n"));
+            // Keep each command intact so a copied line still runs verbatim.
+            lines.push(format!("  command: {command}"));
         }
     }
-    output
+    lines.join("\n") + "\n"
 }
 
 fn normalize_project_dir(project_dir: &Path) -> DynResult<PathBuf> {
@@ -2033,6 +2087,17 @@ fn read_monitor_prompt(stream: &mut impl std::io::Read) -> DynResult<String> {
 #[cfg(all(test, unix))]
 mod bmc_monitor_tests {
     use super::*;
+    #[test]
+    fn saved_session_times_preserve_unknown_formats_and_handle_rollover() {
+        for value in ["legacy", "unix-ms:invalid", "unix-ms:9223372036854775807"] {
+            assert_eq!(display_timestamp(value), value);
+        }
+        assert_eq!(
+            display_timestamp("unix-ms:-1"),
+            "1969-12-31 23:59:59.999 UTC"
+        );
+    }
+
     #[test]
     fn saved_session_labels_do_not_claim_a_current_probe() {
         use fat_core::runs::{RunOrigin, RunRecord, SubstrateKind};
