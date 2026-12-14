@@ -1318,13 +1318,20 @@ fn structure_hit_parts(hit: &ObjectHit) -> (String, Vec<String>) {
             }
         }
     }
-    if let (Some(endianness), Some(inode_count), Some(image_size)) =
-        (&hit.endianness, hit.inode_count, hit.image_size)
-    {
-        metas.push(format!(
-            "{endianness} endian, {inode_count} inodes, {}",
-            render_byte_size(image_size)
-        ));
+    if hit.kind == "container" {
+        if let Some(role) = hit.role.as_deref() {
+            metas.push(role.to_string());
+        }
+    }
+    if let Some(endianness) = hit.endianness.as_deref() {
+        let mut parts = vec![format!("{endianness} endian")];
+        if let Some(inode_count) = hit.inode_count {
+            parts.push(format!("{inode_count} inodes"));
+        }
+        if let Some(image_size) = hit.image_size {
+            parts.push(render_byte_size(image_size));
+        }
+        metas.push(parts.join(", "));
     }
     if hit.fills_to_eof {
         metas.push("fills to EOF".to_string());
@@ -1505,16 +1512,18 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
             .regions
             .iter()
             .filter(|hit| {
-                if hit.kind != "compression" || hit.scope.as_deref() != Some("nested") {
+                if hit.kind != "compression" || hit.role.as_deref() == Some("likely kernel payload")
+                {
                     return true;
                 }
-                let parent_is_filesystem = hit.parent_offset.is_some_and(|parent_offset| {
-                    structure
-                        .regions
-                        .iter()
-                        .any(|parent| parent.offset == parent_offset && parent.kind == "filesystem")
-                });
-                !parent_is_filesystem || hit.role.as_deref() == Some("likely kernel payload")
+                // A member starting inside a filesystem is filesystem content
+                // even when its own span is unresolved, so the layout model
+                // cannot mark it nested. Keep the filesystem row, not both.
+                !structure.regions.iter().any(|parent| {
+                    parent.kind == "filesystem"
+                        && parent.offset <= hit.offset
+                        && parent.end_offset.is_some_and(|end| hit.offset < end)
+                })
             })
             .map(|hit| {
                 let (head, mut metadata) = structure_hit_parts(hit);

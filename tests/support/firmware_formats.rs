@@ -367,7 +367,7 @@ pub fn set_jffs2_second_node_type(image: &mut [u8], endian: FixtureEndian, node_
     refresh_jffs2_header_crc(image, endian, 12);
 }
 
-fn push_jffs2_node(image: &mut Vec<u8>, endian: FixtureEndian, node_type: u16, total: u32) {
+pub fn push_jffs2_node(image: &mut Vec<u8>, endian: FixtureEndian, node_type: u16, total: u32) {
     let start = image.len();
     image.resize(start + total as usize, 0);
     write_u16(image, start, 0x1985, endian);

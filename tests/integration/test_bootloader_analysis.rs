@@ -227,6 +227,82 @@ fn reusable_native_format_scanner() {
 }
 
 #[test]
+fn native_scanner_reports_one_header_per_jffs2_node_run() {
+    let mut chain = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    chain.extend_from_slice(&firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    let headers = fat_analyze::firmware_formats::scan(&chain)
+        .filesystem_headers
+        .into_iter()
+        .filter(|header| header.format == "jffs2")
+        .collect::<Vec<_>>();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(headers[0].offset, 0);
+    assert_eq!(headers[0].image_size, Some(chain.len() as u64));
+
+    let mut with_gap = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    with_gap.extend_from_slice(&[0xff; 0x1000]);
+    with_gap.extend_from_slice(&firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    let headers = fat_analyze::firmware_formats::scan(&with_gap)
+        .filesystem_headers
+        .into_iter()
+        .filter(|header| header.format == "jffs2")
+        .collect::<Vec<_>>();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(headers[0].image_size, Some(with_gap.len() as u64));
+
+    let mut unsupported_node = Vec::new();
+    firmware_formats::push_jffs2_node(
+        &mut unsupported_node,
+        firmware_formats::FixtureEndian::Little,
+        0x2003,
+        12,
+    );
+    firmware_formats::push_jffs2_node(
+        &mut unsupported_node,
+        firmware_formats::FixtureEndian::Little,
+        0xe002,
+        68,
+    );
+    firmware_formats::push_jffs2_node(
+        &mut unsupported_node,
+        firmware_formats::FixtureEndian::Little,
+        0xe008,
+        12,
+    );
+    firmware_formats::push_jffs2_node(
+        &mut unsupported_node,
+        firmware_formats::FixtureEndian::Little,
+        0xe001,
+        40,
+    );
+    let headers = fat_analyze::firmware_formats::scan(&unsupported_node)
+        .filesystem_headers
+        .into_iter()
+        .filter(|header| header.format == "jffs2")
+        .collect::<Vec<_>>();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(headers[0].image_size, Some(unsupported_node.len() as u64));
+
+    let mut separated = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    separated.extend_from_slice(&[0xff; 64 * 1024 + 1]);
+    separated.extend_from_slice(&firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    let headers = fat_analyze::firmware_formats::scan(&separated)
+        .filesystem_headers
+        .into_iter()
+        .filter(|header| header.format == "jffs2")
+        .collect::<Vec<_>>();
+    assert_eq!(headers.len(), 2, "{headers:?}");
+    assert_eq!(headers[0].offset, 0);
+    assert_eq!(headers[1].offset, 80 + 64 * 1024 + 1);
+}
+
+#[test]
 fn native_scanner_accepts_only_structurally_valid_jffs2_runs() {
     for endian in [
         firmware_formats::FixtureEndian::Little,

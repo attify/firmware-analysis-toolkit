@@ -16,6 +16,16 @@
 
 - `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, text/CSV/JSON output, and two-file symbol diffs.
 
+### Fixed
+
+- `identify`, `inspect headers`, and `inspect layout` report one region per JFFS2
+  filesystem instead of one per CRC-valid node, which produced thousands of
+  overlapping structure rows for real flash images. Runs joined by erased
+  padding or CRC-valid unsupported nodes are reported as a single region, and
+  container roles and filesystem measurements appear in the details column.
+  Compression members that start inside a filesystem no longer add a second
+  overview row when their own span is unresolved.
+
 ## [2.1.0]
 
 See the [release notes](release-notes/v2.1.0.md) for installation and upgrade instructions.

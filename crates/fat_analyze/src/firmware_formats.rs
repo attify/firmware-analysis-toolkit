@@ -12,6 +12,9 @@ const CRAMFS_SIGNATURE: &[u8; 16] = b"Compressed ROMFS";
 const CRAMFS_SUPERBLOCK_SIZE: usize = 64;
 const CRAMFS_BLOCK_SIZE: u32 = 4_096;
 const JFFS2_MAGIC: u16 = 0x1985;
+// Matches the JFFS2 reconstruction rule in fat_extract: nodes belong to one
+// filesystem when erased padding between them stays within one 64 KiB block.
+const MAX_ERASED_JFFS2_GAP: usize = 64 * 1024;
 const UBI_EC_MAGIC: [u8; 4] = *b"UBI#";
 const UBI_EC_HEADER_SIZE: usize = 64;
 const UBIFS_NODE_MAGIC: u32 = 0x0610_1831;
@@ -222,6 +225,7 @@ fn parse_compression_members(bytes: &[u8], offsets: &[usize]) -> Vec<Compression
 fn parse_filesystem_headers(bytes: &[u8], offsets: &[usize]) -> Vec<FilesystemHeader> {
     let mut filesystems = Vec::new();
     let mut validated_ubi_end = 0usize;
+    let mut validated_jffs2_end = 0usize;
     for &offset in offsets {
         if let Some(header) = parse_ext_header(bytes, offset) {
             filesystems.push(header);
@@ -236,7 +240,19 @@ fn parse_filesystem_headers(bytes: &[u8], offsets: &[usize]) -> Vec<FilesystemHe
             filesystems.push(header);
             continue;
         }
+        // Every JFFS2 node starts with the same magic, so a node inside an
+        // already validated run also parses as a shorter run. Skip those
+        // starts before walking the chain again; separate runs stay distinct.
+        if offset < validated_jffs2_end {
+            continue;
+        }
         if let Some(header) = parse_jffs2_header(slice, offset as u64) {
+            validated_jffs2_end = header
+                .image_size
+                .and_then(|size| usize::try_from(size).ok())
+                .and_then(|size| offset.checked_add(size))
+                .unwrap_or(offset)
+                .max(validated_jffs2_end);
             filesystems.push(header);
             continue;
         }
@@ -573,16 +589,31 @@ fn parse_jffs2_header(bytes: &[u8], offset: u64) -> Option<FilesystemHeader> {
     let mut node_count = 0u32;
     let mut semantic_nodes = 0u32;
     while bytes.len().saturating_sub(cursor) >= 12 {
+        if bytes[cursor] == 0xff {
+            let erased = bytes[cursor..]
+                .iter()
+                .take(MAX_ERASED_JFFS2_GAP + 1)
+                .take_while(|byte| **byte == 0xff)
+                .count();
+            if erased > MAX_ERASED_JFFS2_GAP {
+                break;
+            }
+            cursor += erased;
+            if bytes.len().saturating_sub(cursor) < 12 {
+                break;
+            }
+        }
         if read_u16(bytes, cursor, little)? != JFFS2_MAGIC {
             break;
         }
         let node_type = read_u16(bytes, cursor + 2, little)?;
         let total_len = usize::try_from(read_u32(bytes, cursor + 4, little)?).ok()?;
+        // Unsupported node types still have the common CRC-valid header; skip
+        // them so xattr/summary nodes do not split one filesystem into runs.
         let minimum_len = match node_type {
-            0x2003 | 0x2004 => 12,
             0xe001 => 40,
             0xe002 => 68,
-            _ => break,
+            _ => 12,
         };
         if total_len < minimum_len {
             break;

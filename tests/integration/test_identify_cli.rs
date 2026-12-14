@@ -38,6 +38,33 @@ fn fat_identify_classifies_valid_jffs2_as_structured_firmware() {
 }
 
 #[test]
+fn fat_identify_reports_one_jffs2_region_per_node_run() {
+    let dir = tempdir().expect("tempdir");
+    let firmware = dir.path().join("camera-jffs2-runs.bin");
+    let mut bytes = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    bytes.extend_from_slice(&firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    std::fs::write(&firmware, bytes).expect("firmware");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["identify", "--file", firmware.to_str().unwrap(), "--json"])
+        .output()
+        .expect("fat identify runs");
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("identify json");
+    let regions = report["structure"]["regions"]
+        .as_array()
+        .expect("structure regions");
+    let jffs2 = regions
+        .iter()
+        .filter(|region| region["format"] == "jffs2")
+        .collect::<Vec<_>>();
+    assert_eq!(jffs2.len(), 1, "{jffs2:?}");
+    assert_eq!(jffs2[0]["offset"], 0);
+}
+
+#[test]
 fn fat_identify_reports_ubi_with_nested_ubifs() {
     let dir = tempdir().expect("tempdir");
     let firmware = dir.path().join("nand-ubi.bin");
