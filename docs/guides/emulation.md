@@ -64,6 +64,13 @@ For `emux-helper`, it records when a successful helper query returned,
 using `unix-ms` timestamps. A failed query leaves it `null`.
 The helper lists endpoints without checking their reachability.
 
+Both commands show UTC dates for `unix-ms` times in the text summary.
+Use `--json` for the original timestamps and full session and run IDs.
+For a matching saved readiness record, `observe net` labels the historical
+state as `recorded-state` in text and `recorded_state` in the endpoint JSON.
+The field is absent if there is no match. This value describes the recorded run
+and does not indicate current reachability.
+
 BMC-specific userspace debugging is covered in [BMC session and process debugging](../bmc-session-debugging.md).
 
 ## Instrumentation and traces

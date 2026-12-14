@@ -227,6 +227,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(suggest_stdout.contains("fat observe net --project"));
 
     let observe_net_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .args([
             "observe",
@@ -242,6 +243,10 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
         "{observe_net_output:?}"
     );
     let observe_net_stdout = String::from_utf8_lossy(&observe_net_output.stdout);
+    // Check provenance on every row, then compare the states and addresses
+    // using the same labels as the corresponding debug surface assertions.
+    assert_eq!(observe_net_stdout.matches(" recorded-state=").count(), 4);
+    let observe_net_stdout = observe_net_stdout.replace(" recorded-state=", " state=");
     assert!(observe_net_stdout.contains("network endpoint count: 4"));
     assert!(observe_net_stdout.contains("network shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(observe_net_stdout
@@ -362,6 +367,103 @@ where
 }
 
 #[test]
+fn session_display_shows_recorded_state_and_utc_without_changing_saved_values() {
+    use fat_core::rehosting::{RuntimeSurfaceRecord, SurfaceReadiness};
+    use fat_core::runs::{RuntimeEndpoint, RuntimeEndpointKind};
+
+    let root = tempdir().unwrap();
+    let (project, store, mut run) = recorded_run(root.path(), "qemu-direct");
+    run.finished_at = Some("unix-ms:1792662531450".into());
+    run.last_health_check_at = Some("unix-ms:2000".into());
+    for port in [8080, 8081] {
+        run.active_endpoints.push(RuntimeEndpoint::new(
+            RuntimeEndpointKind::Service,
+            "recorded",
+            "192.0.2.10",
+            port,
+        ));
+    }
+    store.write_run(&run).unwrap();
+    let surface = RuntimeSurfaceRecord::new(
+        "demo",
+        "target",
+        &run.session_id,
+        &run.run_id,
+        "recorded",
+        "service",
+        "saved",
+        SurfaceReadiness::Validated,
+    )
+    .with_host("192.0.2.10")
+    .with_port(8080);
+    store
+        .write_readiness_report(&ReadinessReport::new(
+            "demo",
+            "target",
+            &run.session_id,
+            &run.run_id,
+            vec![],
+            vec![surface],
+        ))
+        .unwrap();
+
+    let [network, suggestions] = session_reports(&project, &store, &run);
+    assert_eq!(network["endpoints"][0]["recorded_state"], "validated");
+    assert!(network["endpoints"][1].get("recorded_state").is_none());
+    for (command, report) in [
+        (["observe", "net"], network),
+        (["debug", "suggest"], suggestions),
+    ] {
+        assert_eq!(report["session_id"], run.session_id);
+        assert_eq!(report["run_id"], run.run_id);
+        assert_eq!(
+            report["session_context"]["finished_at"],
+            "unix-ms:1792662531450"
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("COLUMNS", "48")
+            .env("PATH", &project)
+            .args(command)
+            .arg("--project")
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("2026-10-22 09:48:51.450 UTC"), "{text}");
+        assert!(text.contains("1970-01-01 00:00:02 UTC"), "{text}");
+        assert!(
+            !text.contains("unix-ms:")
+                && !text.contains(&run.run_id)
+                && !text
+                    .lines()
+                    .any(|line| line.starts_with("session: ") || line.starts_with("run: ")),
+            "{text}"
+        );
+        if command[0] == "observe" {
+            assert_eq!(
+                text.matches("recorded-state=validated").count(),
+                1,
+                "{text}"
+            );
+            assert!(text.lines().all(|l| l.chars().count() <= 48), "{text}");
+        } else {
+            assert!(
+                text.lines()
+                    .filter(|line| !line.starts_with("  command: "))
+                    .all(|line| line.chars().count() <= 48),
+                "{text}"
+            );
+            for suggestion in report["suggestions"].as_array().unwrap() {
+                if let Some(command) = suggestion["command"].as_str() {
+                    assert!(text.lines().any(|l| l.ends_with(command)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn session_json_distinguishes_saved_endpoints_from_the_last_health_check() {
     use fat_core::runs::{RuntimeEndpoint, RuntimeEndpointKind};
 
@@ -378,7 +480,10 @@ fn session_json_distinguishes_saved_endpoints_from_the_last_health_check() {
     run.finished_at = Some("unix-ms:3000".into());
     store.write_run(&run).unwrap();
 
-    for report in session_reports(&project, &store, &run) {
+    let reports = session_reports(&project, &store, &run);
+    // No matching readiness report. Keep the old endpoint shape readable.
+    assert!(reports[0]["endpoints"][0].get("recorded_state").is_none());
+    for report in reports {
         assert_eq!(
             report["session_context"],
             serde_json::json!({
