@@ -23,8 +23,6 @@
 
 ### Fixed
 
-- `data verify` reports the active data version, FAT version and required
-  compatibility range when they disagree, and preserves file integrity errors.
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
@@ -47,6 +45,8 @@
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
   accepted node. A run does not establish a partition boundary.
+- `data verify` reports the active data version, FAT version and required
+  compatibility range when they disagree, and preserves file integrity errors.
 - `identify` keeps compression members that cross filesystem boundaries visible.
   Use `--details` to see nested members and headers whose spans are unresolved.
 
