@@ -42,6 +42,8 @@
   architecture guess from incomplete evidence.
 - `extract` separates root filesystem totals from all output, reports partial
   artifact counts and excludes systemd units from kernel candidates.
+- Saved service and network snapshots no longer count as live listener
+  evidence during readiness validation.
 - Native JFFS2 extraction skips device metadata without discarding valid
   regular files. The extraction summary groups repeated failure reasons.
 - `observe ps` names the selected backend and run status when guest process
