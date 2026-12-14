@@ -1165,8 +1165,7 @@ fn is_high_entropy_structured_blob(
     envelope: &envelope_cmd::EnvelopeReport,
     layout: &LayoutReport,
 ) -> bool {
-    envelope.classification == "structured-or-plaintext-like"
-        && envelope.entropy >= 7.5
+    envelope.classification == "high-entropy"
         && envelope.unique_byte_count >= 200
         && has_compression_only_firmware_indicator(layout)
 }
