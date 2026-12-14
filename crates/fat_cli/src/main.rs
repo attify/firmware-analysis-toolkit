@@ -103,6 +103,7 @@ mod schema_versions;
 mod sdk_trace_cmd;
 mod search_cmd;
 mod semantic_profile;
+mod sensor_demo;
 mod signature_fit_cmd;
 mod sink_discovery_cmd;
 mod source_map_cmd;
@@ -1032,6 +1033,18 @@ enum Command {
         #[arg(long)]
         source_map: Option<PathBuf>,
         /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay sensor digits on the bundled Cortex-M3 UART example in QEMU.
+    SensorDemo {
+        /// One ASCII digit per sample, up to 256 samples.
+        #[arg(long, default_value = "2458")]
+        samples: String,
+        /// Negative control. Mask the UART interrupt and expect a failing check.
+        #[arg(long)]
+        mask_receiver: bool,
+        /// Emit a JSON trace.
         #[arg(long)]
         json: bool,
     },
@@ -2979,6 +2992,11 @@ fn run() -> DynResult<()> {
             source_map.as_deref(),
             json,
         ),
+        Some(Command::SensorDemo {
+            samples,
+            mask_receiver,
+            json,
+        }) => sensor_demo::run(samples, mask_receiver, json),
         Some(Command::Emulate {
             project_arg,
             project,

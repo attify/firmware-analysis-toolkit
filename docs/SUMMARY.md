@@ -19,6 +19,7 @@
 - [ESP-IDF partition tables](guides/esp-idf.md)
 - [Edge AI and Android artifacts](guides/edge-ai-android.md)
 - [Emulation and rehosting](guides/emulation.md)
+  - [Virtual Cortex-M3 sensor](guides/sensor-demo.md)
 - [Source invariants and patch verification](guides/invariants.md)
 - [CI and automation](guides/ci.md)
 
