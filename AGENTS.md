@@ -47,9 +47,9 @@ Both `identify` and `inspect mcu` consume these models.
 Declarative `fat_family::mcu_packs` data owns vendor ranges, identity markers, reserved slots, core attribution, and sourced register definitions; unknown profiles retain raw addresses.
 Register aliases/part conditions remain unresolved unless supported.
 
-**Terminal reports** (`fat_cli::report`): `identify` and `inspect mcu` share width-aware sections, labeled values, and wrapping tables.
+**Terminal reports** (`fat_cli::report`): human text reports across identification, inspection, audit, taint, static analysis, query/discovery, diff, debug, and runtime/trace/ops commands share width-aware sections, aligned colon-on-key labeled values, wrapping tables, `Report::raw_line` for copyable verbatim lines, and structured `FindingEntry` / `Report::finding` presentation.
 `mcu_report` owns MCU text presentation.
-`terminal_table::render` provides reusable table rendering without a `Report`; `terminal_text` shares width and wrapping helpers.
+`terminal_table::render` provides reusable table rendering without a `Report`; `terminal_text` shares width, wrapping, `key_value`, and `file_label` helpers.
 Borders and section dividers are independent of color settings.
 Use `Palette` for semantic colors, keep evidence readable without color, and preserve all displayed values when tables stack on narrow terminals.
 Rendering must not alter analysis models or JSON output; confidence labels must not be converted into invented numeric scores.
@@ -82,6 +82,7 @@ Report script failures with the script path and line, and do not treat r2ghidra'
 
 `fat_cli::audit_cmd` owns `audit shell`; `fat_taint::shell_audit` joins `shell_scan` hits to `shell_taint` flows on `(file, line, family)` and keeps sink-only hits.
 It uses only the embedded `shell-base` sources; target-specific sources remain a `--source-profile` overlay on `fat taint --lang shell`.
+Unknown `--family` names fail with the loaded profile's available family list instead of emitting an empty report.
 
 ## ESP-IDF partition inspection
 

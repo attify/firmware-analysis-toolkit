@@ -27,6 +27,17 @@
 
 ### Changed
 
+- Shared width-aware terminal report presentation (`Report`, bordered tables,
+  semantic severity badges, structured findings, and consistent empty states)
+  now covers `audit shell`, `sink-discovery`, `taint`, `taint-cross`, static
+  analysis (`bootloader-handoff`, `crypto-census`, `handler-table`,
+  `identify-launcher`, `signature-fit`, `trust-boundary`, `xref-search`),
+  query/triage (`chain-query`, `invariant-query`, `patch-check`, `taint-query`,
+  `verify`, `discover`), diff/debug (`diff role`, `diff firmware`, `debug`),
+  and runtime/trace/ops (`observe`, `probe`, `rehosting-trace`, `sdk-trace`,
+  `trace-ingest`, `experiment`, `data`, `kernel`). Passing an unknown
+  `--family` name to `audit shell` or `sink-discovery --rootfs` fails with the
+  list of available families instead of silently reporting zero findings.
 - `observe net` and `debug suggest` show UTC times and keep IDs in JSON.
   Network reports label recorded readiness in text and include each matched
   endpoint's `recorded_state` in JSON.

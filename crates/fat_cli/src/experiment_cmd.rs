@@ -28,6 +28,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use wait_timeout::ChildExt;
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Subcommand)]
@@ -258,13 +260,32 @@ fn validate_external(path: &Path, root: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if errors.is_empty() {
-        println!("valid external campaign: {}", manifest.campaign_id);
-        println!("checked artifacts: {checked_artifacts}");
+        let mut view = Report::new("External campaign validation");
+        let palette = view.palette();
+        view.kv("manifest", path.display().to_string());
+        view.kv("campaign", &manifest.campaign_id);
+        view.kv("status", palette.good("valid"));
+        view.kv("checked artifacts", checked_artifacts.to_string());
+        println!("{}", view.finish());
     } else {
-        println!("invalid external campaign: {}", path.display());
-        for error in &errors {
-            println!("  [{}] {}: {}", error.code, error.path, error.message);
-        }
+        let mut view = Report::new("External campaign validation");
+        let palette = view.palette();
+        view.kv("manifest", path.display().to_string());
+        view.kv("campaign", &manifest.campaign_id);
+        view.kv("status", palette.bad("invalid"));
+        view.section("Errors");
+        let rows = errors
+            .iter()
+            .map(|error| {
+                vec![
+                    palette.code(error.code),
+                    error.path.clone(),
+                    error.message.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Code", "Path", "Message"], &rows);
+        println!("{}", view.finish());
     }
     if errors.is_empty() {
         Ok(())
@@ -439,13 +460,22 @@ fn run_external_case(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("external campaign: {}", report.campaign_id);
-        println!("case: {}", report.case_id);
-        println!("exit code: {:?}", report.exit_code);
-        println!("expected outcome: {}", report.expected_outcome);
-        println!("cleanup: {}", report.cleanup.status);
-        println!("session: {}", report.session_id);
-        println!("run: {}", report.run_id);
+        let mut view = Report::new(&format!("External campaign · {}", report.campaign_id));
+        let palette = view.palette();
+        view.kv("case", &report.case_id);
+        view.kv("exit code", format!("{:?}", report.exit_code));
+        view.kv(
+            "expected outcome",
+            if report.expected_outcome {
+                palette.good("true")
+            } else {
+                palette.bad("false")
+            },
+        );
+        view.kv("cleanup", report.cleanup.status);
+        view.kv("session", &report.session_id);
+        view.kv("run", &report.run_id);
+        println!("{}", view.finish());
     }
     if expected_outcome && cleanup_passed {
         Ok(())
@@ -774,19 +804,39 @@ fn validate(path: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if errors.is_empty() {
-        println!(
-            "valid experiment: {}",
-            report.experiment_id.unwrap_or("<missing-id>")
-        );
-        println!("verdict: {}", report.verdict);
+        let mut view = Report::new("Experiment validation");
+        let palette = view.palette();
+        view.kv("path", path.display().to_string());
+        if let Some(experiment_id) = report.experiment_id {
+            view.kv("experiment", experiment_id);
+        }
+        view.kv("status", palette.good("valid"));
+        view.kv("verdict", report.verdict);
         if let Some(digest) = report.record_digest {
-            println!("record digest: {digest}");
+            view.kv("record digest", digest);
         }
+        println!("{}", view.finish());
     } else {
-        println!("invalid experiment: {}", path.display());
-        for error in &errors {
-            println!("  [{}] {}: {}", error.code, error.path, error.message);
+        let mut view = Report::new("Experiment validation");
+        let palette = view.palette();
+        view.kv("path", path.display().to_string());
+        if let Some(experiment_id) = report.experiment_id {
+            view.kv("experiment", experiment_id);
         }
+        view.kv("status", palette.bad("invalid"));
+        view.section("Errors");
+        let rows = errors
+            .iter()
+            .map(|error| {
+                vec![
+                    palette.code(error.code),
+                    error.path.clone(),
+                    error.message.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Code", "Path", "Message"], &rows);
+        println!("{}", view.finish());
     }
     if errors.is_empty() {
         Ok(())
@@ -817,11 +867,15 @@ fn import(project: &Path, path: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("imported experiment: {}", report.experiment_id);
+        let mut view = Report::new("Experiment import");
+        let palette = view.palette();
+        view.kv("status", palette.good("imported"));
+        view.kv("experiment", report.experiment_id);
         if let Some(digest) = report.record_digest {
-            println!("record digest: {digest}");
+            view.kv("record digest", digest);
         }
-        println!("path: {}", report.path);
+        view.kv("path", &report.path);
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -860,11 +914,13 @@ fn render_persist(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("{operation} experiment: {}", report.experiment_id);
+        let mut view = Report::new(&format!("Experiment · {operation}"));
+        view.kv("experiment", report.experiment_id);
         if let Some(digest) = report.record_digest {
-            println!("record digest: {digest}");
+            view.kv("record digest", digest);
         }
-        println!("path: {}", report.path);
+        view.kv("path", &report.path);
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -887,23 +943,30 @@ fn show(
     if json {
         println!("{}", serde_json::to_string_pretty(&bundle)?);
     } else {
-        println!(
-            "experiment: {}",
+        let mut view = Report::new(&format!(
+            "Experiment · {}",
             bundle.experiment.id.as_deref().unwrap_or("<missing-id>")
-        );
-        println!(
-            "status: {}",
+        ));
+        let palette = view.palette();
+        view.kv(
+            "status",
             bundle
                 .experiment
                 .record_status
                 .as_deref()
-                .unwrap_or("unknown")
+                .unwrap_or("unknown"),
         );
-        println!("verdict: {}", bundle.experiment.verdict.compatibility);
-        println!(
-            "reached: {}",
-            bundle.experiment.proof_ladder.reached_predicates.join(", ")
+        view.kv("verdict", &bundle.experiment.verdict.compatibility);
+        let reached = bundle.experiment.proof_ladder.reached_predicates.join(", ");
+        view.kv(
+            "reached",
+            if reached.is_empty() {
+                palette.muted("none")
+            } else {
+                reached
+            },
         );
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -920,17 +983,24 @@ fn list(project: &Path, json: bool) -> DynResult<()> {
                 experiments,
             })?
         );
-    } else if experiments.is_empty() {
-        println!("no experiments recorded");
     } else {
-        for entry in experiments {
-            println!(
-                "{} launch={} final_records={}",
-                entry.experiment_id,
-                entry.has_launch,
-                entry.record_digests.len()
-            );
+        let mut view = Report::new("Recorded experiments");
+        if experiments.is_empty() {
+            view.empty("No experiments recorded.");
+        } else {
+            let rows = experiments
+                .iter()
+                .map(|entry| {
+                    vec![
+                        entry.experiment_id.clone(),
+                        entry.has_launch.to_string(),
+                        entry.record_digests.len().to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Experiment", "Launch", "Final records"], &rows);
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -954,19 +1024,40 @@ fn select(path: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        println!("selection: {:?}", result.status);
+        let mut view = Report::new("Experiment selection");
+        let palette = view.palette();
+        view.kv("selection", format!("{:?}", result.status));
         if let Some(selected) = &result.selected_candidate_id {
-            println!("candidate: {selected}");
+            view.kv("candidate", palette.info(selected));
         }
-        for candidate in &result.candidates {
-            println!(
-                "{} {:?} score={}",
-                candidate.candidate_id, candidate.disposition, candidate.score
-            );
-            for reason in &candidate.reasons {
-                println!("  [{}] {}", reason.code, reason.message);
-            }
+        if result.candidates.is_empty() {
+            view.empty("No candidates were evaluated.");
+        } else {
+            view.section("Candidates");
+            let rows = result
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    vec![
+                        palette.info(&candidate.candidate_id),
+                        format!("{:?}", candidate.disposition),
+                        candidate.score.to_string(),
+                        if candidate.reasons.is_empty() {
+                            palette.muted("—")
+                        } else {
+                            candidate
+                                .reasons
+                                .iter()
+                                .map(|reason| format!("[{}] {}", reason.code, reason.message))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Candidate", "Disposition", "Score", "Reasons"], &rows);
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }

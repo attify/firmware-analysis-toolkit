@@ -13,6 +13,7 @@ use fat_core::rehosting_recipe::RehostingRecipe;
 use fat_core::runtime_store::RuntimeStore;
 
 use crate::emulate_cmd;
+use crate::report::Report;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -127,32 +128,42 @@ fn fallback_reason_label(reason: FallbackReason) -> &'static str {
 }
 
 fn render_trace(trace: &RehostingTraceView) {
-    println!("session: {}", trace.session_id);
-    println!("run: {}", trace.run_id);
-    println!("backend: {}", trace.backend);
-    println!("physical substrate: {}", trace.physical_substrate);
+    let mut view = Report::new("Rehosting trace");
+    let palette = view.palette();
+    view.kv("session", &trace.session_id);
+    view.kv("run", &trace.run_id);
+    view.kv("backend", &trace.backend);
+    view.kv("physical substrate", &trace.physical_substrate);
     if let Some(logical_substrate) = trace.logical_substrate.as_deref() {
-        println!("logical substrate: {logical_substrate}");
+        view.kv("logical substrate", logical_substrate);
     }
     if let Some(substrate_preference) = trace.substrate_preference.as_deref() {
-        println!("substrate preference: {substrate_preference}");
+        view.kv("substrate preference", substrate_preference);
     }
-    println!("attempt count: {}", trace.attempts.len());
-    for attempt in &trace.attempts {
-        match attempt.reason.as_deref() {
-            Some(reason) => println!(
-                "attempt {} [{}] reason={} detail={}",
-                attempt.substrate, attempt.state, reason, attempt.detail
-            ),
-            None => println!(
-                "attempt {} [{}] detail={}",
-                attempt.substrate, attempt.state, attempt.detail
-            ),
+    view.kv("attempt count", trace.attempts.len().to_string());
+    if !trace.attempts.is_empty() {
+        view.section("Substrate attempts");
+        let rows = trace
+            .attempts
+            .iter()
+            .map(|attempt| {
+                vec![
+                    palette.info(&attempt.substrate),
+                    attempt.state.clone(),
+                    attempt.reason.clone().unwrap_or_else(|| palette.muted("—")),
+                    attempt.detail.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Substrate", "State", "Reason", "Detail"], &rows);
+    }
+    if !trace.fidelity_caveats.is_empty() {
+        view.section("Fidelity caveats");
+        for caveat in &trace.fidelity_caveats {
+            view.text(format!("  - {caveat}"));
         }
     }
-    for caveat in &trace.fidelity_caveats {
-        println!("fidelity caveat: {caveat}");
-    }
+    println!("{}", view.finish());
 }
 
 fn load_latest_rehosting_recipe(

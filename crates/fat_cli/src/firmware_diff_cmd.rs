@@ -821,410 +821,423 @@ fn chrono_now() -> String {
 }
 
 fn render_text_report(report: &FirmwareDiffReport) {
-    let palette = crate::style::Palette::stdout();
+    let mut view = crate::report::Report::new("Firmware Diff");
+    let palette = view.palette();
 
-    println!("{}", palette.heading("Firmware Diff"));
-    println!("{}", palette.kv("base", &report.base_project));
-    println!("{}", palette.kv("head", &report.head_project));
-    println!("{}", palette.kv("timestamp", &report.diff_timestamp));
-    println!();
+    view.kv("Base", palette.info(&report.base_project));
+    view.kv("Head", palette.info(&report.head_project));
+    view.kv("Timestamp", palette.muted(&report.diff_timestamp));
 
-    if let Some(ref fs) = report.filesystem {
-        render_filesystem_section(&palette, fs, None);
+    if let Some(filesystem) = &report.filesystem {
+        render_filesystem_section(&mut view, filesystem, None);
+    }
+    for partition in &report.partitions {
+        render_filesystem_section(&mut view, &partition.diff, Some(&partition.label));
     }
 
-    // Render multi-partition filesystem diffs
-    for pd in &report.partitions {
-        render_filesystem_section(&palette, &pd.diff, Some(&pd.label));
+    if let Some(config) = &report.config {
+        if config_has_changes(config) {
+            render_config_section(&mut view, config);
+        }
     }
 
-    if let Some(ref cfg) = report.config {
-        println!("{}", palette.heading("Configuration"));
+    if !report.library_absorption.is_empty() {
+        view.section("Library absorption");
+        let rows = report
+            .library_absorption
+            .iter()
+            .map(|candidate| {
+                let delta = candidate
+                    .binary_head_size
+                    .saturating_sub(candidate.binary_base_size);
+                vec![
+                    palette.bad(&candidate.removed_library),
+                    format_size(candidate.removed_library_size),
+                    palette.info(&candidate.absorbing_binary),
+                    format!("+{} bytes", format_size(delta)),
+                    format!(
+                        "{:.0}% of exports found in symbol table",
+                        candidate.matched_exports_ratio * 100.0
+                    ),
+                    candidate.confidence.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(
+            &[
+                "Removed library",
+                "Size",
+                "Absorbing binary",
+                "Growth",
+                "Exports matched",
+                "Confidence",
+            ],
+            &rows,
+        );
+    }
 
-        if !cfg.certificate_changes.is_empty() {
-            println!(
-                "  {} ({})",
-                palette.key("Certificate changes"),
-                cfg.certificate_changes.len()
+    if report.binary_diagnostic.is_some() || !report.binaries.is_empty() {
+        view.section("Binaries");
+        if let Some(diagnostic) = &report.binary_diagnostic {
+            view.text(palette.warn(diagnostic));
+        }
+        if !report.binaries.is_empty() {
+            view.kv("Changed binaries", report.binaries.len().to_string());
+            let rows = render_binary_rows(&report.binaries, &palette);
+            view.table(
+                &["Binary", "Functions", "Severity", "Change", "Detail"],
+                &rows,
             );
-            for cert in &cfg.certificate_changes {
-                let rotation = if cert.key_rotated {
+        }
+    }
+
+    if !report.persistent_weaknesses.is_empty() {
+        view.section("Persistent weaknesses");
+        let rows = report
+            .persistent_weaknesses
+            .iter()
+            .map(|weakness| {
+                vec![
+                    palette.bad(&weakness.category),
+                    weakness.path.clone(),
+                    weakness.description.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Category", "Path", "Description"], &rows);
+    }
+
+    view.section("Summary");
+    view.kv(
+        "Total files changed",
+        report.summary.total_files_changed.to_string(),
+    );
+    view.kv(
+        "Security-relevant changes",
+        report.summary.security_relevant_changes.to_string(),
+    );
+    view.kv(
+        "New attack surface",
+        report.summary.new_attack_surface_count.to_string(),
+    );
+    view.kv(
+        "Security direction",
+        palette.status_word(&report.summary.overall_security_direction),
+    );
+
+    println!("{}", view.finish());
+}
+
+fn render_binary_rows(
+    binaries: &[serde_json::Value],
+    palette: &crate::style::Palette,
+) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for binary in binaries {
+        let path = binary
+            .get("binary-path")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown");
+        let function_summary = binary.get("function-summary");
+        let changed = function_summary
+            .and_then(|summary| summary.get("changed"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let added = function_summary
+            .and_then(|summary| summary.get("added"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let removed = function_summary
+            .and_then(|summary| summary.get("removed"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let functions = format!("{} changed, {} added, {} removed", changed, added, removed);
+
+        let mut analyzed = false;
+        if let Some(changes) = binary
+            .get("security-relevant-changes")
+            .and_then(|value| value.as_array())
+        {
+            for change in changes {
+                analyzed = true;
+                let change_type = change
+                    .get("change-type")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown");
+                let detail = change
+                    .get("detail")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let severity = change
+                    .get("severity")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("info");
+                let severity_label = match severity {
+                    "high" => palette.bad("HIGH"),
+                    "medium" => palette.warn("MEDIUM"),
+                    _ => palette.info("INFO"),
+                };
+                rows.push(vec![
+                    palette.accent(path),
+                    functions.clone(),
+                    severity_label,
+                    change_type.to_string(),
+                    detail.to_string(),
+                ]);
+            }
+        }
+        if !analyzed {
+            rows.push(vec![
+                palette.accent(path),
+                functions,
+                String::new(),
+                String::new(),
+                String::new(),
+            ]);
+        }
+    }
+    rows
+}
+
+fn config_has_changes(config: &ConfigDiff) -> bool {
+    !config.certificate_changes.is_empty()
+        || !config.nvram_key_changes.is_empty()
+        || !config.web_endpoint_changes.added_endpoints.is_empty()
+        || !config.web_endpoint_changes.removed_endpoints.is_empty()
+        || !config.credential_changes.is_empty()
+        || !config.script_changes.is_empty()
+}
+
+fn render_config_section(view: &mut crate::report::Report, config: &ConfigDiff) {
+    let palette = view.palette();
+    view.section("Config");
+
+    if !config.certificate_changes.is_empty() {
+        view.section(&format!(
+            "Certificate changes ({})",
+            config.certificate_changes.len()
+        ));
+        let rows = config
+            .certificate_changes
+            .iter()
+            .map(|certificate| {
+                let rotation = if certificate.key_rotated {
                     palette.warn("KEY ROTATED")
                 } else {
-                    "same key".to_string()
+                    palette.muted("same key")
                 };
-                println!("    {} {} {}", palette.bullet("-"), cert.path, rotation);
-            }
-        }
+                vec![certificate.path.clone(), rotation]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Key"], &rows);
+    }
 
-        if !cfg.nvram_key_changes.is_empty() {
-            println!(
-                "  {} ({})",
-                palette.key("NVRAM key changes"),
-                cfg.nvram_key_changes.len()
-            );
-            for key in &cfg.nvram_key_changes {
-                let relevance = key.security_relevance.as_deref().unwrap_or("");
-                println!(
-                    "    {} {} ({}) {}",
-                    palette.bullet("-"),
-                    key.key_name,
-                    key.status,
-                    palette.warn(relevance)
-                );
-            }
-        }
+    if !config.nvram_key_changes.is_empty() {
+        view.section(&format!(
+            "NVRAM key changes ({})",
+            config.nvram_key_changes.len()
+        ));
+        let rows = config
+            .nvram_key_changes
+            .iter()
+            .map(|key| {
+                vec![
+                    key.key_name.clone(),
+                    key.status.clone(),
+                    palette.warn(key.security_relevance.as_deref().unwrap_or("")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Key", "Status", "Security relevance"], &rows);
+    }
 
-        if !cfg.web_endpoint_changes.added_endpoints.is_empty()
-            || !cfg.web_endpoint_changes.removed_endpoints.is_empty()
-        {
-            println!("  {}", palette.key("Web endpoint changes"));
-            for ep in &cfg.web_endpoint_changes.added_endpoints {
-                println!("    {} {}", palette.good("+"), ep);
-            }
-            for ep in &cfg.web_endpoint_changes.removed_endpoints {
-                println!("    {} {}", palette.bad("-"), ep);
-            }
+    if !config.web_endpoint_changes.added_endpoints.is_empty()
+        || !config.web_endpoint_changes.removed_endpoints.is_empty()
+    {
+        view.section("Web endpoint changes");
+        let mut rows = Vec::new();
+        for endpoint in &config.web_endpoint_changes.added_endpoints {
+            rows.push(vec![palette.good("+"), endpoint.clone()]);
         }
+        for endpoint in &config.web_endpoint_changes.removed_endpoints {
+            rows.push(vec![palette.bad("-"), endpoint.clone()]);
+        }
+        view.table(&["Change", "Endpoint"], &rows);
+    }
 
-        // Credential changes
-        if !cfg.credential_changes.is_empty() {
-            println!(
-                "  {} ({})",
-                palette.key("Credential changes"),
-                cfg.credential_changes.len()
-            );
-            for cred in &cfg.credential_changes {
-                let status = if cred.hash_identical {
+    if !config.credential_changes.is_empty() {
+        view.section(&format!(
+            "Credential changes ({})",
+            config.credential_changes.len()
+        ));
+        let rows = config
+            .credential_changes
+            .iter()
+            .map(|credential| {
+                let status = if credential.hash_identical {
                     palette.bad("hash IDENTICAL across versions")
                 } else {
-                    "hash changed".to_string()
+                    palette.muted("hash changed")
                 };
-                println!(
-                    "    {} {} ({}): {}",
-                    palette.bullet("-"),
-                    cred.user,
-                    cred.path,
-                    status,
-                );
-                if let Some(ref alg) = cred.base_hash_algorithm {
-                    println!("      algorithm: {alg}");
+                let mut details = Vec::new();
+                if let Some(algorithm) = &credential.base_hash_algorithm {
+                    details.push(format!("algorithm: {algorithm}"));
                 }
-                if let (Some(base_salt), Some(head_salt)) = (&cred.base_salt, &cred.head_salt) {
+                if let (Some(base_salt), Some(head_salt)) =
+                    (&credential.base_salt, &credential.head_salt)
+                {
                     if base_salt == head_salt {
-                        println!("      salt: {base_salt} (identical)");
+                        details.push(format!("salt: {base_salt} (identical)"));
                     } else {
-                        println!("      salt: {base_salt} -> {head_salt}");
+                        details.push(format!("salt: {base_salt} -> {head_salt}"));
                     }
                 }
-                if let Some(ref weakness) = cred.algorithm_weakness {
-                    println!("      {}", palette.bad(weakness));
+                if let Some(weakness) = &credential.algorithm_weakness {
+                    details.push(palette.bad(weakness));
                 }
-            }
-        }
-
-        // Script changes
-        if !cfg.script_changes.is_empty() {
-            for script in &cfg.script_changes {
-                println!(
-                    "\n  {} ({})",
-                    palette.key(format!("Script changes: {}", script.path)),
-                    script.added_lines.len() + script.removed_lines.len()
-                );
-                for line in &script.removed_lines {
-                    let cat = line
-                        .category
-                        .as_deref()
-                        .map(|c| format!(" [{c}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "    {} {}{}",
-                        palette.bad("-"),
-                        line.content,
-                        palette.warn(&cat)
-                    );
-                }
-                for line in &script.added_lines {
-                    let cat = line
-                        .category
-                        .as_deref()
-                        .map(|c| format!(" [{c}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "    {} {}{}",
-                        palette.good("+"),
-                        line.content,
-                        palette.warn(&cat)
-                    );
-                }
-            }
-        }
-
-        println!();
+                vec![
+                    credential.user.clone(),
+                    credential.path.clone(),
+                    status,
+                    details.join(" · "),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["User", "Path", "Status", "Details"], &rows);
     }
 
-    // Library absorption section
-    if !report.library_absorption.is_empty() {
-        println!("{}", palette.heading("Library Absorption"));
-        for candidate in &report.library_absorption {
-            let delta = candidate
-                .binary_head_size
-                .saturating_sub(candidate.binary_base_size);
-            println!(
-                "  {} ({}, removed) -> {} (+{} bytes)",
-                candidate.removed_library,
-                format_size(candidate.removed_library_size),
-                candidate.absorbing_binary,
-                format_size(delta),
-            );
-            println!(
-                "    {:.0}% of exports found in symbol table — confidence: {}",
-                candidate.matched_exports_ratio * 100.0,
-                candidate.confidence,
-            );
+    for script in &config.script_changes {
+        let total = script.added_lines.len() + script.removed_lines.len();
+        view.section(&format!("Script changes: {} ({})", script.path, total));
+        for line in &script.removed_lines {
+            let category = line
+                .category
+                .as_deref()
+                .map(|category| format!(" [{category}]"))
+                .unwrap_or_default();
+            view.text(format!(
+                "{} {}{}",
+                palette.bad("-"),
+                line.content,
+                palette.warn(&category)
+            ));
         }
-        println!();
-    }
-
-    if let Some(ref diag) = report.binary_diagnostic {
-        println!("{}", palette.heading("Binaries"));
-        println!("  {}", palette.warn(diag));
-        println!();
-    }
-
-    if !report.binaries.is_empty() {
-        println!("{}", palette.heading("Binaries"));
-        println!(
-            "  {} ({})",
-            palette.key("Changed binaries analyzed"),
-            report.binaries.len()
-        );
-        for binary in &report.binaries {
-            let path = binary
-                .get("binary-path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let func_summary = binary.get("function-summary");
-            let changed = func_summary
-                .and_then(|s| s.get("changed"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let added = func_summary
-                .and_then(|s| s.get("added"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let removed = func_summary
-                .and_then(|s| s.get("removed"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            println!(
-                "    {} {} (functions: {} changed, {} added, {} removed)",
-                palette.bullet("~"),
-                path,
-                changed,
-                added,
-                removed
-            );
-
-            // Show security-relevant changes
-            if let Some(changes) = binary
-                .get("security-relevant-changes")
-                .and_then(|v| v.as_array())
-            {
-                for change in changes {
-                    let change_type = change
-                        .get("change-type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
-                    let detail = change.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-                    let severity = change
-                        .get("severity")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("info");
-                    let marker = match severity {
-                        "high" => palette.bad("HIGH"),
-                        "medium" => palette.warn("MEDIUM"),
-                        _ => palette.info("INFO"),
-                    };
-                    println!(
-                        "      {} [{}] {}: {}",
-                        palette.bullet("!"),
-                        marker,
-                        change_type,
-                        detail
-                    );
-                }
-            }
+        for line in &script.added_lines {
+            let category = line
+                .category
+                .as_deref()
+                .map(|category| format!(" [{category}]"))
+                .unwrap_or_default();
+            view.text(format!(
+                "{} {}{}",
+                palette.good("+"),
+                line.content,
+                palette.warn(&category)
+            ));
         }
-        println!();
     }
-
-    // Persistent weaknesses
-    if !report.persistent_weaknesses.is_empty() {
-        println!("{}", palette.heading("Persistent Weaknesses"));
-        for pw in &report.persistent_weaknesses {
-            println!(
-                "  {} {}: {}",
-                palette.bad(&pw.category),
-                pw.path,
-                pw.description
-            );
-        }
-        println!();
-    }
-
-    println!("{}", palette.heading("Summary"));
-    println!(
-        "{}",
-        palette.kv(
-            "total files changed",
-            format!("{}", report.summary.total_files_changed)
-        )
-    );
-    println!(
-        "{}",
-        palette.kv(
-            "security-relevant changes",
-            format!("{}", report.summary.security_relevant_changes)
-        )
-    );
-    println!(
-        "{}",
-        palette.kv(
-            "new attack surface",
-            format!("{}", report.summary.new_attack_surface_count)
-        )
-    );
-    println!(
-        "{}",
-        palette.kv(
-            "security direction",
-            palette.status_word(&report.summary.overall_security_direction)
-        )
-    );
 }
 
 fn render_filesystem_section(
-    palette: &crate::style::Palette,
-    fs: &FilesystemDiff,
+    view: &mut crate::report::Report,
+    filesystem: &FilesystemDiff,
     partition_label: Option<&str>,
 ) {
+    let palette = view.palette();
     let heading = match partition_label {
-        Some(label) => format!("Filesystem (partition: {label})"),
+        Some(label) => format!("Filesystem · partition: {label}"),
         None => "Filesystem".to_string(),
     };
-    println!("{}", palette.heading(&heading));
-    println!(
-        "{}",
-        palette.kv("base files", format!("{}", fs.base_file_count))
-    );
-    println!(
-        "{}",
-        palette.kv("head files", format!("{}", fs.head_file_count))
-    );
+    view.section(&heading);
+    view.kv("Base files", filesystem.base_file_count.to_string());
+    view.kv("Head files", filesystem.head_file_count.to_string());
 
-    if !fs.added.is_empty() {
-        println!("\n  {} ({})", palette.good("Added"), fs.added.len());
-        for entry in &fs.added {
-            let tags = if entry.security_tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", entry.security_tags.join(", "))
-            };
-            println!(
-                "    {} {}{}",
-                palette.bullet("+"),
-                entry.path,
-                palette.warn(&tags)
-            );
-        }
+    if !filesystem.added.is_empty() {
+        view.section(&format!("Added ({})", filesystem.added.len()));
+        let rows = filesystem
+            .added
+            .iter()
+            .map(|entry| vec![entry.path.clone(), entry.security_tags.join(", ")])
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Security tags"], &rows);
     }
 
-    if !fs.removed.is_empty() {
-        println!("\n  {} ({})", palette.bad("Removed"), fs.removed.len());
-        for entry in &fs.removed {
-            let tags = if entry.security_tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", entry.security_tags.join(", "))
-            };
-            println!(
-                "    {} {}{}",
-                palette.bullet("-"),
-                entry.path,
-                palette.warn(&tags)
-            );
-        }
+    if !filesystem.removed.is_empty() {
+        view.section(&format!("Removed ({})", filesystem.removed.len()));
+        let rows = filesystem
+            .removed
+            .iter()
+            .map(|entry| vec![entry.path.clone(), entry.security_tags.join(", ")])
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Security tags"], &rows);
     }
 
-    if !fs.changed.is_empty() {
-        println!("\n  {} ({})", palette.accent("Changed"), fs.changed.len());
-        for entry in &fs.changed {
-            let tags = if entry.security_tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", entry.security_tags.join(", "))
-            };
-            let size_info = match (entry.base_size_bytes, entry.size_bytes) {
-                (Some(base_sz), Some(head_sz)) => {
-                    let ratio = head_sz as f64 / base_sz.max(1) as f64;
+    if !filesystem.changed.is_empty() {
+        view.section(&format!("Changed ({})", filesystem.changed.len()));
+        let rows = filesystem
+            .changed
+            .iter()
+            .map(|entry| {
+                let size_info = match (entry.base_size_bytes, entry.size_bytes) {
+                    (Some(base), Some(head)) => format!(
+                        "{} -> {} ({:.2}x)",
+                        format_size(base),
+                        format_size(head),
+                        head as f64 / base.max(1) as f64
+                    ),
+                    (None, Some(head)) => format_size(head),
+                    _ => String::new(),
+                };
+                vec![
+                    entry.path.clone(),
+                    size_info,
+                    entry.security_tags.join(", "),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Size", "Security tags"], &rows);
+    }
+
+    if !filesystem.permissions_changed.is_empty() {
+        view.section(&format!(
+            "Permission changes ({})",
+            filesystem.permissions_changed.len()
+        ));
+        let rows = filesystem
+            .permissions_changed
+            .iter()
+            .map(|entry| {
+                vec![
+                    entry.path.clone(),
+                    format!("{} -> {}", entry.base_mode, entry.head_mode),
+                    palette.warn(entry.security_impact.as_deref().unwrap_or("")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Mode", "Security impact"], &rows);
+    }
+
+    if !filesystem.symlinks_changed.is_empty() {
+        view.section(&format!(
+            "Symlink changes ({})",
+            filesystem.symlinks_changed.len()
+        ));
+        let rows = filesystem
+            .symlinks_changed
+            .iter()
+            .map(|entry| {
+                vec![
+                    entry.path.clone(),
                     format!(
-                        " ({} -> {}, {:.2}x)",
-                        format_size(base_sz),
-                        format_size(head_sz),
-                        ratio
-                    )
-                }
-                (None, Some(sz)) => format!(" ({})", format_size(sz)),
-                _ => String::new(),
-            };
-            println!(
-                "    {} {}{}{}",
-                palette.bullet("~"),
-                entry.path,
-                size_info,
-                palette.warn(&tags)
-            );
-        }
+                        "{} -> {}",
+                        entry.base_target.as_deref().unwrap_or("(none)"),
+                        entry.head_target.as_deref().unwrap_or("(none)")
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Path", "Target"], &rows);
     }
-
-    if !fs.permissions_changed.is_empty() {
-        println!(
-            "\n  {} ({})",
-            palette.warn("Permission changes"),
-            fs.permissions_changed.len()
-        );
-        for entry in &fs.permissions_changed {
-            let impact = entry.security_impact.as_deref().unwrap_or("");
-            println!(
-                "    {} {} ({} -> {}) {}",
-                palette.bullet("!"),
-                entry.path,
-                entry.base_mode,
-                entry.head_mode,
-                palette.warn(impact)
-            );
-        }
-    }
-
-    if !fs.symlinks_changed.is_empty() {
-        println!(
-            "\n  {} ({})",
-            palette.info("Symlink changes"),
-            fs.symlinks_changed.len()
-        );
-        for entry in &fs.symlinks_changed {
-            println!(
-                "    {} {} ({} -> {})",
-                palette.bullet("->"),
-                entry.path,
-                entry.base_target.as_deref().unwrap_or("(none)"),
-                entry.head_target.as_deref().unwrap_or("(none)"),
-            );
-        }
-    }
-
-    println!();
 }
 
 fn format_size(bytes: u64) -> String {

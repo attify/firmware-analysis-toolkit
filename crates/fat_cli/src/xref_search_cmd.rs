@@ -1,4 +1,5 @@
 use crate::elf_addr::{self, PointerHit};
+use crate::report::Report;
 use serde::Serialize;
 use std::error::Error;
 use std::path::Path;
@@ -62,7 +63,7 @@ pub fn run(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", render_xref_report(&report));
+        println!("{}", render_xref_report(&report));
     }
     Ok(())
 }
@@ -211,46 +212,9 @@ fn search_raw(
 }
 
 fn render_xref_report(report: &XrefSearchReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("xref-search: {}\n\n", report.file));
-    for target in &report.targets {
-        out.push_str(&format!(
-            "Target: 0x{:08x} ({})\n",
-            target.vaddr, target.label
-        ));
-        if target.hits.is_empty() {
-            out.push_str("  no pointer hits\n");
-        } else {
-            for hit in &target.hits {
-                out.push_str(&format!(
-                    "  pointer hit at file 0x{:08x} -> vaddr 0x{:08x} (LOAD{})\n",
-                    hit.file_offset, hit.vaddr, hit.segment_index
-                ));
-            }
-        }
-        if target.code_hits.is_empty() {
-            out.push_str("  no code hits\n");
-        } else {
-            for hit in &target.code_hits {
-                if let Some(function_name) = &hit.function_name {
-                    out.push_str(&format!(
-                        "  code hit at 0x{:08x} in {} via {} {}\n",
-                        hit.instruction_vaddr, function_name, hit.pattern, hit.register
-                    ));
-                } else if let Some(function_vaddr) = hit.function_vaddr {
-                    out.push_str(&format!(
-                        "  code hit at 0x{:08x} in 0x{:08x} via {} {}\n",
-                        hit.instruction_vaddr, function_vaddr, hit.pattern, hit.register
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "  code hit at 0x{:08x} via {} {}\n",
-                        hit.instruction_vaddr, hit.pattern, hit.register
-                    ));
-                }
-            }
-        }
-    }
+    let name = crate::terminal_text::file_label(&report.file);
+    let mut view = Report::new(&format!("Cross-reference search · {name}"));
+    let palette = view.palette();
 
     let pointer_hit_count: usize = report.targets.iter().map(|target| target.hits.len()).sum();
     let code_hit_count: usize = report
@@ -258,13 +222,78 @@ fn render_xref_report(report: &XrefSearchReport) -> String {
         .iter()
         .map(|target| target.code_hits.len())
         .sum();
-    out.push_str(&format!(
-        "\nSummary: {} targets, {} pointer hits, {} code hits\n",
-        report.targets.len(),
-        pointer_hit_count,
-        code_hit_count,
-    ));
-    out
+
+    view.kv("File", &report.file);
+    view.kv("Architecture", &report.architecture);
+    view.kv("Endianness", &report.endianness);
+    view.kv("Word size", report.word_size.to_string());
+    view.kv(
+        "Matches",
+        format!(
+            "{} target{} · {} pointer hit{} · {} code hit{}",
+            report.targets.len(),
+            if report.targets.len() == 1 { "" } else { "s" },
+            pointer_hit_count,
+            if pointer_hit_count == 1 { "" } else { "s" },
+            code_hit_count,
+            if code_hit_count == 1 { "" } else { "s" }
+        ),
+    );
+
+    if report.targets.is_empty() {
+        view.empty("No cross-reference targets matched.");
+        return view.finish();
+    }
+
+    for target in &report.targets {
+        view.section(&format!(
+            "Target {} · {}",
+            palette.code(format!("0x{:08x}", target.vaddr)),
+            target.label
+        ));
+
+        if target.hits.is_empty() {
+            view.empty("No pointer hits.");
+        } else {
+            let rows = target
+                .hits
+                .iter()
+                .map(|hit| {
+                    vec![
+                        format!("0x{:08x}", hit.file_offset),
+                        format!("0x{:08x}", hit.vaddr),
+                        format!("LOAD{}", hit.segment_index),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["File offset", "Vaddr", "Segment"], &rows);
+        }
+
+        if target.code_hits.is_empty() {
+            view.empty("No code hits.");
+        } else {
+            let rows = target
+                .code_hits
+                .iter()
+                .map(|hit| {
+                    let function = hit
+                        .function_name
+                        .clone()
+                        .or_else(|| hit.function_vaddr.map(|vaddr| format!("0x{vaddr:08x}")))
+                        .unwrap_or_else(|| "-".to_string());
+                    vec![
+                        format!("0x{:08x}", hit.instruction_vaddr),
+                        function,
+                        hit.pattern.clone(),
+                        hit.register.clone(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Instruction", "Function", "Pattern", "Register"], &rows);
+        }
+    }
+
+    view.finish()
 }
 
 #[derive(Debug, Clone, Default)]

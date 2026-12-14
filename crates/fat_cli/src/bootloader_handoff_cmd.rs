@@ -1,3 +1,4 @@
+use crate::report::Report;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -484,25 +485,51 @@ fn emit_report(report: &BootloaderHandoffReport, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
     } else {
-        print!("{}", render_report(report));
+        println!("{}", render_report(report));
     }
     Ok(())
 }
 
 fn render_report(report: &BootloaderHandoffReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("bootloader handoff: {}\n", report.input.file));
-    out.push_str(&format!(
-        "status: {} | arch: {} | base: {}\n\n",
-        report.status, report.input.arch, report.input.base
-    ));
+    let name = crate::terminal_text::file_label(&report.input.file);
+    let mut view = Report::new(&format!("Bootloader handoff · {name}"));
+    let palette = view.palette();
+
+    view.kv("File", &report.input.file);
+    view.kv("Status", palette.status_word(&report.status));
+    view.kv("Mode", &report.input.mode);
+    view.kv("Arch", &report.input.arch);
+    view.kv("Base", &report.input.base);
+    view.kv("Landmarks", report.input.landmarks.join(", "));
+    if let Some(function) = &report.input.function {
+        view.kv("Function", palette.code(function));
+    }
+    if let Some(decompile) = &report.input.decompile_file {
+        view.kv("Decompile file", decompile);
+    }
+    view.kv(
+        "Candidates",
+        format!(
+            "{} candidate{}",
+            report.candidates.len(),
+            if report.candidates.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+    );
+
     if report.candidates.is_empty() {
-        out.push_str("no handoff candidates matched\n");
-    } else {
-        out.push_str(
-            "rank  confidence  function                      landmark         code_hit    transform  call      line\n",
-        );
-        for candidate in &report.candidates {
+        view.empty("No handoff candidates matched.");
+        return view.finish();
+    }
+
+    view.section("Candidates");
+    let rows = report
+        .candidates
+        .iter()
+        .map(|candidate| {
             let function = candidate
                 .function
                 .name
@@ -512,27 +539,71 @@ fn render_report(report: &BootloaderHandoffReport) -> String {
             let landmark = candidate
                 .landmark
                 .as_ref()
-                .map(|landmark| landmark.string.as_str())
-                .unwrap_or("-");
+                .map(|landmark| landmark.string.clone())
+                .unwrap_or_else(|| "-".to_string());
             let code_hit = candidate
                 .landmark
                 .as_ref()
                 .and_then(|landmark| landmark.code_hit.as_deref())
                 .unwrap_or("-");
-            out.push_str(&format!(
-                "{:<4}  {:<10}  {:<28}  {:<15}  {:<10}  {:<9}  {:<8}  {}\n",
-                candidate.rank,
+            let signals = format!(
+                "{} · code_hit {} · {} → {} · line {}",
                 candidate.confidence,
-                function,
-                landmark,
                 code_hit,
                 candidate.transform.kind,
                 candidate.call.kind,
                 candidate.call.decompile_line
-            ));
-        }
-    }
-    out
+            );
+            vec![
+                candidate.rank.to_string(),
+                palette.code(function),
+                landmark,
+                signals,
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(&["Rank", "Function", "Landmark", "Signals"], &rows);
+
+    view.section("Hits");
+    let rows = report
+        .candidates
+        .iter()
+        .map(|candidate| {
+            vec![
+                candidate.rank.to_string(),
+                candidate.call.decompile_line.to_string(),
+                candidate.call.target_expression.clone(),
+                candidate
+                    .transform
+                    .source_symbol
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                candidate
+                    .transform
+                    .source_assignment
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                candidate
+                    .call
+                    .arguments_excerpt
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(
+        &[
+            "Rank",
+            "Line",
+            "Target",
+            "Source",
+            "Assignment",
+            "Arguments",
+        ],
+        &rows,
+    );
+
+    view.finish()
 }
 
 #[cfg(test)]

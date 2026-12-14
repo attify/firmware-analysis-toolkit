@@ -7,6 +7,7 @@ use std::path::Path;
 use fat_core::artifacts::ArtifactKind;
 
 use crate::debug_cmd::{load_context, write_runtime_json_artifact};
+use crate::report::Report;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -109,7 +110,7 @@ pub fn run(
     if json {
         println!("{contents}");
     } else {
-        print!("{}", render_trace_report(&report));
+        println!("{}", render_trace_report(&report));
     }
 
     Ok(())
@@ -279,52 +280,58 @@ fn parse_trace_jsonl(content: &str) -> DynResult<HookTraceReport> {
 }
 
 fn render_trace_report(report: &HookTraceReport) -> String {
-    let mut output = String::new();
+    let mut view = Report::new("Trace ingest");
+    let palette = view.palette();
     if let Some(session_id) = &report.session_id {
-        output.push_str(&format!("session: {session_id}\n"));
+        view.kv("session", session_id);
     }
     if let Some(run_id) = &report.run_id {
-        output.push_str(&format!("run: {run_id}\n"));
+        view.kv("run", run_id);
     }
     if let Some(backend_id) = &report.backend_id {
-        output.push_str(&format!("backend: {backend_id}\n"));
+        view.kv("backend", backend_id);
     }
     if let Some(trace_path) = &report.trace_path {
-        output.push_str(&format!("trace: {trace_path}\n"));
+        view.kv("trace", trace_path);
     }
-    output.push_str(&format!("events: {}\n", report.event_count));
-    output.push_str(&format!("parse errors: {}\n", report.parse_error_count));
-    output.push_str(&format!(
-        "plugin mode: {}\n",
-        report.plugin_mode.as_deref().unwrap_or("unknown")
-    ));
+    view.kv("events", report.event_count.to_string());
+    view.kv("parse errors", report.parse_error_count.to_string());
+    view.kv(
+        "plugin mode",
+        report.plugin_mode.as_deref().unwrap_or("unknown"),
+    );
     if let (Some(resolved), Some(total)) = (report.resolved_regs, report.total_regs) {
-        output.push_str(&format!("register coverage: {resolved}/{total}\n"));
+        view.kv("register coverage", format!("{resolved}/{total}"));
     }
-    output.push_str(&format!("hooks: {}\n", report.hooks.len()));
-    for hook in &report.hooks {
-        let vcpus = if hook.vcpus.is_empty() {
-            "none".to_string()
-        } else {
-            hook.vcpus
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        output.push_str(&format!(
-            "hook {} {} hits={} vcpus={} strings={}\n",
-            hook.name,
-            hook.address,
-            hook.hit_count,
-            vcpus,
-            hook.string_observations.len()
-        ));
+    view.kv("hooks", report.hooks.len().to_string());
+    if !report.hooks.is_empty() {
+        view.section("Hooks");
+        let rows = report
+            .hooks
+            .iter()
+            .map(|hook| {
+                let vcpus = if hook.vcpus.is_empty() {
+                    palette.muted("none")
+                } else {
+                    hook.vcpus
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                vec![
+                    palette.info(&hook.name),
+                    hook.address.clone(),
+                    hook.hit_count.to_string(),
+                    vcpus,
+                    hook.string_observations.len().to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Hook", "Address", "Hits", "VCPUs", "Strings"], &rows);
     }
-    output.push_str(&format!(
-        "wrote runtime capture: {TRACE_ARTIFACT_SUBKIND}\n"
-    ));
-    output
+    view.text(format!("wrote runtime capture: {TRACE_ARTIFACT_SUBKIND}"));
+    view.finish()
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
 //! Shared terminal text measurement, wrapping, and labeled values.
+use std::path::Path;
+
 use crate::style::Palette;
 
 pub(super) fn key_value(key: &str, value: &str, width: usize, palette: Palette) -> Vec<String> {
@@ -14,10 +16,13 @@ pub(super) fn key_value(key: &str, value: &str, width: usize, palette: Palette) 
         let indent = " ".repeat(2.min(width.saturating_sub(1)));
         lines.extend(prefixed(&indent, &indent, value, width, palette));
     } else {
+        // The colon stays attached to the key so the label reads as one token;
+        // alignment padding follows it and continuation lines begin in the same
+        // column as the first value character.
         let prefix = format!(
-            "{}{}: ",
-            palette.key(key),
-            " ".repeat(key_width - key_visible)
+            "{}{}",
+            palette.key(format!("{key}:")),
+            " ".repeat(key_width - key_visible + 1)
         );
         lines.extend(prefixed(
             &prefix,
@@ -28,6 +33,16 @@ pub(super) fn key_value(key: &str, value: &str, width: usize, palette: Palette) 
         ));
     }
     lines
+}
+
+/// Basename used in report headings, falling back to the full path when it has
+/// no usable final component.
+pub(crate) fn file_label(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(path)
 }
 
 pub(super) fn prefixed(
@@ -250,6 +265,32 @@ mod tests {
         assert!(wrap(content, 13, false)
             .iter()
             .all(|row| !row.contains('\u{1b}')));
+    }
+
+    #[test]
+    fn key_value_attaches_colon_and_aligns_wrapped_lines() {
+        let palette = Palette::stdout_with_color(Some("never"));
+        // width 24 -> key column 8, so labels and values start at column 10.
+        let rows = key_value("Origin", "alpha beta gamma delta epsilon", 24, palette);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows[0].starts_with("Origin:   "), "{:?}", rows[0]);
+        for row in &rows {
+            assert!(display_width(row) <= 24, "{row:?}");
+            assert!(!row.trim().is_empty(), "{row:?}");
+        }
+        for row in &rows[1..] {
+            assert!(row.starts_with("          "), "{row:?}");
+            assert_eq!(row.len() - row.trim_start().len(), 10, "{row:?}");
+        }
+        let head = rows[0]
+            .strip_prefix("Origin:")
+            .expect("first row carries the key label")
+            .trim();
+        let joined = std::iter::once(head)
+            .chain(rows[1..].iter().map(|row| row.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, "alpha beta gamma delta epsilon");
     }
 
     #[test]

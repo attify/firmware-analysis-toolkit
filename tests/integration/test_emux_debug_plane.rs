@@ -21,6 +21,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     write_fake_emux_recipe(emux_dir.path());
 
     let new_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .args([
             "new",
             firmware_path.to_str().expect("firmware path"),
@@ -40,6 +41,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     .expect("signals file");
 
     let emulate_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -65,6 +67,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     let run_id = parsed.get("run").expect("run id").to_string();
 
     let debug_surfaces_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -91,6 +94,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     assert!(debug_surfaces_stdout.contains("surface emux-gdb [debugger]"));
 
     let observe_net_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -110,10 +114,17 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
         "{observe_net_output:?}"
     );
     let observe_net_stdout = String::from_utf8_lossy(&observe_net_output.stdout);
-    assert!(observe_net_stdout.contains("network endpoint count: 1"));
+    assert!(
+        observe_net_stdout
+            .lines()
+            .any(|line| line.starts_with("network endpoint count:")
+                && line.trim_end().ends_with('1')),
+        "{observe_net_stdout}"
+    );
     assert!(observe_net_stdout.contains("network tcp-22222-LISTEN [service]: tcp://0.0.0.0:22222"));
 
     let observe_ps_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -130,11 +141,27 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
 
     assert!(observe_ps_output.status.success(), "{observe_ps_output:?}");
     let observe_ps_stdout = String::from_utf8_lossy(&observe_ps_output.stdout);
-    assert!(observe_ps_stdout.contains("process count: 2"));
-    assert!(observe_ps_stdout.contains("process 1"));
-    assert!(observe_ps_stdout.contains("process 77"));
+    assert!(
+        observe_ps_stdout
+            .lines()
+            .any(|line| line.starts_with("process count:") && line.trim_end().ends_with("2")),
+        "{observe_ps_stdout}"
+    );
+    assert!(
+        observe_ps_stdout
+            .lines()
+            .any(|line| line.starts_with("│ 1 ")),
+        "{observe_ps_stdout}"
+    );
+    assert!(
+        observe_ps_stdout
+            .lines()
+            .any(|line| line.starts_with("│ 77 ")),
+        "{observe_ps_stdout}"
+    );
 
     let debug_maps_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -156,6 +183,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     assert!(debug_maps_stdout.contains("maps-helper:ready"));
 
     let debug_gdb_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")
@@ -177,6 +205,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     assert!(debug_gdb_stdout.contains("gdb-helper:ready"));
 
     let debug_monitor_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .env("FAT_EMUX_DIR", emux_dir.path())
         .env("FAT_EMUX_REFERENCE_DEVICE", "firmware/TRI227WF")

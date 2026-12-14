@@ -1,5 +1,6 @@
 use crate::elf_addr::{self, Endianness, PointerHit, PointerKind};
 use crate::elf_inspect::{ElfProgramHeaderSummary, ElfSectionSummary};
+use crate::report::Report;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -114,7 +115,7 @@ pub fn run(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", render_handler_table_report(&report));
+        println!("{}", render_handler_table_report(&report));
     }
     Ok(())
 }
@@ -986,45 +987,128 @@ struct SourceMapParameterJson {
 }
 
 fn render_handler_table_report(report: &HandlerTableReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("handler-table: {}\n\n", report.file));
+    let name = crate::terminal_text::file_label(&report.file);
+    let mut view = Report::new(&format!("Handler table · {name}"));
+    let palette = view.palette();
+
+    view.kv("File", &report.file);
+    view.kv(
+        "Arch",
+        format!(
+            "{} · {}-bit · {}",
+            report.arch, report.bits, report.endianness
+        ),
+    );
+    view.kv("Patterns", report.summary.patterns_used.join(", "));
+    view.kv(
+        "Strings matched",
+        report.summary.strings_matched.to_string(),
+    );
+    view.kv("Pointer hits", report.summary.pointer_hits.to_string());
+    view.kv("Tables", report.summary.tables_discovered.to_string());
+    view.kv("Handlers", report.summary.total_handlers.to_string());
+
+    if report.tables.is_empty() {
+        view.empty("No handler tables discovered.");
+        return view.finish();
+    }
+
     for table in &report.tables {
-        out.push_str(&format!(
-            "{}: {} entries, stride {} bytes, confidence {:.2}\n",
+        view.section(&format!(
+            "Table {} · {} entr{}",
             table.id,
             table.entries.len(),
-            table.structure.entry_stride,
-            table.confidence
+            if table.entries.len() == 1 { "y" } else { "ies" }
         ));
-        out.push_str(&format!(
-            "  location: file 0x{:08x}-0x{:08x}, vaddr 0x{:08x}-0x{:08x}, section {}, LOAD{}\n",
-            table.location.file_offset_start,
-            table.location.file_offset_end,
-            table.location.vaddr_start,
-            table.location.vaddr_end,
-            table.location.section_name,
-            table.location.segment_index
-        ));
-        for entry in &table.entries {
-            let label = entry
-                .fields
-                .first()
-                .and_then(|field| field.resolved.as_deref())
-                .unwrap_or("<unresolved>");
-            out.push_str(&format!(
-                "  [{}] 0x{:08x}: {}\n",
-                entry.index, entry.vaddr, label
-            ));
+        view.kv(
+            "Location",
+            format!(
+                "file 0x{:08x}-0x{:08x} · vaddr 0x{:08x}-0x{:08x}",
+                table.location.file_offset_start,
+                table.location.file_offset_end,
+                table.location.vaddr_start,
+                table.location.vaddr_end
+            ),
+        );
+        view.kv(
+            "Section",
+            format!(
+                "{} (LOAD{}, {})",
+                table.location.section_name,
+                table.location.segment_index,
+                table.location.segment_permissions
+            ),
+        );
+        view.kv(
+            "Structure",
+            format!(
+                "stride {} bytes · {} · total {} bytes",
+                table.structure.entry_stride,
+                table.structure.entry_format,
+                table.structure.total_size
+            ),
+        );
+        view.kv("Confidence", format!("{:.2}", table.confidence));
+
+        if table.entries.is_empty() {
+            view.empty("No handler entries decoded.");
+            continue;
         }
+
+        let rows = table
+            .entries
+            .iter()
+            .map(|entry| {
+                vec![
+                    entry.index.to_string(),
+                    palette.code(format!("0x{:08x}", entry.file_offset)),
+                    palette.code(format!("0x{:08x}", entry.vaddr)),
+                    render_entry_fields(entry),
+                    render_frontend_match(entry),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(
+            &["#", "File offset", "Vaddr", "Fields", "Frontend match"],
+            &rows,
+        );
     }
-    out.push_str(&format!(
-        "\nSummary: {} strings matched, {} pointer hits, {} tables, {} handlers\n",
-        report.summary.strings_matched,
-        report.summary.pointer_hits,
-        report.summary.tables_discovered,
-        report.summary.total_handlers
-    ));
-    out
+
+    view.finish()
+}
+
+fn render_entry_fields(entry: &HandlerEntry) -> String {
+    entry
+        .fields
+        .iter()
+        .map(|field| {
+            let label = match field.kind {
+                PointerKind::StringPointer => "string",
+                PointerKind::CodePointer => "code",
+                PointerKind::SmallInteger => "flags",
+                PointerKind::DataPointer => "data",
+                PointerKind::Unknown => "unknown",
+            };
+            match &field.resolved {
+                Some(resolved) => format!("{label}={resolved}"),
+                None => format!("{label}=0x{:x}", field.raw_value),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn render_frontend_match(entry: &HandlerEntry) -> String {
+    match &entry.frontend_match {
+        Some(frontend) => format!(
+            "{} · {} {} ({})",
+            frontend.file,
+            frontend.method,
+            frontend.form_action,
+            frontend.parameters.join(", ")
+        ),
+        None => "-".to_string(),
+    }
 }
 
 #[cfg(test)]

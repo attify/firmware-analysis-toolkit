@@ -51,6 +51,7 @@ fn fat_signature_fit_reports_rsa_pss_sha256_fit() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let compact = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     for needle in [
         "Signature fit",
         "scheme: rsa-pss-sha256",
@@ -62,7 +63,7 @@ fn fat_signature_fit_reports_rsa_pss_sha256_fit() {
         "verdict: fit",
     ] {
         assert!(
-            stdout.contains(needle),
+            compact.contains(needle),
             "expected output to contain {needle}, got:\n{stdout}"
         );
     }
@@ -121,9 +122,9 @@ fn fat_signature_fit_exports_only_verified_signature_evidence() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("exported_salt:"));
-    assert!(!stdout.contains("exported_aes_key:"));
-    assert!(!stdout.contains("exported_aes_iv:"));
+    assert!(stdout.contains("exported_salt"));
+    assert!(!stdout.contains("exported_aes_key"));
+    assert!(!stdout.contains("exported_aes_iv"));
 
     assert_eq!(
         std::fs::read(output_dir.join("pss_salt.bin")).expect("salt file"),

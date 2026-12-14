@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 pub fn run(
@@ -104,161 +106,175 @@ pub fn run(
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        let palette = crate::style::Palette::stdout();
-        println!("{}", palette.kv("rule", &result.rule));
-        println!(
-            "{}",
-            palette.kv(
-                "satisfying",
-                palette.good(result.satisfying.len().to_string())
-            )
+        let mut view = Report::new("Invariant query");
+        let palette = view.palette();
+        view.kv("rule", &result.rule);
+        view.kv(
+            "satisfying",
+            palette.good(result.satisfying.len().to_string()),
         );
-        println!(
-            "{}",
-            palette.kv("violating", palette.bad(result.violating.len().to_string()))
-        );
-        println!(
-            "{}",
-            palette.kv("unknown", palette.warn(result.unknown.len().to_string()))
-        );
+        view.kv("violating", palette.bad(result.violating.len().to_string()));
+        view.kv("unknown", palette.warn(result.unknown.len().to_string()));
         if let Some(plan) = &result.source_plan {
-            println!("{}", palette.kv("mode", palette.accent(plan.mode.as_str())));
-            println!(
-                "{}",
-                palette.kv("adapters", palette.info(plan.adapter_ids.join(", ")))
-            );
-            println!(
-                "{}",
-                palette.kv(
-                    "budget/per_tu_timeout_ms",
-                    plan.budgets.per_tu_timeout_ms.to_string()
-                )
+            view.kv("mode", palette.accent(plan.mode.as_str()));
+            view.kv("adapters", palette.info(plan.adapter_ids.join(", ")));
+            view.kv(
+                "per_tu_timeout_ms",
+                plan.budgets.per_tu_timeout_ms.to_string(),
             );
         }
         if let Some(summary) = &result.source_analysis {
-            println!(
-                "{}",
-                palette.kv(
-                    "source_reports",
-                    palette.accent(summary.reports.len().to_string())
-                )
+            view.kv(
+                "source_reports",
+                palette.accent(summary.reports.len().to_string()),
             );
             for report in &summary.reports {
                 let key = format!("backend/{}", report.backend.as_str());
-                println!(
-                    "{}",
-                    palette.kv(
-                        &key,
-                        format!(
-                            "{} methods, {} calls [{} observed / {} inferred]",
-                            report.methods.len(),
-                            report.calls.len(),
-                            report.diagnostics.observed.len(),
-                            report.diagnostics.inferred.len(),
-                        ),
-                    )
+                view.kv(
+                    &key,
+                    format!(
+                        "{} methods, {} calls [{} observed / {} inferred]",
+                        report.methods.len(),
+                        report.calls.len(),
+                        report.diagnostics.observed.len(),
+                        report.diagnostics.inferred.len(),
+                    ),
                 );
-                println!(
-                    "{}",
-                    palette.kv(
-                        &format!("provenance/{}", report.backend.as_str()),
-                        format!(
-                            "tu={} toolchain={}",
-                            report.tu_spec_hash, report.toolchain_profile_hash
-                        ),
-                    )
+                view.kv(
+                    "provenance",
+                    format!(
+                        "{} tu={} toolchain={}",
+                        report.backend.as_str(),
+                        report.tu_spec_hash,
+                        report.toolchain_profile_hash
+                    ),
                 );
             }
             if !summary.merged_observed.is_empty() {
-                println!(
-                    "{}",
-                    palette.kv("observed", summary.merged_observed.join(" | "))
-                );
+                view.kv("observed", summary.merged_observed.join(" | "));
             }
             if !summary.merged_inferred.is_empty() {
-                println!(
-                    "{}",
-                    palette.kv("inferred", summary.merged_inferred.join(" | "))
-                );
+                view.kv("inferred", summary.merged_inferred.join(" | "));
             }
             if let Some(cache) = &summary.cache {
-                println!(
-                    "{}",
-                    palette.kv(
-                        "cache/source-facts",
-                        format!(
-                            "{} reports={} key={} [{}]",
-                            cache_status_label(&cache.status),
-                            cache.report_count,
-                            cache.cache_key,
-                            cache.backend_kinds.join(", ")
-                        ),
-                    )
+                view.kv(
+                    "cache/source-facts",
+                    format!(
+                        "{} reports={} key={} [{}]",
+                        cache_status_label(&cache.status),
+                        cache.report_count,
+                        cache.cache_key,
+                        cache.backend_kinds.join(", ")
+                    ),
                 );
             }
         }
         if let Some(locality) = &result.locality {
-            println!(
-                "{}",
-                palette.kv(
-                    "locality",
-                    format!(
-                        "{:?} vendored_scan={}",
-                        locality.locality, locality.allow_vendored_scan
-                    ),
-                )
+            view.kv(
+                "locality",
+                format!(
+                    "{:?} vendored_scan={}",
+                    locality.locality, locality.allow_vendored_scan
+                ),
             );
         }
         if let Some(replay) = &result.replay {
-            println!(
-                "{}",
-                palette.kv("replay_candidates", replay.candidates.len().to_string())
-            );
+            view.kv("replay_candidates", replay.candidates.len().to_string());
             if let Some(top) = replay.candidates.first() {
-                println!(
-                    "{}",
-                    palette.kv(
-                        "replay_top1",
-                        format!(
-                            "{} ({})",
-                            top.symbol,
-                            top.matched_roles
-                                .iter()
-                                .map(|role| role.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    )
+                view.kv(
+                    "replay_top1",
+                    format!(
+                        "{} ({})",
+                        top.symbol,
+                        top.matched_roles
+                            .iter()
+                            .map(|role| role.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 );
             }
         }
         if let Some(variant_leads) = &result.variant_leads {
-            println!(
-                "{}",
-                palette.kv("variant_candidates", variant_leads.len().to_string())
-            );
+            view.kv("variant_candidates", variant_leads.len().to_string());
             if let Some(top) = variant_leads.first() {
-                println!(
-                    "{}",
-                    palette.kv("variant_top1", format!("{} ({})", top.symbol, top.score))
-                );
+                view.kv("variant_top1", format!("{} ({})", top.symbol, top.score));
             }
         }
         if let Some(discovery_leads) = &result.discovery_leads {
-            println!(
-                "{}",
-                palette.kv("discovery_candidates", discovery_leads.len().to_string())
-            );
+            view.kv("discovery_candidates", discovery_leads.len().to_string());
             if let Some(top) = discovery_leads.first() {
-                println!(
-                    "{}",
-                    palette.kv(
-                        "discovery_top1",
-                        format!("{} ({})", top.symbol, top.family.as_str())
-                    )
+                view.kv(
+                    "discovery_top1",
+                    format!("{} ({})", top.symbol, top.family.as_str()),
                 );
             }
         }
+
+        let mut site_rows = Vec::new();
+        for site in &result.violating {
+            site_rows.push(vec![
+                palette.status_word("violating"),
+                palette.info(&site.site),
+            ]);
+        }
+        for site in &result.unknown {
+            site_rows.push(vec![
+                palette.status_word("unknown"),
+                palette.info(&site.site),
+            ]);
+        }
+        for site in &result.satisfying {
+            site_rows.push(vec![
+                palette.status_word("satisfying"),
+                palette.info(&site.site),
+            ]);
+        }
+        if site_rows.is_empty() {
+            view.empty("No invariant sites matched this rule.");
+        } else {
+            view.section("Invariant sites");
+            view.table(&["Status", "Site"], &site_rows);
+        }
+
+        if let Some(leads) = result
+            .discovery_leads
+            .as_ref()
+            .filter(|leads| !leads.is_empty())
+        {
+            view.section("Discovery leads");
+            let rows = leads
+                .iter()
+                .map(|lead| {
+                    vec![
+                        palette.info(&lead.symbol),
+                        palette.code(lead.family.as_str()),
+                        format!("{:.2}", lead.family_confidence),
+                        format!("{:?}", lead.locality),
+                        lead.suggested_trigger_recipe
+                            .first()
+                            .map(|trigger| trigger.kind.clone())
+                            .unwrap_or_else(|| palette.muted("<none>")),
+                        lead.expected_proof_signal
+                            .first()
+                            .map(|signal| signal.kind.clone())
+                            .unwrap_or_else(|| palette.muted("<none>")),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(
+                &[
+                    "Lead",
+                    "Family",
+                    "Confidence",
+                    "Locality",
+                    "Trigger",
+                    "Proof",
+                ],
+                &rows,
+            );
+        }
+        println!("{}", view.finish());
     }
     Ok(())
 }

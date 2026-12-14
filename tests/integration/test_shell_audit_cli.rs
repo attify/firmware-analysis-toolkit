@@ -47,20 +47,33 @@ fn fixture() -> TempDir {
 fn audit_shell_summary_marks_provenance_and_sink_only_hits() {
     let dir = fixture();
     let root = dir.path().to_string_lossy().into_owned();
-    let output = fat(&["audit", "shell", "--rootfs", &root, "--summary"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "120")
+        .env("FAT_COLOR", "never")
+        .args(["audit", "shell", "--rootfs", &root, "--summary"])
+        .output()
+        .expect("fat runs");
     assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Shell audit"), "{stdout}");
     assert!(
-        stdout.contains("scanned 2 script file(s); 2 finding(s), 1 with provenance"),
+        stdout.contains("2 script file(s) · 2 finding(s) · 1 with provenance"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("┌") && stdout.contains("└"), "{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.contains("init/rewrite.sh:3")
+            && line.contains("sed-var-injection")
+            && line.contains("provenance")),
         "{stdout}"
     );
     assert!(
-        stdout.contains("init/rewrite.sh:3 [sed-var-injection]") && stdout.contains("(provenance)"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("init/eval_literal.sh:2 [dynamic-eval]") && stdout.contains("(sink-only)"),
+        stdout
+            .lines()
+            .any(|line| line.contains("init/eval_literal.sh:2")
+                && line.contains("dynamic-eval")
+                && line.contains("sink-only")),
         "{stdout}"
     );
     assert!(!stdout.contains("etc/version"), "{stdout}");
@@ -103,24 +116,71 @@ fn audit_shell_json_joins_the_flow_to_its_sink() {
 fn audit_shell_family_filter_recomputes_the_summary() {
     let dir = fixture();
     let root = dir.path().to_string_lossy().into_owned();
-    let output = fat(&[
-        "audit",
-        "shell",
-        "--rootfs",
-        &root,
-        "--family",
-        "dynamic-eval",
-        "--summary",
-    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "120")
+        .args([
+            "audit",
+            "shell",
+            "--rootfs",
+            &root,
+            "--family",
+            "dynamic-eval",
+            "--summary",
+        ])
+        .output()
+        .expect("fat runs");
     assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("1 finding(s), 0 with provenance"),
+        stdout.contains("1 finding(s) · 0 with provenance"),
         "{stdout}"
     );
     assert!(stdout.contains("dynamic-eval"), "{stdout}");
     assert!(!stdout.contains("sed-var-injection"), "{stdout}");
+}
+
+#[test]
+fn audit_shell_rejects_unknown_family_with_available_names() {
+    let dir = fixture();
+    let root = dir.path().to_string_lossy().into_owned();
+    let output = fat(&["audit", "shell", "--rootfs", &root, "--family", "list"]);
+    assert!(!output.status.success(), "{output:?}");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown sink family 'list'"), "{stderr}");
+    assert!(stderr.contains("sed-var-injection"), "{stderr}");
+}
+
+#[test]
+fn audit_shell_respects_color_and_width_invariants() {
+    let dir = fixture();
+    let root = dir.path().to_string_lossy().into_owned();
+    for width in [40, 80, 120] {
+        for summary in [false, true] {
+            let run = |color: &str| {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_fat"));
+                cmd.envs([("FAT_COLOR", color), ("COLUMNS", &width.to_string())])
+                    .args(["audit", "shell", "--rootfs", &root]);
+                if summary {
+                    cmd.arg("--summary");
+                }
+                let output = cmd.output().expect("fat runs");
+                assert!(output.status.success(), "{output:?}");
+                String::from_utf8(output.stdout).expect("utf8")
+            };
+            let plain = run("never");
+            let colored = run("always");
+            assert!(!plain.contains('\u{1b}'));
+            assert!(colored.contains("\u{1b}["));
+            for line in plain.lines() {
+                assert!(
+                    line.chars().count() <= width,
+                    "width={width} summary={summary}: {line:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

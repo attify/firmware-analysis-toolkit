@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 pub fn run(
@@ -46,22 +48,41 @@ pub fn run(
 
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        let palette = crate::style::Palette::stdout();
-        let path_kind = format!("{:?}", result.path_kind);
-        let styled_kind = match path_kind.as_str() {
-            "ArgFlowProven" => palette.good(&path_kind),
-            "ConstantSinkArg" => palette.warn(&path_kind),
-            "ControlReachable" => palette.info(&path_kind),
-            _ => palette.muted(&path_kind),
-        };
-        println!("{}", palette.kv("path_kind", &styled_kind));
-        if !result.trace.is_empty() {
-            println!("{}", palette.heading("Trace"));
-            for step in result.trace {
-                println!("  {} {}", palette.bullet("-"), palette.info(&step));
-            }
-        }
+        return Ok(());
     }
+
+    let mut view = Report::new("Taint query");
+    let palette = view.palette();
+    let path_kind = format!("{:?}", result.path_kind);
+    let styled_kind = match path_kind.as_str() {
+        "ArgFlowProven" => palette.good(&path_kind),
+        "ConstantSinkArg" => palette.warn(&path_kind),
+        "ControlReachable" => palette.info(&path_kind),
+        _ => palette.muted(&path_kind),
+    };
+    view.kv("path_kind", styled_kind);
+    view.kv(
+        "connected",
+        if result.connected {
+            palette.good("true")
+        } else {
+            palette.muted("false")
+        },
+    );
+    if result.trace.is_empty() {
+        view.empty("No trace: no flow or control path joins the source and sink selectors.");
+        println!("{}", view.finish());
+        return Ok(());
+    }
+
+    view.section("Trace");
+    let rows = result
+        .trace
+        .iter()
+        .enumerate()
+        .map(|(index, step)| vec![palette.muted((index + 1).to_string()), palette.info(step)])
+        .collect::<Vec<_>>();
+    view.table(&["Step", "Trace node"], &rows);
+    println!("{}", view.finish());
     Ok(())
 }

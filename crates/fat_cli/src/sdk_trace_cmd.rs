@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Debug)]
@@ -415,74 +417,95 @@ fn collect_paths(
 }
 
 fn render_text(report: &SdkTraceReport) {
-    println!("SDK trace: {}", report.root);
-    println!("Binaries analyzed: {}", report.binaries.len());
-    println!();
+    let mut view = Report::new(&format!("SDK trace · {}", report.root));
+    let palette = view.palette();
+    view.kv("Binaries analyzed", report.binaries.len().to_string());
 
     let mut ranked: Vec<&BinaryTrace> = report.binaries.iter().collect();
     ranked.sort_by_key(|r| std::cmp::Reverse(r.risk.score));
-
-    println!("High-risk binaries:");
-    for binary in ranked.iter().take(3) {
-        if binary.risk.score < 40 {
-            break;
-        }
-        println!(
-            "  {} [{}] - {}",
-            binary.name, binary.risk.score, binary.risk.role
-        );
-        if !binary.risk.reasons.is_empty() {
-            println!("    reasons: {}", binary.risk.reasons.join(", "));
-        }
+    let high_risk = ranked
+        .into_iter()
+        .filter(|binary| binary.risk.score >= 40)
+        .take(3)
+        .collect::<Vec<_>>();
+    if !high_risk.is_empty() {
+        view.section("High-risk binaries");
+        let rows = high_risk
+            .iter()
+            .map(|binary| {
+                vec![
+                    palette.info(&binary.name),
+                    binary.risk.score.to_string(),
+                    binary.risk.role.clone(),
+                    if binary.risk.reasons.is_empty() {
+                        palette.muted("—")
+                    } else {
+                        binary.risk.reasons.join(", ")
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Binary", "Score", "Role", "Reasons"], &rows);
     }
-    println!();
 
-    println!("Dependency chains:");
+    view.section("Dependency chains");
     if report.dependency_chains.is_empty() {
-        println!("  (none)");
+        view.empty("No dependency chains detected.");
     } else {
         for chain in &report.dependency_chains {
-            println!("  {}", chain.join(" -> "));
+            view.text(format!("  {}", chain.join(" -> ")));
         }
     }
-    println!();
 
-    println!("Per-binary evidence:");
-    for binary in &report.binaries {
-        println!("  {}", binary.name);
-        println!("    path: {}", binary.path);
-        println!(
-            "    imports: {}  exports: {}",
-            binary.imported_symbols, binary.exported_symbols
+    if !report.binaries.is_empty() {
+        view.section("Per-binary evidence");
+        let rows = report
+            .binaries
+            .iter()
+            .map(|binary| {
+                vec![
+                    palette.info(&binary.name),
+                    binary.path.clone(),
+                    binary.imported_symbols.to_string(),
+                    binary.exported_symbols.to_string(),
+                    binary.risk.score.to_string(),
+                    binary.risk.role.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(
+            &["Binary", "Path", "Imports", "Exports", "Score", "Role"],
+            &rows,
         );
-        println!("    risk: {} ({})", binary.risk.score, binary.risk.role);
-        if binary.local_dependencies.is_empty() {
-            println!("    local dependencies: none");
-            continue;
-        }
 
-        for dep in &binary.local_dependencies {
-            if dep.matched_symbols.is_empty() {
-                println!(
-                    "    -> {} ({})",
-                    dep.target,
-                    if dep.linked_library {
-                        "linked locally"
-                    } else {
-                        "symbol-derived"
-                    }
-                );
-            } else {
-                let evidence = dep.matched_symbols.join(", ");
-                if dep.linked_library {
-                    println!(
-                        "    -> {} (linked locally; matched symbols: {})",
-                        dep.target, evidence
-                    );
-                } else {
-                    println!("    -> {} (matched symbols: {})", dep.target, evidence);
-                }
-            }
+        let dependency_rows = report
+            .binaries
+            .iter()
+            .flat_map(|binary| {
+                binary.local_dependencies.iter().map(move |dependency| {
+                    vec![
+                        binary.name.clone(),
+                        palette.info(&dependency.target),
+                        dependency_evidence(dependency),
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        if !dependency_rows.is_empty() {
+            view.section("Local dependencies");
+            view.table(&["Binary", "Dependency", "Evidence"], &dependency_rows);
         }
+    }
+
+    println!("{}", view.finish());
+}
+
+fn dependency_evidence(dependency: &LocalDependency) -> String {
+    let symbols = dependency.matched_symbols.join(", ");
+    match (dependency.linked_library, symbols.is_empty()) {
+        (true, true) => "linked locally".to_string(),
+        (true, false) => format!("linked locally; matched symbols: {symbols}"),
+        (false, true) => "symbol-derived".to_string(),
+        (false, false) => format!("matched symbols: {symbols}"),
     }
 }

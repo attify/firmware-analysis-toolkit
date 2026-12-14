@@ -125,46 +125,44 @@ fn build_role_diff(left: &Path, right: &Path) -> DynResult<RoleDiffReport> {
 }
 
 fn render_text_report(report: &RoleDiffReport) {
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Role Diff"));
-    println!("{}", palette.kv("left", &report.left));
-    println!("{}", palette.kv("right", &report.right));
-    println!(
-        "{}",
-        palette.kv(
-            "same role",
-            palette.status_word(if report.same_role { "yes" } else { "no" })
-        )
+    let mut view = crate::report::Report::new("Role diff");
+    let palette = view.palette();
+
+    view.kv("Left", palette.info(&report.left));
+    view.kv("Right", palette.info(&report.right));
+    view.kv(
+        "Same role",
+        palette.status_word(if report.same_role { "yes" } else { "no" }),
     );
-    println!("{}", palette.kv("left assessment", &report.left_assessment));
-    println!(
-        "{}",
-        palette.kv("right assessment", &report.right_assessment)
-    );
-    if !report.shared_handoff_targets.is_empty() {
-        println!(
-            "{}",
-            palette.kv(
-                "shared handoff targets",
-                report.shared_handoff_targets.join(", ")
-            )
-        );
+    view.kv("Left assessment", &report.left_assessment);
+    view.kv("Right assessment", &report.right_assessment);
+
+    if !report.shared_handoff_targets.is_empty() || !report.shared_runtime_plane_ids.is_empty() {
+        view.section("Shared evidence");
+        let mut rows = Vec::new();
+        if !report.shared_handoff_targets.is_empty() {
+            rows.push(vec![
+                "Handoff targets".to_string(),
+                report.shared_handoff_targets.join(", "),
+            ]);
+        }
+        if !report.shared_runtime_plane_ids.is_empty() {
+            rows.push(vec![
+                "Runtime-plane IDs".to_string(),
+                report.shared_runtime_plane_ids.join(", "),
+            ]);
+        }
+        view.table(&["Signal", "Shared values"], &rows);
     }
-    if !report.shared_runtime_plane_ids.is_empty() {
-        println!(
-            "{}",
-            palette.kv(
-                "shared runtime-plane ids",
-                report.shared_runtime_plane_ids.join(", ")
-            )
-        );
-    }
+
     if !report.adapter_notes.is_empty() {
-        println!("{}", palette.heading("Adapter Notes"));
+        view.section("Adapter notes");
         for note in &report.adapter_notes {
-            println!("  {} {}", palette.bullet("-"), palette.muted(note));
+            view.text(format!("{} {}", palette.bullet("-"), palette.muted(note)));
         }
     }
+
+    println!("{}", view.finish());
 }
 
 fn intersect(left: Vec<String>, right: Vec<String>) -> Vec<String> {

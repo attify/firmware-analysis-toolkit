@@ -1,3 +1,4 @@
+use crate::report::Report;
 use fat_package::keys::parse_ms_public_key_blob;
 use fat_package::relations::signature_fit::{
     analyze_rsa_pss_sha256_fit, ByteRange, SignatureByteOrder, SignatureFitInput,
@@ -66,41 +67,65 @@ pub(crate) fn run(
             serde_json::to_string_pretty(&SerializableReport::new(&report, exported.as_ref()))?
         );
     } else {
-        print_human_report(&report);
-        if let Some(exported) = exported.as_ref() {
-            print_exported_artifacts(exported);
-        }
+        println!(
+            "{}",
+            render_human_report(&report, exported.as_ref(), firmware_path)
+        );
     }
 
     Ok(())
 }
 
-fn print_human_report(report: &SignatureFitReport) {
-    println!("Signature fit");
-    println!("  scheme: rsa-pss-sha256");
-    println!(
-        "  key: RSA-{} e={}",
-        report.key_bits, report.public_exponent
+fn render_human_report(
+    report: &SignatureFitReport,
+    exported: Option<&ExportedSignatureArtifacts>,
+    firmware_path: &Path,
+) -> String {
+    let display = firmware_path.to_string_lossy();
+    let name = crate::terminal_text::file_label(&display);
+    let mut view = Report::new(&format!("Signature fit · {name}"));
+
+    view.kv("scheme", "rsa-pss-sha256");
+    view.kv(
+        "key",
+        format!("RSA-{} e={}", report.key_bits, report.public_exponent),
     );
-    println!(
-        "  signature: 0x{:x}..0x{:x} ({} bytes, {})",
-        report.signature_offset,
-        report.signature_offset + report.signature_length,
-        report.signature_length,
-        byte_order_label(report.signature_byte_order)
+    view.kv(
+        "signature",
+        format!(
+            "0x{:x}..0x{:x} ({} bytes, {})",
+            report.signature_offset,
+            report.signature_offset + report.signature_length,
+            report.signature_length,
+            byte_order_label(report.signature_byte_order)
+        ),
     );
-    println!(
-        "  rsa_public_operation: {}",
-        ok_label(report.rsa_public_operation_ok)
+    view.kv(
+        "rsa_public_operation",
+        ok_label(report.rsa_public_operation_ok),
     );
-    println!("  pss_trailer: {}", ok_label(report.trailer_ok));
-    println!("  pss_db: {}", ok_label(report.db_separator_ok));
-    println!("  pss_hash: {}", ok_label(report.message_hash_ok));
+    view.kv("pss_trailer", ok_label(report.trailer_ok));
+    view.kv("pss_db", ok_label(report.db_separator_ok));
+    view.kv("pss_hash", ok_label(report.message_hash_ok));
     if let Some(salt_length) = report.salt_length {
-        println!("  salt_length: {salt_length}");
+        view.kv("salt_length", salt_length.to_string());
     }
-    println!("  em_tail: {}", report.encoded_message_tail_hex);
-    println!("  verdict: {}", verdict_label(report.verdict));
+    view.kv("em_tail", &report.encoded_message_tail_hex);
+    view.kv("verdict", verdict_label(report.verdict));
+
+    if let Some(exported) = exported {
+        view.section("Exported artifacts");
+        view.kv("exported_salt", exported.salt_path.display().to_string());
+        if let Some(path) = exported.zeroed_firmware_sha256_path.as_ref() {
+            view.kv("exported_sha256", path.display().to_string());
+        }
+        view.kv(
+            "exported_manifest",
+            exported.manifest_path.display().to_string(),
+        );
+    }
+
+    view.finish()
 }
 
 fn export_signature_artifacts(
@@ -136,14 +161,6 @@ fn export_signature_artifacts(
         serde_json::to_string_pretty(&ExportManifest::new(report, &exported))?,
     )?;
     Ok(exported)
-}
-
-fn print_exported_artifacts(exported: &ExportedSignatureArtifacts) {
-    println!("  exported_salt: {}", exported.salt_path.display());
-    if let Some(path) = exported.zeroed_firmware_sha256_path.as_ref() {
-        println!("  exported_zeroed_firmware_sha256: {}", path.display());
-    }
-    println!("  exported_manifest: {}", exported.manifest_path.display());
 }
 
 fn parse_byte_order(raw: &str) -> DynResult<SignatureByteOrder> {

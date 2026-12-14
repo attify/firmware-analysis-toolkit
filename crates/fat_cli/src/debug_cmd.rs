@@ -66,7 +66,7 @@ pub fn run_surfaces(project_dir: &Path, session_id: Option<&str>, json: bool) ->
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", render_surface_report(&report));
+        println!("{}", render_surface_report(&report));
     }
     Ok(())
 }
@@ -207,7 +207,7 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
         println!("{contents}");
     } else {
         println!("{}", session_context(&context.view.run));
-        print!("{}", render_suggestion_report(&report));
+        println!("{}", render_suggestion_report(&report));
     }
     Ok(())
 }
@@ -1435,63 +1435,80 @@ fn map_network_endpoint(endpoint: &RuntimeEndpoint) -> ObservedNetworkEntry {
 }
 
 fn render_surface_report(report: &DebugSurfaceReport) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", report.session_id));
-    output.push_str(&format!("run: {}\n", report.run_id));
-    output.push_str(&format!("backend: {}\n", report.backend_id));
-    output.push_str(&format!("substrate: {}\n", report.substrate_kind.as_str()));
-    output.push_str(&format!(
-        "run status: {}\n",
-        run_status_label(report.run_status)
-    ));
-    output.push_str(&format!("health state: {}\n", report.health_state.as_str()));
-    output.push_str(&format!("surface count: {}\n", report.surfaces.len()));
-    for surface in &report.surfaces {
-        let target = surface
-            .uri
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}:{}", surface.host, surface.port));
-        output.push_str(&format!(
-            "surface {} [{}] state={}: {}\n",
-            surface.name,
-            surface.surface_kind.as_str(),
-            surface.state.as_str(),
-            target
-        ));
+    let mut view = crate::report::Report::new("Debug surfaces");
+    view.kv("session", &report.session_id);
+    view.kv("run", &report.run_id);
+    view.kv("backend", &report.backend_id);
+    view.kv("substrate", report.substrate_kind.as_str());
+    view.kv("run status", run_status_label(report.run_status));
+    view.kv("health state", report.health_state.as_str());
+    // Keep the record-style summary line stable for scripts and older readers.
+    view.text(format!("surface count: {}", report.surfaces.len()));
+
+    if report.surfaces.is_empty() {
+        view.empty("No runtime surfaces were discovered.");
+    } else {
+        view.section("Surfaces");
+        for surface in &report.surfaces {
+            let target = surface
+                .uri
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}:{}", surface.host, surface.port));
+            view.text(format!(
+                "surface {} [{}] state={}: {}",
+                surface.name,
+                surface.surface_kind.as_str(),
+                surface.state.as_str(),
+                target
+            ));
+        }
     }
-    for capability in &report.capabilities {
-        output.push_str(&format!("capability: {}\n", capability.as_str()));
+
+    if !report.capabilities.is_empty() {
+        view.section("Capabilities");
+        for capability in &report.capabilities {
+            view.text(format!("capability: {}", capability.as_str()));
+        }
     }
-    output
+
+    view.finish()
 }
 
 fn render_suggestion_report(report: &DebugSuggestionReport) -> String {
+    let mut view = crate::report::Report::new("Debug suggestions");
+    view.kv("backend", &report.backend_id);
+    view.kv("suggestion count", report.suggestions.len().to_string());
+
+    if report.suggestions.is_empty() {
+        view.empty("No actionable suggestions for this run.");
+        return view.finish();
+    }
+
+    view.section("Suggestions");
+    let palette = view.palette();
     let width = crate::report::terminal_width();
-    let palette = crate::style::Palette::stdout();
-    let mut lines = vec![
-        format!("backend: {}", report.backend_id),
-        format!("suggestion count: {}", report.suggestions.len()),
-    ];
     for suggestion in &report.suggestions {
         for (prefix, text) in [
             ("suggestion: ", &suggestion.summary),
             ("  rationale: ", &suggestion.rationale),
         ] {
-            lines.extend(crate::terminal_text::prefixed(
+            for line in crate::terminal_text::prefixed(
                 prefix,
                 &" ".repeat(prefix.len()),
                 text,
                 width,
                 palette,
-            ));
+            ) {
+                view.raw_line(line);
+            }
         }
         if let Some(command) = &suggestion.command {
             // Keep each command intact so a copied line still runs verbatim.
-            lines.push(format!("  command: {command}"));
+            view.raw_line(format!("  command: {command}"));
         }
     }
-    lines.join("\n") + "\n"
+    view.finish()
 }
 
 fn normalize_project_dir(project_dir: &Path) -> DynResult<PathBuf> {

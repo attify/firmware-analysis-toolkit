@@ -2,7 +2,9 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::report::Report;
 use clap::{Args, Subcommand};
+use fat_core::finding::FindingSeverity;
 use fat_taint::{
     recon::r2,
     shell_scan::{scan_rootfs, ShellScanReport, ShellScanSummary},
@@ -87,7 +89,7 @@ pub fn run(args: SinkDiscoveryArgs) -> DynResult<()> {
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
-                    print!("{}", render_shell_report(&report));
+                    println!("{}", render_shell_report(&report));
                 }
                 return Ok(());
             }
@@ -106,7 +108,7 @@ pub fn run(args: SinkDiscoveryArgs) -> DynResult<()> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", render_report(&report));
+                println!("{}", render_report(&report));
             }
             Ok(())
         }
@@ -114,12 +116,24 @@ pub fn run(args: SinkDiscoveryArgs) -> DynResult<()> {
 }
 
 fn list_profiles() -> DynResult<()> {
+    let mut view = Report::new("Sink discovery profiles");
+    let palette = view.palette();
+    view.section("Built-in profiles");
+    let mut rows = Vec::new();
     for (name, yaml, fallback_target) in BUILTIN_PROFILES {
         let profile = parse_sink_profile(yaml)?;
-        let target = profile.target.as_deref().unwrap_or(fallback_target);
-        let description = profile.description.as_deref().unwrap_or("");
-        println!("{name}\t{target}\t{description}");
+        rows.push(vec![
+            palette.code(*name),
+            profile
+                .target
+                .as_deref()
+                .unwrap_or(fallback_target)
+                .to_string(),
+            profile.description.as_deref().unwrap_or("").to_string(),
+        ]);
     }
+    view.table(&["Name", "Target", "Description"], &rows);
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -143,7 +157,21 @@ fn validate_profile(path: &Path) -> DynResult<()> {
     let yaml = fs::read_to_string(path)?;
     let profile = fat_taint::sink_discovery::parse_sink_profile(&yaml)
         .map_err(|err| format!("invalid sink profile '{}': {err}", path.display()))?;
-    println!("valid sink profile: {} ({})", profile.name, path.display());
+    let mut view = Report::new("Sink profile validation");
+    view.kv("profile", &profile.name);
+    view.kv("file", path.display().to_string());
+    view.kv("target", profile.target.as_deref().unwrap_or("binary"));
+    view.kv(
+        "families",
+        profile
+            .families
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    view.text("valid sink profile");
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -272,8 +300,8 @@ fn scan_rootfs_cmd(
         load_profile_yamls(profile_paths)?
     };
 
-    let shell_profiles: Vec<&SinkProfile> = profiles
-        .iter()
+    let shell_profiles: Vec<SinkProfile> = profiles
+        .into_iter()
         .filter(|profile| profile.target.as_deref() == Some("shell"))
         .collect();
     if shell_profiles.is_empty() {
@@ -282,8 +310,10 @@ fn scan_rootfs_cmd(
                 .into(),
         );
     }
+    ensure_known_family(&shell_profiles, family_filter)?;
 
-    let mut report = scan_rootfs(rootfs, &shell_profiles)?;
+    let profile_refs: Vec<&SinkProfile> = shell_profiles.iter().collect();
+    let mut report = scan_rootfs(rootfs, &profile_refs)?;
     if let Some(filter) = family_filter {
         report.findings.retain(|finding| finding.family == filter);
         report.summary = summarize_findings(&report);
@@ -303,33 +333,73 @@ fn summarize_findings(report: &ShellScanReport) -> ShellScanSummary {
     }
 }
 
-pub(crate) fn severity_label(severity: Severity) -> &'static str {
+pub(crate) fn to_finding_severity(severity: Severity) -> FindingSeverity {
     match severity {
-        Severity::High => "HIGH",
-        Severity::Medium => "MEDIUM",
-        Severity::Low => "LOW",
+        Severity::High => FindingSeverity::High,
+        Severity::Medium => FindingSeverity::Medium,
+        Severity::Low => FindingSeverity::Low,
     }
 }
 
-fn render_shell_report(report: &ShellScanReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("root: {}\n", report.root));
-    out.push_str(&format!("profiles: {}\n", report.profiles.join(", ")));
-    out.push_str(&format!(
-        "scanned {} script file(s); {} finding(s)\n",
-        report.summary.files_scanned, report.summary.findings
-    ));
-    for finding in &report.findings {
-        out.push_str(&format!(
-            "  {:<6} {}:{} [{}] {}\n",
-            severity_label(finding.severity),
-            finding.file,
-            finding.line,
-            finding.family,
-            finding.matched_text
-        ));
+/// Reject a `--family` selector the loaded profiles cannot produce, naming the
+/// families that are available so the caller can retry.
+pub(crate) fn ensure_known_family(
+    profiles: &[SinkProfile],
+    family: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let Some(family) = family else {
+        return Ok(());
+    };
+    let available: BTreeSet<&str> = profiles
+        .iter()
+        .flat_map(|profile| profile.families.keys().map(String::as_str))
+        .collect();
+    if available.contains(family) {
+        return Ok(());
     }
-    out
+    let names: Vec<&str> = available.into_iter().collect();
+    Err(format!(
+        "unknown sink family '{family}'; available families: {}",
+        names.join(", ")
+    )
+    .into())
+}
+
+fn render_shell_report(report: &ShellScanReport) -> String {
+    let name = crate::terminal_text::file_label(&report.root);
+    let mut view = Report::new(&format!("Shell sink discovery · {name}"));
+    let palette = view.palette();
+
+    view.kv("Root", &report.root);
+    view.kv("Profiles", report.profiles.join(", "));
+    view.kv(
+        "Scanned",
+        format!(
+            "{} script file(s) · {} finding(s)",
+            report.summary.files_scanned, report.summary.findings
+        ),
+    );
+
+    if report.findings.is_empty() {
+        view.empty("No shell sink findings.");
+        return view.finish();
+    }
+
+    view.section("Findings");
+    let rows = report
+        .findings
+        .iter()
+        .map(|finding| {
+            vec![
+                view.severity(to_finding_severity(finding.severity)),
+                palette.info(format!("{}:{}", finding.file, finding.line)),
+                palette.code(&finding.family),
+                finding.matched_text.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(&["Sev", "Location", "Family", "Match"], &rows);
+    view.finish()
 }
 
 #[derive(Default)]
@@ -758,23 +828,58 @@ fn read_c_string_in_region(bytes: &[u8], offset: usize) -> Option<String> {
 }
 
 fn render_report(report: &SinkDiscoveryReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("sink-discovery: {}\n\n", report.file));
+    let name = crate::terminal_text::file_label(&report.file);
+    let mut view = Report::new(&format!("Sink discovery · {name}"));
+    let palette = view.palette();
+
+    view.kv("File", &report.file);
+    if !report.profiles.is_empty() {
+        view.kv("Profiles", report.profiles.join(", "));
+    }
+    view.kv(
+        "Binary",
+        format!(
+            "{} {} ({}-bit {})",
+            report.binary.format, report.binary.arch, report.binary.bits, report.binary.endianness
+        ),
+    );
+
     if report.candidates.is_empty() {
-        out.push_str("no sink candidates found\n");
-        return out;
+        view.empty("No sink candidates found.");
+        return view.finish();
     }
 
-    for candidate in &report.candidates {
-        out.push_str(&format!(
-            "{}: {:?} score {:.2} evidence {}\n",
-            candidate.id,
-            candidate.confidence,
-            candidate.score,
-            candidate.evidence.len()
-        ));
-    }
-    out
+    view.section("Candidates");
+    let rows = report
+        .candidates
+        .iter()
+        .map(|candidate| {
+            let confidence = match candidate.confidence {
+                Confidence::Confirmed | Confidence::Strong => {
+                    palette.good(format!("{:?}", candidate.confidence))
+                }
+                Confidence::Probable => palette.warn(format!("{:?}", candidate.confidence)),
+                Confidence::Weak => palette.muted(format!("{:?}", candidate.confidence)),
+            };
+            let address = candidate
+                .address
+                .map(|addr| palette.info(format!("0x{addr:08x}")))
+                .unwrap_or_else(|| palette.muted("unresolved"));
+            vec![
+                palette.accent(&candidate.id),
+                palette.code(&candidate.family_key),
+                confidence,
+                format!("{:.2}", candidate.score),
+                address,
+                candidate.evidence.len().to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(
+        &["ID", "Family", "Confidence", "Score", "Address", "Evidence"],
+        &rows,
+    );
+    view.finish()
 }
 
 #[cfg(test)]

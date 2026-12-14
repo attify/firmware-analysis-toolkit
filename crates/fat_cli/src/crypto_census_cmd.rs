@@ -2,6 +2,7 @@ use crate::crypto_cmd::{
     analyze_crypto_shallow, build_trust_context_for_binary, collect_rootfs_elfs, CryptoReport,
     CryptoTrustContext,
 };
+use crate::report::Report;
 use crate::schema_versions;
 use fat_taint::recon::trust_boundary::{analyze_rootfs, TrustBoundaryReport};
 use serde::Serialize;
@@ -349,7 +350,7 @@ pub fn run(rootfs: &Path, only: Option<&str>, group_by: &str, json: bool) -> Dyn
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        render_report(&report);
+        println!("{}", render_report(&report));
     }
 
     Ok(())
@@ -469,51 +470,96 @@ fn relative_display(rootfs: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| path.display().to_string())
 }
 
-fn render_report(report: &CryptoCensusReport) {
-    println!("Crypto census: {}\n", report.rootfs_path);
+fn render_report(report: &CryptoCensusReport) -> String {
+    let name = crate::terminal_text::file_label(&report.rootfs_path);
+    let mut view = Report::new(&format!("Crypto census · {name}"));
+    let palette = view.palette();
+
+    view.kv("rootfs", &report.rootfs_path);
+    view.kv("group by", &report.group_by);
+    if !report.only_filters.is_empty() {
+        view.kv("only filters", report.only_filters.join(", "));
+    }
+    view.kv("confidence", &report.confidence);
+    view.kv("reason", &report.reason);
+    view.kv(
+        "clusters",
+        format!(
+            "{} cluster{}",
+            report.clusters.len(),
+            if report.clusters.len() == 1 { "" } else { "s" }
+        ),
+    );
+
     if report.clusters.is_empty() {
-        println!("No crypto reuse clusters found.");
-        return;
+        view.empty("No crypto reuse clusters found.");
+        return view.finish();
     }
 
+    view.section("Clusters");
     for (index, cluster) in report.clusters.iter().enumerate() {
-        println!("Cluster {}", index + 1);
-        println!("  fingerprint: {}", cluster.fingerprint);
-        println!("  type: {}", cluster.artifact_type);
-        println!("  confidence: {}", cluster.confidence);
-        println!("  trust summary: {}", cluster.trust_summary.summary);
-        if cluster.candidate_classifications.is_empty() {
-            println!("  candidate classifications: none");
-        } else {
-            println!(
-                "  candidate classifications: {}",
+        view.section(&format!("Cluster {}", index + 1));
+        view.kv("fingerprint", palette.code(&cluster.fingerprint));
+        view.kv("type", &cluster.artifact_type);
+        view.kv("confidence", &cluster.confidence);
+        view.kv("trust summary", &cluster.trust_summary.summary);
+        view.kv(
+            "candidate classifications",
+            if cluster.candidate_classifications.is_empty() {
+                "none".to_string()
+            } else {
                 cluster.candidate_classifications.join(", ")
-            );
-        }
-        if cluster.governing_path_hits.is_empty() {
-            println!("  governing path hits: none");
-        } else {
-            println!(
-                "  governing path hits: {}",
+            },
+        );
+        view.kv(
+            "governing path hits",
+            if cluster.governing_path_hits.is_empty() {
+                "none".to_string()
+            } else {
                 cluster.governing_path_hits.join(", ")
-            );
+            },
+        );
+        view.kv(
+            "occurrences",
+            format!(
+                "{} total · {} helper-only",
+                cluster.trust_summary.total_occurrences,
+                cluster.trust_summary.helper_only_occurrences
+            ),
+        );
+
+        if cluster.occurrences.is_empty() {
+            view.empty("No artifact occurrences recorded for this cluster.");
+            continue;
         }
-        println!("  occurrences:");
-        for occurrence in &cluster.occurrences {
-            println!("    {} @ {}", occurrence.binary_path, occurrence.offset);
-            println!("      candidate role: {}", occurrence.candidate_role);
-            println!(
-                "      candidate classification: {}",
-                occurrence.candidate_classification
-            );
-            println!("      trust relevance: {}", occurrence.trust_path_relevance);
-            if let Some(reference) = &occurrence.referenced_by {
-                println!("      referenced_by: {reference}");
-            }
-            if let Some(reason) = &occurrence.reason {
-                println!("      reason: {reason}");
-            }
-        }
-        println!();
+
+        let rows = cluster
+            .occurrences
+            .iter()
+            .map(|occurrence| {
+                let mut detail = format!("trust relevance: {}", occurrence.trust_path_relevance);
+                if let Some(reference) = &occurrence.referenced_by {
+                    detail.push_str(&format!(" · referenced_by: {reference}"));
+                }
+                if let Some(reason) = &occurrence.reason {
+                    detail.push_str(&format!(" · reason: {reason}"));
+                }
+                vec![
+                    occurrence.binary_path.clone(),
+                    palette.code(&occurrence.offset),
+                    format!(
+                        "{} · {}",
+                        occurrence.candidate_role, occurrence.candidate_classification
+                    ),
+                    detail,
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(
+            &["Binary", "Offset", "Role / classification", "Detail"],
+            &rows,
+        );
     }
+
+    view.finish()
 }

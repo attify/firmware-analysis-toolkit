@@ -11,6 +11,8 @@ use fat_core::kernel_system::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Subcommand)]
@@ -148,11 +150,18 @@ fn evaluate_promotion(request: &Path, bundle: &Path, json: bool) -> DynResult<()
     if json {
         println!("{}", serde_json::to_string_pretty(&record)?);
     } else {
-        println!("promotion: {:?}", record.decision);
-        println!("record: {}", record.id);
-        for predicate in &record.missing_predicates {
-            println!("missing: {predicate}");
+        let mut view = Report::new("Kernel promotion");
+        view.kv("promotion", format!("{:?}", record.decision));
+        view.kv("record", &record.id);
+        if record.missing_predicates.is_empty() {
+            view.empty("No missing promotion predicates.");
+        } else {
+            view.section("Missing predicates");
+            for predicate in &record.missing_predicates {
+                view.text(format!("  - {predicate}"));
+            }
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -194,14 +203,24 @@ fn recipes(profiles: Option<&Path>, json: bool) -> DynResult<()> {
             })?
         );
     } else {
-        for recipe in records {
-            println!(
-                "{} {} {:?}",
-                recipe.id,
-                recipe.class.as_str(),
-                recipe.support_tier
-            );
+        let mut view = Report::new("Kernel build recipes");
+        let palette = view.palette();
+        if records.is_empty() {
+            view.empty("No kernel build recipes found.");
+        } else {
+            let rows = records
+                .iter()
+                .map(|recipe| {
+                    vec![
+                        palette.info(&recipe.id),
+                        recipe.class.as_str().to_string(),
+                        format!("{:?}", recipe.support_tier),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Recipe", "Class", "Support tier"], &rows);
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -222,10 +241,11 @@ fn verify(bundle: &Path, json: bool) -> DynResult<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
-                println!(
-                    "valid kernel bundle: {} ({} files)",
-                    report.bundle_id, report.verified_files
-                );
+                let mut view = Report::new(&format!("Kernel bundle · {}", report.bundle_id));
+                let palette = view.palette();
+                view.kv("status", palette.good("valid"));
+                view.kv("verified files", report.verified_files.to_string());
+                println!("{}", view.finish());
             }
             Ok(())
         }
@@ -243,9 +263,22 @@ fn verify(bundle: &Path, json: bool) -> DynResult<()> {
                     })?
                 );
             } else {
-                for error in &errors {
-                    println!("[{}] {}: {}", error.code, error.path, error.message);
-                }
+                let mut view = Report::new(&format!("Kernel bundle · {}", manifest.id));
+                let palette = view.palette();
+                view.kv("status", palette.bad("invalid"));
+                view.section("Errors");
+                let rows = errors
+                    .iter()
+                    .map(|error| {
+                        vec![
+                            palette.code(error.code),
+                            error.path.clone(),
+                            error.message.clone(),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                view.table(&["Code", "Path", "Message"], &rows);
+                println!("{}", view.finish());
             }
             Err(format!(
                 "kernel bundle validation failed with {} error(s)",
@@ -264,13 +297,17 @@ fn install(bundle: &Path, store_root: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
+        let mut view = Report::new("Kernel bundle install");
+        let palette = view.palette();
         let verb = if result.installed {
             "installed"
         } else {
             "already installed"
         };
-        println!("{verb}: {}", result.bundle_id);
-        println!("path: {}", result.bundle_dir.display());
+        view.kv("status", palette.good(verb));
+        view.kv("bundle", &result.bundle_id);
+        view.kv("path", result.bundle_dir.display().to_string());
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -307,18 +344,30 @@ fn list(store: &Path, json: bool) -> DynResult<()> {
                 bundles,
             })?
         );
-    } else if bundles.is_empty() {
-        println!("no installed kernel bundles");
     } else {
-        for bundle in bundles {
-            println!(
-                "{} {} {:?} valid={}",
-                bundle.id,
-                bundle.class.as_str(),
-                bundle.support_tier,
-                bundle.valid
-            );
+        let mut view = Report::new("Installed kernel bundles");
+        let palette = view.palette();
+        if bundles.is_empty() {
+            view.empty("No installed kernel bundles.");
+        } else {
+            let rows = bundles
+                .iter()
+                .map(|bundle| {
+                    vec![
+                        palette.info(&bundle.id),
+                        bundle.class.as_str().to_string(),
+                        format!("{:?}", bundle.support_tier),
+                        if bundle.valid {
+                            palette.good("true")
+                        } else {
+                            palette.bad("false")
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Bundle", "Class", "Support tier", "Valid"], &rows);
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -337,10 +386,11 @@ fn show(store: &Path, bundle_id: &str, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
     } else {
-        println!("bundle: {}", manifest.id);
-        println!("class: {}", manifest.class.as_str());
-        println!("support: {:?}", manifest.support_tier);
-        println!("kernel: {}", manifest.kernel_image.digest);
+        let mut view = Report::new(&format!("Kernel bundle · {}", manifest.id));
+        view.kv("class", manifest.class.as_str());
+        view.kv("support", format!("{:?}", manifest.support_tier));
+        view.kv("kernel", &manifest.kernel_image.digest);
+        println!("{}", view.finish());
     }
     Ok(())
 }
