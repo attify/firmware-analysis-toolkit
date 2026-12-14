@@ -28,6 +28,9 @@
   architecture and filesystem inputs with their sources.
 - `analyze` supplies the full inventory of ELF executables and shared objects
   to plugins and reports the number of records provided.
+- `bootloader inspect` and `preflight` report `inspect-only` for projects
+  with only raw bootloader hints. Project preflight JSON includes the boot
+  mode and reason.
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.

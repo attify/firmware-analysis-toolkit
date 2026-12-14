@@ -18,6 +18,12 @@ such as ONVIF for a MIPS camera. A tie between eligible families also returns
 `unknown`. The report retains architecture and filesystem inputs with their sources.
 Use `--json` to see all signals and their provenance.
 
+For a project, `preflight --json` includes `boot_mode.mode` and
+`boot_mode.reason`. The mode follows the same artifact checks as
+`bootloader inspect`. Raw hints alone yield `inspect-only`. A primary boot
+set without an extracted bootloader yields `hybrid-boot-chain`. Reports based
+only on `--signal` omit `boot_mode`.
+
 ## Start, inspect, stop
 
 ```bash

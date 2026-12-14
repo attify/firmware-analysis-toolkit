@@ -99,6 +99,74 @@ fn test_preflight_cli_renders_ranked_report() {
     assert!(stdout.contains("unavailable backends:"));
 }
 
+fn assert_project_mode(project: &Path, expected: &str) {
+    let mut preflight = Command::new(env!("CARGO_BIN_EXE_fat"));
+    preflight
+        .env("FAT_COLOR", "never")
+        .arg("preflight")
+        .arg(project);
+    let plain = preflight.output().unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(
+        text.contains(&format!("boot mode support: {expected}\n")),
+        "{text}"
+    );
+
+    if project.join("analysis/bootloader.json").is_file() {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args(["bootloader", "inspect"])
+            .arg(project)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let inspection = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            inspection.starts_with(&format!("mode: {expected}\n")),
+            "{inspection}"
+        );
+    }
+
+    let json = preflight.arg("--json").output().unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["boot_mode"]["mode"], expected);
+    let reason = report["boot_mode"]["reason"].as_str().unwrap();
+    assert!(!reason.is_empty());
+    assert!(
+        text.contains(&format!("boot mode detail: {reason}\n")),
+        "{text}"
+    );
+}
+
+#[test]
+fn project_mode_distinguishes_raw_hints_from_a_primary_boot_set() {
+    let dir = tempdir().unwrap();
+    let project = dir.path();
+    let analysis = project.join("analysis");
+    std::fs::create_dir(&analysis).unwrap();
+    std::fs::write(analysis.join("signals.txt"), "arch:armel\n").unwrap();
+    let snapshot = fat_core::bootloader::BootloaderSnapshot {
+        family: Some("u-boot".into()),
+        raw_env_hints: vec![fat_core::bootloader::BootEnvHint {
+            key: "board".into(),
+            value: "demo".into(),
+        }],
+        ..Default::default()
+    };
+    std::fs::write(
+        analysis.join("bootloader.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    assert_project_mode(project, "inspect-only");
+
+    let extracted = project.join("extracted");
+    std::fs::create_dir(&extracted).unwrap();
+    std::fs::write(extracted.join("uImage"), b"\x27\x05\x19\x56demo").unwrap();
+    assert_project_mode(project, "hybrid-boot-chain");
+}
+
 #[test]
 fn test_preflight_cli_can_use_project_analysis_signals() {
     let dir = tempdir().expect("tempdir");
@@ -128,6 +196,7 @@ fn test_preflight_cli_can_use_project_analysis_signals() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("linux-router-mips"));
     assert!(stdout.contains("boot mode support: inspect-only"));
+    assert_project_mode(&project_dir, "inspect-only");
     assert!(stdout.contains("preferred backend: FirmAE [firmae]"));
     assert!(stdout.contains("missing FAT_MANAGED_LINUX_VM_BUNDLE_DIR"));
     assert!(stdout.contains("QEMU Direct [qemu-direct]"));
@@ -168,7 +237,7 @@ fn test_preflight_cli_reports_true_boot_chain_support_for_coherent_project() {
         b"U-Boot 2023.01\0board=qemu-arm\0board_name=qemu-arm\0virtio-mmio\0",
     )
     .expect("u-boot");
-    std::fs::write(extracted_dir.join("zImage"), b"zImage").expect("kernel");
+    std::fs::write(extracted_dir.join("uImage"), b"\x27\x05\x19\x56demo").expect("kernel");
 
     let path_dir = tempdir().expect("tempdir");
     make_executable(path_dir.path().join("qemu-system-arm"));
@@ -182,6 +251,7 @@ fn test_preflight_cli_reports_true_boot_chain_support_for_coherent_project() {
     assert!(output.status.success(), "{output:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_project_mode(&project_dir, "true-boot-chain");
     assert!(
         stdout.contains("boot mode support: true-boot-chain"),
         "{stdout}"
@@ -224,6 +294,7 @@ fn test_preflight_preserves_inputs_without_guessing_a_device_or_backend() {
         assert_eq!(report["family"]["confidence"], 0.0);
         assert_eq!(report["backends"], serde_json::json!([]));
         assert_eq!(report["signals"], serde_json::json!(signals));
+        assert!(report.get("boot_mode").is_none());
         for (index, signal) in signals.iter().enumerate() {
             assert_eq!(report["signal_evidence"][index]["signal"], *signal);
             assert_eq!(report["signal_evidence"][index]["provenance"], "supplied");
@@ -269,6 +340,8 @@ fn unresolved_project_panel_shows_inputs_without_suggesting_backend_repairs() {
     for expected in [
         "arch:armel",
         "fs:squashfs",
+        "inspect-only",
+        "no bootloader analysis artifact",
         "none (device family unresolved)",
         "fat preflight <project> --json",
     ] {
