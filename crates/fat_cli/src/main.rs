@@ -6221,15 +6221,17 @@ fn infer_architecture_signal(
     firmware_path: &Path,
     inventory: &rootfs_inventory::Inventory,
 ) -> Option<(String, SignalProvenance)> {
-    let rootfs_signal = match inventory.counts.len() {
-        0 => None,
-        1 if inventory.counts.contains_key("unknown") => return None,
-        1 => inventory
-            .counts
-            .keys()
-            .next()
-            .map(|arch| format!("arch:{arch}")),
-        _ => return Some(("arch:mixed".into(), SignalProvenance::Measured)),
+    // The unknown bucket is evidence of an ELF, but cannot establish
+    // either a second architecture or agreement with the identified one.
+    let mut known = inventory
+        .counts
+        .keys()
+        .copied()
+        .filter(|&arch| arch != "unknown");
+    let rootfs_signal = match (known.next(), known.next()) {
+        (_, Some(_)) => Some("arch:mixed".into()),
+        _ if inventory.counts.contains_key("unknown") => Some("arch:unknown".into()),
+        (only, None) => only.map(|arch| format!("arch:{arch}")),
     };
     let bootloader_signal = architecture_signal_from_bootloader(bootloader_snapshot);
     if rootfs_signal.is_none() && bootloader_signal.is_none() {

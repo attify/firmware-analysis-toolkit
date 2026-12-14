@@ -71,6 +71,9 @@ impl Inventory {
                 .collect::<Vec<_>>();
             summary.push_str(&format!(" ({})", counts.join(", ")));
         }
+        if self.counts.contains_key("unknown") {
+            summary.push_str(" · incomplete architecture identification");
+        }
         if self.unreadable > 0 {
             summary.push_str(&format!(" · {} unreadable entries", self.unreadable));
         }
