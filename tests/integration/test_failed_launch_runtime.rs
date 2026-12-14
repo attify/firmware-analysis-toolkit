@@ -12,7 +12,7 @@ fn fat_cli_preserves_failed_launch_semantics() {
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
     make_executable(
-        path_dir.path().join("qemu-system-arm"),
+        path_dir.path().join("fat-qemu-direct"),
         "#!/bin/sh\nprintf 'launch failed\\n' >&2\nexit 7\n",
     );
     make_executable(path_dir.path().join("firmae"), "#!/bin/sh\nexit 0\n");
@@ -36,6 +36,30 @@ fn fat_cli_preserves_failed_launch_semantics() {
         "arch:armel\nfs:squashfs\ninit:busybox\nweb:cgi\n",
     )
     .expect("signals file");
+
+    // The stock binary must never receive the wrapper's --family contract.
+    std::fs::rename(
+        path_dir.path().join("fat-qemu-direct"),
+        path_dir.path().join("qemu-system-arm"),
+    )
+    .unwrap();
+    let stock = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("PATH", path_dir.path())
+        .args(["emulate", "--project"])
+        .arg(&project_dir)
+        .args(["--backend", "qemu-direct", "--session-id", "stock-control"])
+        .output()
+        .unwrap();
+    assert!(!stock.status.success());
+    assert!(
+        String::from_utf8_lossy(&stock.stderr).contains("no executable service"),
+        "{stock:?}"
+    );
+    std::fs::rename(
+        path_dir.path().join("qemu-system-arm"),
+        path_dir.path().join("fat-qemu-direct"),
+    )
+    .unwrap();
 
     let emulate_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())

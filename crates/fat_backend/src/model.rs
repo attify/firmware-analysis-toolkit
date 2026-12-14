@@ -741,11 +741,17 @@ fn availability_for<P: CommandProbe + ?Sized>(
     probe: &P,
 ) -> BackendAvailability {
     if backend_id == "docker-native" {
-        let check = docker_daemon_check(probe);
+        // A working daemon does not provide the CLI with a Docker Native runner.
+        let detail = "Docker Native has no emulation launch adapter".to_string();
         return BackendAvailability {
-            is_available: check.passed,
-            detail: check.detail.clone(),
-            checks: vec![check],
+            is_available: false,
+            detail: detail.clone(),
+            checks: vec![BackendCheckRecord {
+                check_type: "adapter".into(),
+                subject: backend_id.into(),
+                passed: false,
+                detail,
+            }],
         };
     }
 
@@ -1592,7 +1598,7 @@ fn required_commands_for(backend_id: &str, family_id: &str) -> Vec<&'static str>
             "linux-router-arm" | "linux-medical-appliance-arm" => {
                 vec!["qemu-system-arm", "qemu-system-aarch64"]
             }
-            "linux-gateway-arm64" => vec!["qemu-system-aarch64", "qemu-system-arm"],
+            "linux-gateway-arm64" => vec!["qemu-system-aarch64"],
             _ => vec![
                 "qemu-system-arm",
                 "qemu-system-aarch64",

@@ -791,3 +791,32 @@ fn write_emux_recipe(root: &Path) {
         );
     }
 }
+
+#[test]
+fn arm64_preflight_does_not_accept_arm32_and_registry_only_backends_are_unavailable() {
+    use fat_emulate::preflight::PreflightReport;
+    for (binary, available) in [("qemu-system-arm", false), ("qemu-system-aarch64", true)] {
+        let probe = FakeCommandProbe::with_commands(&[(binary, "/usr/bin/qemu")]);
+        let report = PreflightReport::from_signals_with_probe(
+            ["arch:arm64", "service:dhcp", "web:cgi"],
+            &probe,
+        );
+        let direct = report
+            .backends
+            .iter()
+            .find(|b| b.backend_id == "qemu-direct")
+            .unwrap();
+        assert_eq!(direct.is_available, available);
+    }
+    let docker = FakeCommandProbe::with_commands(&[("docker", "/usr/bin/docker")]);
+    let report = PreflightReport::from_signals_with_probe(["vm:java", "service:tomcat"], &docker);
+    let native = report
+        .backends
+        .iter()
+        .find(|b| b.backend_id == "docker-native")
+        .unwrap();
+    assert!(!native.is_available);
+    assert!(native
+        .availability_detail
+        .contains("no emulation launch adapter"));
+}
