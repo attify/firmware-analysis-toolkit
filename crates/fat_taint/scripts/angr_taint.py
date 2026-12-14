@@ -317,15 +317,21 @@ def definitions_reach(rd, source_defs, sink_defs):
     angr's definition dependency graph points from the definition being used to
     the definition that uses it, so walking predecessors from the sink covers
     register moves, stack spills, and loads without re-deriving the dataflow.
-    Older releases expose the networkx DiGraph directly; current releases wrap
-    it in DepGraph, so unwrap when the attribute exists.
+    Current releases wrap the networkx graph in DepGraph, which is unwrapped by
+    its graph attribute; older releases expose the DiGraph itself. Detect the
+    graph by capability, because a networkx DiGraph's `graph` attribute is its
+    attribute dict rather than a graph.
     """
     if source_defs & sink_defs:
         return True
 
     dep_graph = getattr(rd, 'dep_graph', None)
-    graph = getattr(dep_graph, 'graph', dep_graph)
-    if graph is None:
+    if dep_graph is None:
+        return False
+    graph = dep_graph
+    if not hasattr(graph, 'has_node'):
+        graph = getattr(dep_graph, 'graph', None)
+    if graph is None or not hasattr(graph, 'has_node'):
         return False
 
     for sink_def in sink_defs:
