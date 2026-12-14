@@ -25,6 +25,8 @@
   BusyBox presence. `preflight` reports the architecture signal's source.
 - `extract` separates root filesystem totals from all output, reports partial
   artifact counts and excludes systemd units from kernel candidates.
+- Native JFFS2 extraction skips device metadata without discarding valid
+  regular files. The extraction summary groups repeated failure reasons.
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
   matched files and wraps long rows. `observe net` and `debug suggest` identify
   saved endpoints and their recorded run status.

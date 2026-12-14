@@ -2753,6 +2753,68 @@ fn native_extract_recurses_through_containers_and_records_lineage() {
 }
 
 #[test]
+fn partial_recovery_groups_overlapping_attempts_and_preserves_their_offsets() {
+    use firmware_formats::{push_jffs2_node, FixtureEndian::Little};
+    let workspace = tempdir().unwrap();
+    let firmware = workspace.path().join("partial.bin");
+    let mut image = firmware_formats::cramfs_fixture(Little).image;
+    let start = image.len();
+    // Both clean markers reach the same unsupported XREF node.
+    push_jffs2_node(&mut image, Little, 0x2003, 12);
+    push_jffs2_node(&mut image, Little, 0x2003, 12);
+    push_jffs2_node(&mut image, Little, 0xe009, 28);
+    push_jffs2_node(&mut image, Little, 0xe008, 76);
+    push_jffs2_node(&mut image, Little, 0xe002, 68);
+    *image.last_mut().unwrap() ^= 1; // Corrupt the inode CRC, leaving the header intact.
+    fs::write(&firmware, image).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fat"));
+    cmd.current_dir(workspace.path())
+        .arg("extract")
+        .arg(&firmware)
+        .args(["--extractor", "native"]);
+    for (color, columns) in [("never", "48"), ("never", "80"), ("always", "80")] {
+        let output = cmd
+            .env("FAT_COLOR", color)
+            .env("COLUMNS", columns)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.matches("node type 0xe009").count(), 1, "{text}");
+        assert!(
+            text.contains("3 × unsupported JFFS2 node type 0xe009"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 × unsupported JFFS2 node type 0xe008"),
+            "{text}"
+        );
+        assert!(text.contains("1 × invalid JFFS2 inode node CRC"), "{text}");
+        if color == "never" {
+            for line in text
+                .lines()
+                .filter(|line| line.contains(" × ") || line.starts_with("artifact records:"))
+            {
+                assert!(line.chars().count() <= columns.parse().unwrap(), "{line}");
+            }
+        }
+    }
+    let output = cmd.arg("--json").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["recovery_status"], "partial");
+    let artifacts = report["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 6);
+    for (artifact, offset) in artifacts[1..5].iter().zip([0, 12, 24, 52]) {
+        assert_eq!(artifact["offset"], start + offset);
+        assert_eq!(artifact["status"], "unsupported");
+    }
+    assert_eq!(artifacts[5]["offset"], start + 128);
+    assert_eq!(artifacts[5]["status"], "failed");
+}
+
+#[test]
 fn native_selection_does_not_run_external_rootfs_fallback() {
     let workspace = tempdir().unwrap();
     let tools = tempdir().unwrap();

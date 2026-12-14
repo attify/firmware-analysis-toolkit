@@ -4585,8 +4585,19 @@ fn print_extraction_artifacts(manifest: &ExtractionManifest, project_dir: &Path)
         None => println!("rootfs: not found"),
     }
 
-    if let Some(counts) = partial_recovery_counts(manifest) {
-        println!("artifact records: {counts}");
+    if let Some((counts, reasons)) = partial_recovery_summary(manifest) {
+        let summary = format!("artifact records: {counts}");
+        if summary.len() <= crate::report::terminal_width() {
+            println!("{summary}");
+        } else {
+            println!("artifact records:");
+            for count in counts.split(", ") {
+                println!("  {count}");
+            }
+        }
+        for reason in reasons {
+            println!("{reason}");
+        }
     }
     println!("kernel candidates: {}", manifest.kernel_paths.len());
     for line in capped_list(
@@ -4715,8 +4726,9 @@ fn extract_panel_lines(
         }
         None => lines.push(format!("{} rootfs: not found", palette.dot_bad())),
     }
-    if let Some(counts) = partial_recovery_counts(manifest) {
+    if let Some((counts, reasons)) = partial_recovery_summary(manifest) {
         lines.push(palette.kv("artifact records", counts));
+        lines.extend(reasons);
     }
     lines.push(palette.kv("all output files", manifest.file_count.to_string()));
     if !manifest.kernel_paths.is_empty() {
@@ -4826,12 +4838,13 @@ fn tree_stats(root: &Path) -> (usize, u64) {
         })
 }
 
-fn partial_recovery_counts(manifest: &ExtractionManifest) -> Option<String> {
+fn partial_recovery_summary(manifest: &ExtractionManifest) -> Option<(String, Vec<String>)> {
     use fat_extract::pipeline::ArtifactStatus;
     if manifest.recovery_status.as_deref() != Some("partial") || manifest.artifacts.is_empty() {
         return None;
     }
     let mut counts = [0usize; 4];
+    let mut reasons = std::collections::BTreeMap::new();
     for artifact in &manifest.artifacts {
         counts[match artifact.status {
             ArtifactStatus::Recovered => 0,
@@ -4839,16 +4852,39 @@ fn partial_recovery_counts(manifest: &ExtractionManifest) -> Option<String> {
             ArtifactStatus::Limited => 2,
             ArtifactStatus::Unsupported => 3,
         }] += 1;
+        if artifact.status != ArtifactStatus::Recovered {
+            if let Some(reason) = artifact.detail.as_deref().filter(|s| !s.is_empty()) {
+                *reasons.entry(reason).or_insert(0usize) += 1;
+            }
+        }
     }
-    Some(
-        ["recovered", "failed", "limited", "unsupported"]
-            .into_iter()
-            .zip(counts)
-            .filter(|(_, n)| *n > 0)
-            .map(|(label, n)| format!("{n} {label}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    let totals = ["recovered", "failed", "limited", "unsupported"]
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|(label, n)| format!("{n} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Overlapping attempts can reach the same node. Count their diagnostics,
+    // without deduplicating the individual records in the manifest.
+    let mut reasons: Vec<_> = reasons.into_iter().collect();
+    reasons.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let mut lines = Vec::new();
+    let width = crate::report::terminal_width().saturating_sub(2);
+    for (reason, count) in reasons.iter().take(SUMMARY_LIST_CAP) {
+        let text = format!("{count} × {}", reason.replace(char::is_control, " "));
+        for line in crate::terminal_text::wrap(&text, width, false) {
+            lines.push(format!("  {line}"));
+        }
+    }
+    if reasons.len() > SUMMARY_LIST_CAP {
+        lines.push(format!(
+            "  ... and {} more reasons",
+            reasons.len() - SUMMARY_LIST_CAP
+        ));
+    }
+    Some((totals, lines))
 }
 
 /// The extractor's directory name is a hint. Leave unnamed trees unclassified.
