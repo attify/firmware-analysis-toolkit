@@ -238,6 +238,7 @@ mod tests {
         FullSymbolReport {
             schema_version: SCHEMA_VERSION,
             file: file.to_string(),
+            is_arm: false,
             table: SymbolTableInfo {
                 source: "symtab".to_string(),
                 sections: 1,

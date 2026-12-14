@@ -334,6 +334,13 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
     let sort = crate::symbol_selection::parse_sort(args.sort.unwrap_or_default())?;
     let requested_order = args.requested_order
         || (!args.no_requested_order && args.sort.is_none() && !names.is_empty());
+    let format = crate::symbol_format::parse_format(args.format)?;
+    let tabular = !args.json
+        && matches!(
+            format,
+            crate::symbol_format::OutputFormat::Table
+                | crate::symbol_format::OutputFormat::Markdown
+        );
     let selection = SelectionInfo {
         names,
         filter: args.filter.map(str::to_string),
@@ -348,9 +355,8 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
         sort,
         reverse: args.reverse,
         requested_order,
-        include_all: args.all,
+        include_all: args.all || !tabular,
     };
-    let requested_names = !selection.names.is_empty();
 
     let mut selected = crate::symbol_selection::select(&base, &selection);
     if args.fail_on_missing && !selected.missing_names.is_empty() {
@@ -361,18 +367,9 @@ pub fn run_symbols(args: SymbolsArgs<'_>) -> DynResult<()> {
             .collect();
         return Err(messages.join("; ").into());
     }
-    // Only human-facing tables are capped by default; machine formats stay
-    // complete unless a limit is asked for.
-    let format = crate::symbol_format::parse_format(args.format)?;
-    let tabular = !args.json
-        && matches!(
-            format,
-            crate::symbol_format::OutputFormat::Table
-                | crate::symbol_format::OutputFormat::Markdown
-        );
     let limit = match args.limit {
         Some(limit) => limit,
-        None if args.all || requested_names || !tabular => 0,
+        None if selection.include_all || !selection.names.is_empty() => 0,
         None => DEFAULT_SYMBOL_ROWS,
     };
     crate::symbol_selection::truncate(&mut selected, limit);

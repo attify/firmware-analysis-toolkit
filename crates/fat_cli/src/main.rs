@@ -2172,9 +2172,11 @@ enum InspectCommand {
     /// List ELF symbols with their sizes in hex and decimal, and total the matched bytes.
     ///
     /// By default the table shows the largest symbols first, capped at 25 rows,
-    /// with a per-section byte summary when rows are left out. Zero-size,
-    /// absolute and undefined symbols occupy no bytes in the image and are
-    /// hidden unless --all or exact --name selections are given.
+    /// with a per-section byte summary for truncated multi-section listings.
+    /// Tables hide zero-size, absolute and undefined symbols unless --all,
+    /// --name or --names-file is used. CSV, JSONL and --json include every
+    /// matching symbol by default. Absolute and undefined symbols contribute
+    /// zero bytes to the total even when shown.
     Symbols {
         /// ELF file to inspect; repeat with --diff to compare two files.
         #[arg(long = "file")]
@@ -2225,8 +2227,8 @@ enum InspectCommand {
         /// Sort --name/--names-file results instead of keeping their order.
         no_requested_order: bool,
         #[arg(long)]
-        /// Show at most N rows; 0 shows every row. Tables default to 25 unless
-        /// exact names are requested; csv, jsonl, and --json default to all.
+        /// Show at most N rows. Use 0 to remove the cap without changing filters
+        /// or totals. Tables default to 25 unless --all or exact names are given.
         limit: Option<usize>,
         #[arg(long)]
         /// Include zero-size, absolute, and undefined symbols, and show every row.

@@ -39,6 +39,25 @@ pub struct SymbolRow {
 }
 
 impl SymbolRow {
+    /// ARM encodes Thumb state in bit zero of a function's raw st_value.
+    pub fn byte_address(&self, is_arm: bool) -> u64 {
+        if is_arm && self.symbol_type == "func" {
+            self.address & !1
+        } else {
+            self.address
+        }
+    }
+
+    /// Absolute symbols and imports retain their declared sizes for display.
+    /// Neither contributes bytes to the image.
+    pub fn covered_size(&self) -> u64 {
+        if matches!(self.kind.as_str(), "A" | "U") {
+            0
+        } else {
+            self.size
+        }
+    }
+
     /// Name used for selection: the raw ELF name when demangling is enabled.
     pub fn match_name(&self) -> &str {
         if self.raw_name.is_empty() {
@@ -62,6 +81,8 @@ pub struct SymbolTableInfo {
 pub struct FullSymbolReport {
     pub schema_version: &'static str,
     pub file: String,
+    #[serde(skip)]
+    pub is_arm: bool,
     pub table: SymbolTableInfo,
     pub symbols: Vec<SymbolRow>,
 }
@@ -81,8 +102,7 @@ pub struct SelectionInfo {
     pub sort: String,
     pub reverse: bool,
     pub requested_order: bool,
-    /// Keep zero-size, absolute and undefined symbols, which are hidden by
-    /// default unless exact names are requested.
+    /// Keep zero-size, absolute and undefined symbols in the listing.
     pub include_all: bool,
 }
 

@@ -204,8 +204,8 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
 
     let summed = symbols
         .iter()
-        .fold(0_u64, |sum, row| sum.saturating_add(row.size));
-    let sections = section_totals(&symbols);
+        .fold(0_u64, |sum, row| sum.saturating_add(row.covered_size()));
+    let sections = section_totals(&symbols, full.is_arm);
     let total_size = sections
         .iter()
         .fold(0_u64, |sum, section| sum.saturating_add(section.size));
@@ -214,9 +214,9 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
     let symbol_count = symbols.len();
 
     for row in &mut symbols {
-        row.share_percent = percent(row.size, total_size);
+        row.share_percent = percent(row.covered_size(), total_size);
         row.size_hex = format!("0x{:x}", row.size);
-        row.range = address_range(row.address, row.size);
+        row.range = address_range(row.byte_address(full.is_arm), row.size);
         row.size_human = human_size(row.size);
     }
 
@@ -225,11 +225,11 @@ pub fn select(full: &FullSymbolReport, selection: &SelectionInfo) -> SelectedSym
     let mut alias_groups: Vec<Vec<&str>> = Vec::new();
     let mut group_at: HashMap<(Option<u32>, u64), usize> = HashMap::new();
     for row in &symbols {
-        if row.size == 0 || row.kind == "C" {
+        if row.covered_size() == 0 || row.kind == "C" {
             continue;
         }
         let index = *group_at
-            .entry((row.section_index, row.address))
+            .entry((row.section_index, row.byte_address(full.is_arm)))
             .or_insert_with(|| {
                 alias_groups.push(Vec::new());
                 alias_groups.len() - 1
@@ -312,7 +312,7 @@ pub fn truncate(selected: &mut SelectedSymbols, limit: usize) {
 /// Covered bytes per section: the union of symbol ranges, so overlapping
 /// aliases count once. Common symbols carry an alignment rather than an
 /// address in `st_value`, so their sizes are added without merging.
-fn section_totals(rows: &[SymbolRow]) -> Vec<SectionTotal> {
+fn section_totals(rows: &[SymbolRow], is_arm: bool) -> Vec<SectionTotal> {
     struct Accumulator {
         section: String,
         region: String,
@@ -321,10 +321,11 @@ fn section_totals(rows: &[SymbolRow]) -> Vec<SectionTotal> {
         ranges: Vec<(u64, u64)>,
     }
 
-    let mut by_section: BTreeMap<(Option<u32>, String), Accumulator> = BTreeMap::new();
+    // Symbols without a section can belong to different regions (ABS, UND, COMMON).
+    let mut by_section: BTreeMap<_, Accumulator> = BTreeMap::new();
     for row in rows {
         let entry = by_section
-            .entry((row.section_index, row.section.clone()))
+            .entry((row.section_index, &row.section, &row.region))
             .or_insert_with(|| Accumulator {
                 section: row.section.clone(),
                 region: row.region.clone(),
@@ -335,10 +336,9 @@ fn section_totals(rows: &[SymbolRow]) -> Vec<SectionTotal> {
         entry.symbol_count += 1;
         if row.kind == "C" {
             entry.common = entry.common.saturating_add(row.size);
-        } else if row.size > 0 {
-            entry
-                .ranges
-                .push((row.address, row.address.saturating_add(row.size)));
+        } else if row.covered_size() > 0 {
+            let start = row.byte_address(is_arm);
+            entry.ranges.push((start, start.saturating_add(row.size)));
         }
     }
 
@@ -410,6 +410,7 @@ mod tests {
         FullSymbolReport {
             schema_version: SCHEMA_VERSION,
             file: "firmware.elf".to_string(),
+            is_arm: false,
             table: SymbolTableInfo {
                 source: "symtab".to_string(),
                 sections: 4,

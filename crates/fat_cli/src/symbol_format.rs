@@ -177,7 +177,7 @@ fn section_table(selected: &SelectedSymbols, width: usize, markdown: bool) -> Ve
         .iter()
         .map(|section| {
             let name = if section.section.is_empty() {
-                "(no section)".to_string()
+                format!("({})", section.region)
             } else {
                 section.section.clone()
             };
@@ -430,7 +430,7 @@ fn arithmetic_footer(selected: &SelectedSymbols) -> Option<String> {
     let terms: Vec<String> = selected
         .symbols
         .iter()
-        .filter(|row| row.size > 0)
+        .filter(|row| row.covered_size() > 0)
         .map(|row| format!("{} ({})", row.size, truncate_cell(&row.name, MAX_TERM_NAME)))
         .collect();
     if terms.len() < 2 {
