@@ -417,7 +417,11 @@ fn session_display_shows_recorded_state_and_utc_without_changing_saved_values() 
         assert!(text.contains("2026-10-22 09:48:51.450 UTC"), "{text}");
         assert!(text.contains("1970-01-01 00:00:02 UTC"), "{text}");
         assert!(
-            !text.contains("unix-ms:") && !text.contains(&run.run_id),
+            !text.contains("unix-ms:")
+                && !text.contains(&run.run_id)
+                && !text
+                    .lines()
+                    .any(|line| line.starts_with("session: ") || line.starts_with("run: ")),
             "{text}"
         );
         if command[0] == "observe" {

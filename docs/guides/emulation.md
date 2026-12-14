@@ -64,8 +64,8 @@ For `emux-helper`, it records when a successful helper query returned,
 using `unix-ms` timestamps. A failed query leaves it `null`.
 The helper lists endpoints without checking their reachability.
 
-In text, both commands show UTC dates for `unix-ms` times and shorten long IDs
-to their last ten characters. JSON retains the original timestamps and full IDs.
+Both commands show UTC dates for `unix-ms` times in the text summary.
+Use `--json` for the original timestamps and full session and run IDs.
 For a matching saved readiness record, `observe net` labels the historical
 state as `recorded-state` in text and `recorded_state` in the endpoint JSON.
 The field is absent if there is no match. This value describes the recorded run

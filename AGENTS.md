@@ -66,7 +66,7 @@ Avoid generic proof disclaimers such as "presence is not established"; use preci
 
 ## Recorded session reports
 
-Keep readable times and abbreviated IDs in the text views of `observe net` and `debug suggest`. Printed and saved JSON share the original values. An endpoint's optional `recorded_state` describes the matching readiness record for that run. Never use it as current listener evidence.
+Use readable times and omit the session and run ID line from the text summaries of `observe net` and `debug suggest`. Printed and saved JSON retain the original timestamps and IDs. An endpoint's optional `recorded_state` describes the matching readiness record for that run. Never use it as current listener evidence.
 
 ## ELF symbol inspection
 

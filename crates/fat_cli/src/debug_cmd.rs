@@ -135,13 +135,6 @@ fn display_timestamp(raw: &str) -> String {
     )
 }
 
-fn compact_id(id: &str) -> String {
-    match id.char_indices().rev().nth(9) {
-        Some((start, _)) if start > 0 => format!("…{}", &id[start..]),
-        _ => id.to_owned(),
-    }
-}
-
 /// Stored run state is not a fresh liveness check. EMUX samples its
 /// endpoints separately, so do not call that network result historical.
 pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
@@ -162,11 +155,6 @@ pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
     } else {
         lines.push("Network source: saved endpoints · current availability unchecked".into());
     }
-    lines.push(format!(
-        "session: {} · run: {}",
-        compact_id(&run.session_id),
-        compact_id(&run.run_id)
-    ));
     crate::terminal_text::wrap(&lines.join("\n"), crate::report::terminal_width(), false)
         .iter()
         .map(|line| line.trim_end())
