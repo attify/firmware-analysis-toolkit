@@ -259,6 +259,10 @@ name = "test_sink_discovery_cli"
 path = "../../tests/integration/test_sink_discovery_cli.rs"
 
 [[test]]
+name = "test_shell_audit_cli"
+path = "../../tests/integration/test_shell_audit_cli.rs"
+
+[[test]]
 name = "test_rehost_profiles_cli"
 path = "../../tests/integration/test_rehost_profiles_cli.rs"
 

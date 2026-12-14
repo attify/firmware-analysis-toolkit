@@ -76,6 +76,18 @@ applied after analysis and before `pdg`; they are user-authored r2 commands
 Report script failures with the script path and line, and do not treat
 r2ghidra's install hint as pseudocode.
 
+## Shell audit
+
+`fat_cli::audit_cmd` owns the one-shot `audit shell` surface.
+`fat_taint::shell_audit` owns the combined report and joins shell scan hits to
+shell taint flows on `(file, line, family)`; hits without a flow stay in the
+report as sink-only. `shell_scan` owns the profile-driven line scan,
+`shell_taint` owns source-to-sink provenance, and the sink profile remains the
+single definition of a dangerous shell construct. The audit always uses the
+embedded `shell-base` sources and assumes no target-specific writable mount;
+that remains an operator `--source-profile` overlay on `fat taint --lang shell`.
+Presentation flags never change the report.
+
 ## ESP-IDF partition inspection
 
 `fat_analyze::esp_partition` discovers and validates plaintext ESP-IDF partition

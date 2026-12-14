@@ -11,6 +11,7 @@ pub mod proof;
 pub mod query;
 pub mod recon;
 pub mod shared_state_families;
+pub mod shell_audit;
 pub mod shell_profile;
 pub mod shell_scan;
 pub mod shell_taint;

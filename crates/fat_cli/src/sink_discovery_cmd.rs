@@ -230,7 +230,7 @@ fn scan_file(
 /// referenced by name (`linux-command-exec`, `shell-command-exec`); anything
 /// else is treated as a YAML file path. With no arguments the default ELF
 /// bundle (linux-command-exec) is loaded.
-fn load_profile_yamls(profile_paths: &[PathBuf]) -> Result<Vec<SinkProfile>, String> {
+pub(crate) fn load_profile_yamls(profile_paths: &[PathBuf]) -> Result<Vec<SinkProfile>, String> {
     let mut loaded = Vec::new();
     if profile_paths.is_empty() {
         loaded.push(parse_sink_profile(BUILTIN_PROFILE_YAML)?);
@@ -303,7 +303,7 @@ fn summarize_findings(report: &ShellScanReport) -> ShellScanSummary {
     }
 }
 
-fn severity_label(severity: Severity) -> &'static str {
+pub(crate) fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::High => "HIGH",
         Severity::Medium => "MEDIUM",

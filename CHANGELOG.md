@@ -4,6 +4,12 @@
 
 ### Added
 
+- `audit shell --rootfs` runs the built-in shell sink profile and the shell
+  taint pass over the same tree, then joins every sink hit with the
+  source-to-sink flows that end on its file, line, and family. Sink-only hits
+  stay in the text and JSON report; `--profile` loads other shell-target
+  profiles and `--family` narrows the report.
+
 - Native ESP-IDF partition-table discovery in `identify`, `inspect headers`, and
   `inspect layout`, including custom table locations, optional MD5 validation,
   legacy tables, and separate file offsets and flash addresses.

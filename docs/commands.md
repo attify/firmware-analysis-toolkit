@@ -64,6 +64,7 @@ workflow and limits.
 | `decompile` | Decompile one function with r2ghidra, applying r2 rename/comment scripts |
 | `taint`, `taint-query`, `taint-cross` | Trace data flow, ask precise path questions, and stitch cross-binary state |
 | `taint --lang shell` | Trace source-to-sink flows through shell scripts with a tree-sitter-bash AST |
+| `audit shell` | Sweep a rootfs of shell scripts with sink profiles and attach source-to-sink provenance |
 | `sdk-trace`, `bundle-reality`, `runtime-plane` | Inspect dependencies and compare runtime metadata with filesystem reality |
 
 ## Invariants, chains, and verification
