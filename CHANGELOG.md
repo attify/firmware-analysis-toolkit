@@ -44,6 +44,8 @@
   artifact counts and excludes systemd units from kernel candidates.
 - Native JFFS2 extraction skips device metadata without discarding valid
   regular files. The extraction summary groups repeated failure reasons.
+- `observe ps` names the selected backend and run status when guest process
+  snapshots are unsupported, and explains the limits of recorded endpoints.
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
   matched files and wraps long rows. `observe net` and `debug suggest` identify
   saved endpoints and their recorded run status.
