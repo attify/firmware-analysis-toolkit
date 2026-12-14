@@ -556,13 +556,14 @@ fn launch_session(
             plan.rehosting_recipe.rehosting_capability = Some(report);
             if overlay.bmc_boot.is_some() {
                 plan.rehosting_recipe.validators = overlay.extra_validators.clone();
-                plan.readiness_goals = overlay
-                    .extra_validators
-                    .iter()
-                    .map(|v| v.goal.clone())
-                    .collect();
                 plan.run.record.active_endpoints.clear();
             }
+            plan.readiness_goals = plan
+                .rehosting_recipe
+                .validators
+                .iter()
+                .map(|validator| validator.goal.clone())
+                .collect();
         }
         let recipe = persist_plan_execution_records(
             project_dir,

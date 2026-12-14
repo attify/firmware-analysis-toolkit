@@ -236,7 +236,8 @@ impl PackOverlay {
         }
         for validator in &self.extra_validators {
             let action = format!("validator:{}", validator.validator_kind);
-            if validator.validator_kind == "manual" {
+            // No runtime collector supplies guest path observations yet.
+            if matches!(validator.validator_kind.as_str(), "manual" | "file-exists") {
                 report.degraded_actions.push(action);
             } else {
                 report.supported_actions.push(action);
@@ -492,6 +493,9 @@ runtime:
 validators:
   - goal: operator-check
     kind: manual
+  - goal: guest-config
+    kind: file-exists
+    path: /etc/example
 caveats: ["experimental fixture"]
 "#,
         )
@@ -511,6 +515,10 @@ caveats: ["experimental fixture"]
             .degraded_actions
             .iter()
             .any(|action| action.contains("validator:manual")));
+        assert!(report
+            .degraded_actions
+            .iter()
+            .any(|action| action == "validator:file-exists"));
         assert!(report.is_degraded());
     }
 }

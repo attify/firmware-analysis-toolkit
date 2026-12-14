@@ -2193,6 +2193,9 @@ validators:
         .join("rehosting/readiness");
     let serial_readiness = read_single_json_record::<ReadinessReport>(&readiness_dir);
     assert_eq!(serial_readiness.validated_goals, vec!["init-handoff"]);
+    for goal in ["init-handoff", "boa-process", "http-reply"] {
+        assert!(serial_readiness.requested_goals.iter().any(|g| g == goal));
+    }
 
     let run = store.read_run(session_id, run_id).expect("run");
     let session = store.read_session(session_id).expect("session");
@@ -2789,10 +2792,21 @@ fn fat_emulate_auto_falls_back_to_reference_after_service_and_system_fail() {
 
     let confidence_reports =
         read_json_records::<ConfidenceReport>(&run_root.join("rehosting").join("confidence"));
+    assert!(readiness
+        .requested_goals
+        .iter()
+        .any(|goal| !readiness.validated_goals.contains(goal)));
     assert!(confidence_reports.iter().any(|report| {
         report.logical_substrate == Some(SubstrateKind::Reference)
-            && report.level == ConfidenceLevel::High
+            && report.level == ConfidenceLevel::Medium
+            && report
+                .goals
+                .iter()
+                .any(|goal| goal.state == fat_core::readiness::GoalState::Validated)
     }));
+    assert!(!confidence_reports
+        .iter()
+        .any(|report| report.level == ConfidenceLevel::High));
 
     let stop_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -3036,6 +3050,13 @@ fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
             .join("confidence"),
     );
     assert!(confidence_reports
+        .iter()
+        .any(|report| report.level == ConfidenceLevel::Medium
+            && report
+                .goals
+                .iter()
+                .any(|goal| goal.state == fat_core::readiness::GoalState::Validated)));
+    assert!(!confidence_reports
         .iter()
         .any(|report| report.level == ConfidenceLevel::High));
 

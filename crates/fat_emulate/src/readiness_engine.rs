@@ -114,8 +114,23 @@ pub fn build_runtime_confidence(
     let any_ready = goals
         .iter()
         .any(|goal| goal.state == fat_core::readiness::GoalState::Ready);
-    let (level, score, summary) = if any_validated {
+    let all_validated = any_validated
+        && goals
+            .iter()
+            .all(|goal| goal.state == fat_core::readiness::GoalState::Validated)
+        && !readiness.requested_goals.is_empty()
+        && readiness
+            .requested_goals
+            .iter()
+            .all(|goal| readiness.validated_goals.contains(goal));
+    let (level, score, summary) = if all_validated {
         (ConfidenceLevel::High, 85, "requested goals validated")
+    } else if any_validated {
+        (
+            ConfidenceLevel::Medium,
+            60,
+            "some requested goals validated",
+        )
     } else if any_ready {
         (
             ConfidenceLevel::Medium,

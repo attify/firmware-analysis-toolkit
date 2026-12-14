@@ -23,6 +23,8 @@
 
 ### Fixed
 
+- Runtime confidence includes pack goals, distinguishes partial validation and flags missing guest file checks.
+
 - Finite service launches without a runtime handoff finish with no active endpoints. Stopping a run preserves goal progress.
 
 - `preflight` leaves the device family unknown and skips family-specific backend
