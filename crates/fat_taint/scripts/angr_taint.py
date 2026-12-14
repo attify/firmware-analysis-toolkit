@@ -310,6 +310,40 @@ def get_arch_arg_reg_name(proj, arg_index):
     return None
 
 
+def definitions_reach(rd, source_defs, sink_defs):
+    """
+    Check whether any sink definition depends on a source definition.
+
+    angr's definition dependency graph points from the definition being used to
+    the definition that uses it, so walking predecessors from the sink covers
+    register moves, stack spills, and loads without re-deriving the dataflow.
+    Older releases expose the networkx DiGraph directly; current releases wrap
+    it in DepGraph, so unwrap when the attribute exists.
+    """
+    if source_defs & sink_defs:
+        return True
+
+    dep_graph = getattr(rd, 'dep_graph', None)
+    graph = getattr(dep_graph, 'graph', dep_graph)
+    if graph is None:
+        return False
+
+    for sink_def in sink_defs:
+        if not graph.has_node(sink_def):
+            continue
+        seen = set()
+        work = list(graph.predecessors(sink_def))
+        while work:
+            definition = work.pop()
+            if definition in seen:
+                continue
+            seen.add(definition)
+            if definition in source_defs:
+                return True
+            work.extend(graph.predecessors(definition))
+    return False
+
+
 def trace_source_to_sink(proj, rd, func, src_call_addr, sink_call_addr, sink_arg_index):
     """
     Check if the return value from the source call site reaches the
@@ -367,47 +401,11 @@ def trace_source_to_sink(proj, rd, func, src_call_addr, sink_call_addr, sink_arg
     except Exception:
         pass
 
-    # Check if any source definition reaches (or IS used by) any sink-argument definition
-    # Walk the use-def chain: does any definition in sink_reaching trace back to source_defs?
-    confirmed = False
     trace_steps = []
 
-    # Direct check: same definition object
-    if source_defs & sink_reaching:
-        confirmed = True
-
-    # Indirect check via uses: walk backwards from sink definitions
-    if not confirmed and hasattr(rd, 'all_uses'):
-        visited = set()
-        worklist = list(sink_reaching)
-        depth = 0
-        max_depth = 20  # limit chain depth
-
-        while worklist and depth < max_depth:
-            depth += 1
-            next_worklist = []
-            for d in worklist:
-                if id(d) in visited:
-                    continue
-                visited.add(id(d))
-
-                if d in source_defs:
-                    confirmed = True
-                    break
-
-                # Find what definitions THIS definition depends on
-                # (walk backwards through the use-def chain)
-                try:
-                    for use in rd.all_uses.get_uses(d):
-                        for upstream_def in rd.all_definitions:
-                            if hasattr(upstream_def, 'codeloc') and upstream_def.codeloc == use.codeloc:
-                                next_worklist.append(upstream_def)
-                except Exception:
-                    pass
-
-            if confirmed:
-                break
-            worklist = next_worklist
+    # Does any sink-argument definition depend on a source definition in angr's
+    # definition dependency graph?
+    confirmed = definitions_reach(rd, source_defs, sink_reaching)
 
     if confirmed:
         trace_steps = [
@@ -454,37 +452,13 @@ def trace_source_arg_to_sink(proj, rd, func, src_call_addr, sink_call_addr, sink
                     if abs(sink_call_addr - d.codeloc.ins_addr) <= 32:
                         sink_arg_defs.add(d)
 
-    # Direct overlap check
-    if source_arg_defs & sink_arg_defs:
+    # Walk backwards from the sink argument definitions through the dependency
+    # graph; the source argument definitions must appear among the ancestors.
+    if definitions_reach(rd, source_arg_defs, sink_arg_defs):
         return True, [
             {'addr': hex(src_call_addr), 'action': f'source arg {source_arg_idx} (buffer pointer)', 'reg': f'arg{source_arg_idx}'},
             {'addr': hex(sink_call_addr), 'action': 'reaches sink argument', 'reg': f'arg{sink_arg_idx}'},
         ]
-
-    # Walk use-def chain backwards from sink definitions
-    visited = set()
-    worklist = list(sink_arg_defs)
-    for _ in range(20):
-        if not worklist:
-            break
-        next_wl = []
-        for d in worklist:
-            if id(d) in visited:
-                continue
-            visited.add(id(d))
-            if d in source_arg_defs:
-                return True, [
-                    {'addr': hex(src_call_addr), 'action': f'source arg {source_arg_idx} (buffer)', 'reg': f'arg{source_arg_idx}'},
-                    {'addr': hex(sink_call_addr), 'action': 'reaches sink argument', 'reg': f'arg{sink_arg_idx}'},
-                ]
-            try:
-                for use in rd.all_uses.get_uses(d):
-                    for ud in rd.all_definitions:
-                        if hasattr(ud, 'codeloc') and ud.codeloc == use.codeloc:
-                            next_wl.append(ud)
-            except Exception:
-                pass
-        worklist = next_wl
 
     return False, []
 
@@ -565,7 +539,11 @@ def check_metachar_survivability(proj, cfg, func, src_call_addr, sink_call_addr,
         'method': 'symbolic' or 'timeout' or 'error'
     }
     """
-    import claripy
+    # angr 10 vendors claripy as angr.claripy and installs no top-level module.
+    try:
+        import claripy
+    except ImportError:
+        from angr import claripy
 
     source_func_addr = None
     try:
