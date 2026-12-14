@@ -70,31 +70,20 @@ Avoid generic proof disclaimers such as "presence is not established"; use preci
 
 ## Decompilation
 
-`fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run. `--script` files are
-applied after analysis and before `pdg`; they are user-authored r2 commands
-(`afn`, `afvn`, `CC`) and remain the reviewable source of truth for names.
-Report script failures with the script path and line, and do not treat
-r2ghidra's install hint as pseudocode.
+`fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run.
+`--script` files are applied after analysis and before `pdg`; they are user-authored r2 commands (`afn`, `afvn`, `CC`) and remain the reviewable source of truth for names.
+Report script failures with the script path and line, and do not treat r2ghidra's install hint as pseudocode.
 
 ## Shell audit
 
-`fat_cli::audit_cmd` owns the one-shot `audit shell` surface.
-`fat_taint::shell_audit` owns the combined report and joins shell scan hits to
-shell taint flows on `(file, line, family)`; hits without a flow stay in the
-report as sink-only. `shell_scan` owns the profile-driven line scan,
-`shell_taint` owns source-to-sink provenance, and the sink profile remains the
-single definition of a dangerous shell construct. The audit always uses the
-embedded `shell-base` sources and assumes no target-specific writable mount;
-that remains an operator `--source-profile` overlay on `fat taint --lang shell`.
-Presentation flags never change the report.
+`fat_cli::audit_cmd` owns `audit shell`; `fat_taint::shell_audit` joins `shell_scan` hits to `shell_taint` flows on `(file, line, family)` and keeps sink-only hits.
+It uses only the embedded `shell-base` sources; target-specific sources remain a `--source-profile` overlay on `fat taint --lang shell`.
 
 ## ESP-IDF partition inspection
 
-`fat_analyze::esp_partition` discovers and validates plaintext ESP-IDF partition
-tables; `fat_core::esp_partition` owns the shared evidence. `identify` and
-`inspect headers` use the same scan and terminal renderer. Table and entry file
-offsets are separate from partition flash addresses: never infer the dump's flash
-base from the default table location or manufacture payload regions from it.
+`fat_analyze::esp_partition` discovers and validates plaintext ESP-IDF partition tables; `fat_core::esp_partition` owns the shared evidence.
+`identify` and `inspect headers` use the same scan and terminal renderer.
+Table and entry file offsets are separate from partition flash addresses: never infer the dump's flash base from the default table location or manufacture payload regions from it.
 Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 
 ## BMC inspection
