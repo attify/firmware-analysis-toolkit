@@ -23,8 +23,6 @@
 
 ### Fixed
 
-- Missing external kernels now report the selected image, separate installation options and digest requirement.
-
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
@@ -43,6 +41,8 @@
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
   matched files and wraps long rows. `observe net` and `debug suggest` identify
   saved endpoints and their recorded run status.
+
+- Missing external kernels now report the selected image, separate installation options and digest requirement.
 
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
