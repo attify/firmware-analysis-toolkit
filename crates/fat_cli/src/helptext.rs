@@ -1738,6 +1738,7 @@ const ROOT_COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "preflight",
             "emulate",
             "sensor-demo",
+            "simulate",
             "debug",
             "observe",
             "rehost",
