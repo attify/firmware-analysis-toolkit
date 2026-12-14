@@ -51,6 +51,8 @@ Shell taint is deliberately unsound: shell is too dynamic to prove reachability.
 ## Interpret findings
 
 - `model_provenance` and `state_model_provenance` tell you exactly which models produced a result.
+- Binary findings also carry `status_reason`. `confirmed-rd` means the Reaching Definitions dependency graph connects the source value to the sink argument; `co-occurrence-only` means the source and sink calls share a function reachable from the entry point but that dependency was not established. A `confirmed-rd` flow from a primary source is High severity; co-occurrence findings stay Medium or Low.
+- Shell-metacharacter survivability is only checked for command-execution sinks on `confirmed-rd` flows, so a `critical` severity requires that dependency.
 - A named source is evidence of an input path, not proof that an attacker controls it.
 - A sink candidate is a place to look, not a vulnerability verdict.
 - Runtime confirmation is a separate step: [Binary triage](binary-analysis.md) shows how to turn findings into hooks and compare traces.
