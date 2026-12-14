@@ -112,8 +112,8 @@ pub fn run_gc(project_dir: &Path, store: &RuntimeStore) -> DynResult<()> {
     } else {
         for entry in &report.stopped_sessions {
             println!(
-                "gc: stopped  {} ({} / {}) — {}",
-                entry.session_id, entry.backend, entry.run_id, entry.outcome
+                "gc: {}  {} ({} / {})",
+                entry.outcome, entry.session_id, entry.backend, entry.run_id
             );
         }
         for run_id in &report.marked_stale {

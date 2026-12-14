@@ -1862,20 +1862,62 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
     assert_eq!(run.status, fat_core::runs::RunStatus::Running);
     assert_process_is_running(supervisor_pid);
 
-    let stop_output = Command::new(env!("CARGO_BIN_EXE_fat"))
-        .env("PATH", path_dir.path())
-        .args([
-            "emulate",
-            "--stop",
-            "--project",
-            project_dir.to_str().expect("project path"),
-            "--session-id",
-            session_id,
-        ])
-        .output()
-        .expect("fat emulate stop runs");
-    assert!(stop_output.status.success(), "{stop_output:?}");
+    // A newer completed run must not hide the live process when --stop has
+    // no explicit session. Preserve its stored endpoint history.
+    let mut finished = store.read_session(session_id).expect("live session");
+    finished.session_id = "sess-finished".into();
+    finished.updated_at = "unix-ms:9999999999999".into();
+    finished.status = fat_core::sessions::SessionStatus::Completed;
+    let mut old_run = run.clone().with_supervisor_pid(None);
+    old_run.session_id = finished.session_id.clone();
+    old_run.status = fat_core::runs::RunStatus::Completed;
+    assert!(old_run.supervisor_identity.is_none());
+    store.write_session(&finished).expect("finished session");
+    store.write_run(&old_run).expect("finished run");
 
+    let stop = || {
+        Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("PATH", path_dir.path())
+            .args([
+                "emulate",
+                "--stop",
+                "--project",
+                project_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("fat emulate stop runs")
+    };
+    let stop_output = stop();
+    let stdout = String::from_utf8_lossy(&stop_output.stdout);
+    if process_is_running(supervisor_pid) {
+        // Clean up our own dummy even if a regression selected the wrong session.
+        let _ = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("PATH", path_dir.path())
+            .args([
+                "emulate",
+                "--stop",
+                "--project",
+                project_dir.to_str().unwrap(),
+                "--session-id",
+                session_id,
+            ])
+            .output();
+        panic!("unqualified stop left the dummy running: {stop_output:?}");
+    }
+    assert!(stop_output.status.success(), "{stop_output:?}");
+    assert!(
+        stdout.contains(&format!("session: {session_id}")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("process: {supervisor_pid} exited")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("active endpoints"), "{stdout}");
+    assert_eq!(
+        store.read_run(&finished.session_id, run_id).unwrap(),
+        old_run
+    );
     assert_process_eventually_exits(supervisor_pid);
 
     let session = store.read_session(session_id).expect("session");
@@ -1883,6 +1925,7 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
     assert_eq!(session.status, fat_core::sessions::SessionStatus::Completed);
     assert_eq!(stopped_run.status, fat_core::runs::RunStatus::Completed);
     assert_eq!(stopped_run.supervisor_pid, None);
+    assert_eq!(stopped_run.supervisor_identity, None);
     assert!(stopped_run.finished_at.is_some());
     let stop_state = store
         .run_path(session_id, run_id)
@@ -1890,7 +1933,7 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
         .expect("run parent")
         .join("outputs/native-system-stop-state.json");
     assert!(stop_state.is_file(), "{}", stop_state.display());
-    let stop_state_text = std::fs::read_to_string(stop_state).expect("stop state");
+    let stop_state_text = std::fs::read_to_string(&stop_state).expect("stop state");
     assert!(stop_state_text.contains("\"process_running\": false"));
 
     let mut unrelated = Command::new("/bin/sleep")
@@ -1911,6 +1954,10 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
         .output()
         .expect("second stop runs");
     assert!(second_stop.status.success(), "{second_stop:?}");
+    assert_eq!(
+        std::fs::read_to_string(stop_state).unwrap(),
+        stop_state_text
+    );
     assert!(
         process_is_running(unrelated_pid),
         "idempotent stop must not signal an unrelated process"
@@ -2038,6 +2085,7 @@ fn native_host_system_runner_status_refreshes_after_qemu_exit() {
     let exited = store.read_run(session_id, run_id).expect("exited run");
     assert_eq!(exited.status, fat_core::runs::RunStatus::Failed);
     assert_eq!(exited.supervisor_pid, None);
+    assert_eq!(exited.supervisor_identity, None);
     assert_eq!(
         exited.health_state,
         fat_core::runs::HealthState::Unreachable

@@ -2400,7 +2400,9 @@ Examples:
 Tips:
   - Pair this with fat preflight first if you need backend candidate rankings and availability facts.
   - Valid substrate policies are auto, service-first, system-first, and reference-only.
-  - Use --status and --stop when managing an existing session lifecycle.
+  - Use --session-id with --stop when several runs are active.
+  - Native stop verifies the process identity saved at launch. Older runs
+    without that identity require manual cleanup.
   - BMC profiles require exact source hashes and native qemu-system-arm. They allocate
     loopback HTTPS/GDB ports and expose serial/monitor Unix sockets. Omit --port.
   - BMC --status checks current Redfish ServiceRoot responses, not just QEMU liveness.

@@ -72,6 +72,12 @@ impl ActiveRun {
         self
     }
 
+    pub fn with_native_supervisor(mut self, pid: u32, identity: String) -> Self {
+        self.session.run.record.supervisor_pid = Some(pid);
+        self.session.run.record.supervisor_identity = Some(identity);
+        self
+    }
+
     pub fn preparing_at(self, updated_at: impl Into<String>) -> Self {
         self.transition(
             SessionStatus::Active,
