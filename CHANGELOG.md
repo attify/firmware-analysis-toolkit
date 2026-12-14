@@ -23,6 +23,9 @@
 
 ### Fixed
 
+- `fat taint` confirms Reaching Definitions flows on angr 10, reporting
+  `confirmed-rd` instead of `co-occurrence-only`; primary-source findings return
+  to High severity and command-execution flows can reach Critical.
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
