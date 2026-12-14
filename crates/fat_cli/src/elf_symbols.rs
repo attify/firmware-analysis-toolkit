@@ -141,6 +141,7 @@ pub fn inspect_symbols(
     Ok(FullSymbolReport {
         schema_version: crate::symbol_model::SCHEMA_VERSION,
         file: path.display().to_string(),
+        is_arm: image.is_arm(),
         table: SymbolTableInfo {
             source: if table.section_type == SHT_DYNSYM {
                 "dynsym"

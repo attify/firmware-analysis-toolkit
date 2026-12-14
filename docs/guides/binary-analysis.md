@@ -29,13 +29,20 @@ fat inspect-handoff --file ./usr/sbin/httpd --json
 ## ELF symbols
 
 ```bash
-fat inspect symbols --file ./usr/sbin/httpd --sort size --reverse
+fat inspect symbols --file ./usr/sbin/httpd
+fat inspect symbols --file ./usr/sbin/httpd --all --sort address
 fat inspect symbols --file ./usr/sbin/httpd --in-flash --json
 fat inspect symbols --file ./usr/sbin/httpd --names-file names.txt --preview 16 --demangle
 fat inspect symbols --file ./old/httpd --file ./new/httpd --diff --json
 ```
 
-`inspect symbols` reads `.symtab`/`.dynsym` by `st_shndx`, not by virtual-address guesses. It supports exact-name, substring, and regex selection; size/type/region filters; table, CSV, and JSON output; bounded byte previews; demangling; and two-file diffs. `--in-flash` includes read-only and executable sections. JSON uses `elf-symbols/v2`; diffs use `elf-symbol-diff/v1`.
+The default table shows the 25 largest symbols. It hides zero-size labels, absolute symbols and undefined references. Use `--limit 0` to remove the row cap or `--all` to include the hidden entries as well. Exact selections with `--name` or `--names-file` also include hidden entries and preserve the requested order by default.
+
+`inspect symbols` uses each symbol's `st_shndx` in `.symtab` or `.dynsym` to find its section. Filter by name, substring, regex, size, type or region. `--in-flash` includes read-only and executable sections. Use `--preview` for up to 64 leading bytes and `--demangle` for C++ display names.
+
+CSV, JSONL and `--json` include every matching entry by default. An explicit `--limit N` shortens the listing while totals still cover the full selection. JSON uses `elf-symbols/v3`. The `total_size` field counts overlapping ranges once per section. Absolute and undefined symbols keep their declared sizes and contribute zero bytes. For ARM Thumb functions, `address` preserves the raw ELF value and `range` uses the byte address.
+
+Text diffs list changed, added and removed symbols. JSON diffs keep unchanged rows and use `elf-symbol-diff/v1`.
 
 ## Decompile one function
 

@@ -23,7 +23,7 @@ Structured output carries a `schema_version` (or an equivalent manifest version)
 | `crypto-census --json` | `crypto-reuse-cluster/v1` |
 | `crypto-extract --json` | `crypto-key-artifact-export/v1` |
 | `edge-ai scan --json` | `edge-ai-scan/v1` |
-| `inspect symbols --json` | `elf-symbols/v2` |
+| `inspect symbols --json` | `elf-symbols/v3` |
 | `inspect symbols --diff --json` | `elf-symbol-diff/v1` |
 
 ## MCU analysis

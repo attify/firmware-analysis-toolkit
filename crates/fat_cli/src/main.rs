@@ -2170,6 +2170,13 @@ enum InspectCommand {
         json: bool,
     },
     /// List ELF symbols with their sizes in hex and decimal, and total the matched bytes.
+    ///
+    /// By default the table shows the largest symbols first, capped at 25 rows,
+    /// with a per-section byte summary for truncated multi-section listings.
+    /// Tables hide zero-size, absolute and undefined symbols unless --all,
+    /// --name or --names-file is used. CSV, JSONL and --json include every
+    /// matching symbol by default. Absolute and undefined symbols contribute
+    /// zero bytes to the total even when shown.
     Symbols {
         /// ELF file to inspect; repeat with --diff to compare two files.
         #[arg(long = "file")]
@@ -2199,6 +2206,7 @@ enum InspectCommand {
         /// Only include this ELF symbol type: object, func, or any.
         symbol_type: Option<String>,
         #[arg(long)]
+        /// Restrict to writable sections (.data, .bss).
         writable: bool,
         #[arg(long = "in-ram")]
         /// Restrict to writable RAM regions.
@@ -2206,31 +2214,48 @@ enum InspectCommand {
         #[arg(long = "in-flash")]
         /// Restrict to flash-backed read-only and executable regions.
         in_flash: bool,
-        #[arg(long, default_value = "address")]
-        sort: String,
         #[arg(long)]
+        /// Sort key: size (largest first, the default), address, or name.
+        sort: Option<String>,
+        #[arg(long)]
+        /// Reverse the sort order.
         reverse: bool,
         #[arg(long = "requested-order")]
+        /// Keep --name/--names-file order (the default when --sort is not given).
         requested_order: bool,
         #[arg(long = "no-requested-order")]
+        /// Sort --name/--names-file results instead of keeping their order.
         no_requested_order: bool,
+        #[arg(long)]
+        /// Show at most N rows. Use 0 to remove the cap without changing filters
+        /// or totals. Tables default to 25 unless --all or exact names are given.
+        limit: Option<usize>,
+        #[arg(long)]
+        /// Include zero-size, absolute, and undefined symbols, and show every row.
+        all: bool,
         #[arg(long, default_value = "table")]
+        /// Output format: table, markdown, csv, or jsonl.
         format: String,
         #[arg(long = "no-color")]
+        /// Disable ANSI color in table output.
         no_color: bool,
         #[arg(long, default_value_t = 0)]
         /// Include up to N leading file bytes per symbol as hex; 0 disables (max 64).
         preview: usize,
         #[arg(long)]
+        /// Demangle C++ names with c++filt; selection still matches raw names.
         demangle: bool,
         #[arg(long)]
         /// Prefer .dynsym over .symtab when both symbol tables exist.
         dynsym: bool,
         #[arg(long = "fail-on-missing")]
+        /// Exit with an error when a requested --name is not found.
         fail_on_missing: bool,
         #[arg(long)]
+        /// Compare symbol sizes between two --file arguments.
         diff: bool,
         #[arg(long)]
+        /// Emit the full selection report as JSON.
         json: bool,
         #[arg(long)]
         /// Terminal width used for table output.
@@ -3145,6 +3170,8 @@ fn run() -> DynResult<()> {
                 reverse,
                 requested_order,
                 no_requested_order,
+                limit,
+                all,
                 format,
                 no_color,
                 preview,
@@ -3167,10 +3194,12 @@ fn run() -> DynResult<()> {
                 writable,
                 in_ram,
                 in_flash,
-                sort: &sort,
+                sort: sort.as_deref(),
                 reverse,
                 requested_order,
                 no_requested_order,
+                limit,
+                all,
                 format: &format,
                 no_color,
                 preview,
