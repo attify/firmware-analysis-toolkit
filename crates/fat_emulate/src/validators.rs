@@ -87,12 +87,7 @@ pub fn apply_runtime_validation(
                 snapshot.process_snapshot_present
                     || (snapshot.reference_runtime_ready && snapshot.shell_surface_ready)
             }
-            "listener-bind" => {
-                snapshot.service_listener_bound
-                    || snapshot.service_surface_ready
-                    || snapshot.service_snapshot_present
-                    || snapshot.network_snapshot_present
-            }
+            "listener-bind" => snapshot.service_listener_bound || snapshot.service_surface_ready,
             "http-validation" => snapshot.http_reply_received,
             "process-chain" => snapshot.process_chain_observed,
             "init-complete" => {

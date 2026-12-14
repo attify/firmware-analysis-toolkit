@@ -406,3 +406,25 @@ fn goal_confidence_tracks_validated_ready_and_blocked_states_across_all_runtime_
     assert!(goals.iter().any(|goal| goal.goal == "reference-bootstrap"
         && goal.state == fat_core::readiness::GoalState::Ready));
 }
+
+#[test]
+fn recorded_snapshots_alone_do_not_validate_listener_bind() {
+    let recipe = recipe_with_goals(&["listener-bind"]);
+    let readiness = ReadinessReport::new(
+        "demo",
+        "target-demo",
+        "session-1",
+        "run-1",
+        vec!["listener-bind".into()],
+        vec![],
+    );
+    for service in [true, false] {
+        let snapshot = RuntimeValidationSnapshot {
+            service_snapshot_present: service,
+            network_snapshot_present: !service,
+            ..RuntimeValidationSnapshot::default()
+        };
+        let updated = apply_runtime_validation(&recipe, &readiness, &snapshot);
+        assert!(updated.validated_goals.is_empty());
+    }
+}

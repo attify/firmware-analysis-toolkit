@@ -1997,7 +1997,9 @@ fn promote_runtime_validation_state(
         artifact.subkind == "http-probe-state"
             && artifact_json_bool(artifact, "reply_received").unwrap_or(false)
     });
-    if !has_successful_http_probe {
+    let connected = if has_successful_http_probe {
+        None
+    } else {
         persist_http_probe_artifact(
             store,
             project_record,
@@ -2006,8 +2008,8 @@ fn promote_runtime_validation_state(
             &run.backend_driver,
             run.substrate_kind,
             &readiness,
-        )?;
-    }
+        )?
+    };
     if !existing_artifacts
         .iter()
         .any(|artifact| artifact.subkind == "process-chain-state")
@@ -2032,7 +2034,7 @@ fn promote_runtime_validation_state(
     let artifacts = store
         .read_run_artifacts(session_id, run_id)
         .unwrap_or_default();
-    let snapshot = runtime_validation_snapshot(&readiness, &run, &artifacts);
+    let snapshot = runtime_validation_snapshot(&readiness, &run, &artifacts, connected.as_ref());
     let validated = apply_runtime_validation(&recipe, &readiness, &snapshot);
     store.write_readiness_report(&validated)?;
 
@@ -2060,6 +2062,7 @@ fn runtime_validation_snapshot(
     readiness: &ReadinessReport,
     run: &fat_core::runs::RunRecord,
     artifacts: &[ArtifactRecord],
+    connected: Option<&HttpProbeTarget>,
 ) -> RuntimeValidationSnapshot {
     let mut snapshot = RuntimeValidationSnapshot::default();
 
@@ -2075,20 +2078,20 @@ fn runtime_validation_snapshot(
             "shell" => snapshot.shell_surface_ready = true,
             "monitor" => snapshot.monitor_surface_ready = true,
             "debugger" => snapshot.debugger_surface_ready = true,
-            "service" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-            }
-            "port-forward" => {
-                if surface
-                    .uri
-                    .as_deref()
-                    .map(|uri| uri.starts_with("http://") || uri.starts_with("https://"))
-                    .unwrap_or_else(|| surface.port == Some(80))
+            // Only a direct service reached in this validation pass supplies
+            // a listener port. A saved state or a host forward is insufficient.
+            "service" if matches!(run.status, RunStatus::Running | RunStatus::DegradedRunning) => {
+                if let Some(target) = connected
+                    && surface.session_id == run.session_id
+                    && surface.run_id == run.run_id
+                    && surface.name == target.surface_name
+                    && surface.host.as_deref() == Some(target.host.as_str())
+                    && surface.port == Some(target.port)
                 {
                     snapshot.service_surface_ready = true;
+                    snapshot.service_listener_bound = true;
+                    push_unique(&mut snapshot.listener_ports, target.port);
                 }
-                snapshot.service_listener_bound = true;
             }
             _ => {}
         }
@@ -2114,26 +2117,10 @@ fn runtime_validation_snapshot(
                     }
                 }
             }
-            "service-snapshot" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-                snapshot.service_snapshot_present = true;
-            }
-            "network-snapshot" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-                snapshot.network_snapshot_present = true;
-                if let Ok(network_snapshot) = serde_json::from_str::<ObservedNetworkSnapshot>(
-                    &artifact_text(artifact).unwrap_or_default(),
-                ) {
-                    for endpoint in network_snapshot.endpoints {
-                        push_unique(
-                            &mut snapshot.listener_ports,
-                            endpoint.target_port.unwrap_or(endpoint.port),
-                        );
-                    }
-                }
-            }
+            // Captures may be old or just a copy of configured endpoints. Keep
+            // their presence separate from a current service or listener.
+            "service-snapshot" => snapshot.service_snapshot_present = true,
+            "network-snapshot" => snapshot.network_snapshot_present = true,
             "emux-launch-state" | "emux-userspace-state" | "emux-runtime-status" => {
                 snapshot.reference_runtime_ready = true;
             }
@@ -2218,9 +2205,9 @@ fn persist_http_probe_artifact(
     backend: &str,
     substrate_kind: fat_core::runs::SubstrateKind,
     readiness: &ReadinessReport,
-) -> DynResult<()> {
+) -> DynResult<Option<HttpProbeTarget>> {
     let Some(target) = select_http_probe_target(readiness) else {
-        return Ok(());
+        return Ok(None);
     };
     let (state, transcript) = execute_http_probe(&target, 1000);
     write_runtime_state_artifact(
@@ -2247,7 +2234,7 @@ fn persist_http_probe_artifact(
             &transcript,
         )?;
     }
-    Ok(())
+    Ok(state.connected.then_some(target))
 }
 
 fn persist_process_chain_artifact(
@@ -4389,6 +4376,115 @@ mod tests {
             SubstratePreference::SystemFirst,
             SubstrateKind::System,
         )
+    }
+
+    #[test]
+    fn recorded_snapshots_do_not_supply_live_listener_evidence() {
+        use super::{
+            runtime_validation_snapshot, ArtifactKind, ArtifactRecord, ArtifactRetentionPolicy,
+            ReadinessReport, RunOrigin, RunStatus, RuntimeSurfaceRecord, SurfaceReadiness,
+        };
+        use fat_core::runs::{RunRecord, SubstrateKind};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("capture.json");
+        let run = RunRecord::new(
+            "session",
+            "recipe",
+            "qemu-direct",
+            SubstrateKind::NativeHost,
+            1,
+            RunOrigin::Manual,
+        )
+        .with_status(RunStatus::Running);
+        let mut report =
+            ReadinessReport::new("project", "target", "session", &run.run_id, vec![], vec![]);
+        let artifact = |kind| {
+            ArtifactRecord::new(
+                "project",
+                "target",
+                "session",
+                &run.run_id,
+                ArtifactKind::RuntimeCapture,
+                kind,
+                "fat",
+                "observe",
+                "unix-ms:1",
+                path.to_str().unwrap(),
+                "application/json",
+                0,
+                None,
+                "recorded",
+                ArtifactRetentionPolicy::Session,
+            )
+        };
+        let captures = [artifact("service-snapshot"), artifact("network-snapshot")];
+        let mut saved = serde_json::json!({
+            "session_id": "session", "run_id": run.run_id, "backend_id": "qemu-direct",
+            "substrate_kind": "native-host", "endpoints": [], "services": [],
+        });
+        let empty = saved.to_string();
+        saved["endpoints"] = serde_json::json!([{
+            "surface_kind": "service", "host": "localhost", "name": "web",
+            "port": 8080, "target_port": 80
+        }]);
+        saved["services"] = serde_json::json!([{
+            "name": "web", "endpoint": "localhost:8080", "source_kind": "runtime-endpoint"
+        }]);
+        let legacy = saved.to_string();
+        saved["session_context"] = serde_json::json!({
+            "run_status": "completed", "network_source": "saved-endpoints"
+        });
+        for contents in [
+            None,
+            Some("{".into()),
+            Some(empty),
+            Some(legacy),
+            Some(saved.to_string()),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let snapshot = runtime_validation_snapshot(&report, &run, &captures, None);
+            assert!(snapshot.service_snapshot_present && snapshot.network_snapshot_present);
+            assert!(!snapshot.service_surface_ready);
+            assert!(!snapshot.service_listener_bound);
+            assert!(snapshot.listener_ports.is_empty());
+        }
+
+        report.surfaces.push(
+            RuntimeSurfaceRecord::new(
+                "project",
+                "target",
+                "session",
+                &run.run_id,
+                "current",
+                "service",
+                "localhost:443",
+                SurfaceReadiness::Ready,
+            )
+            .with_host("localhost")
+            .with_port(443),
+        );
+        let connected = super::select_http_probe_target(&report).unwrap();
+        let current = runtime_validation_snapshot(&report, &run, &captures, Some(&connected));
+        assert!(current.service_surface_ready && current.service_listener_bound);
+        assert_eq!(current.listener_ports, [443]);
+
+        let assert_unverified = |run: &RunRecord, report: &ReadinessReport, measured| {
+            let snapshot = runtime_validation_snapshot(report, run, &captures, measured);
+            assert!(!snapshot.service_surface_ready);
+            assert!(!snapshot.service_listener_bound);
+            assert!(snapshot.listener_ports.is_empty());
+        };
+        assert_unverified(&run, &report, None);
+        let completed = run.clone().with_status(RunStatus::Completed);
+        assert_unverified(&completed, &report, Some(&connected));
+        report.surfaces[0].kind = "port-forward".into();
+        assert_unverified(&run, &report, Some(&connected));
+        report.surfaces[0].kind = "service".into();
+        report.surfaces[0].port = Some(444);
+        assert_unverified(&run, &report, Some(&connected));
     }
 
     #[cfg(unix)]
