@@ -70,6 +70,8 @@
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
   accepted node. A run does not establish a partition boundary.
+- `data verify` reports the active data version, FAT version and required
+  compatibility range when they disagree, and preserves file integrity errors.
 - `identify` keeps compression members that cross filesystem boundaries visible.
   Use `--details` to see nested members and headers whose spans are unresolved.
 - `emulate --stop` selects a single active run, verifies native process

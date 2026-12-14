@@ -42,13 +42,19 @@ pub struct DataVerificationReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataManifestError {
     message: String,
+    fat_version_mismatch: bool,
 }
 
 impl DataManifestError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            fat_version_mismatch: false,
         }
+    }
+
+    pub fn is_fat_version_mismatch(&self) -> bool {
+        self.fat_version_mismatch
     }
 }
 
@@ -177,10 +183,13 @@ impl DataManifest {
             DataManifestError::new(format!("invalid FAT version '{fat_version}': {error}"))
         })?;
         if !requirement.matches(&version) {
-            return Err(DataManifestError::new(format!(
-                "FAT data {} is not compatible with FAT {}; requires {}",
-                self.data_version, fat_version, self.compatible_fat
-            )));
+            return Err(DataManifestError {
+                message: format!(
+                    "FAT data {} is not compatible with FAT {} (compatible_fat: {})",
+                    self.data_version, fat_version, self.compatible_fat
+                ),
+                fat_version_mismatch: true,
+            });
         }
         Ok(())
     }
