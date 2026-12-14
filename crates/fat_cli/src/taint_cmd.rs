@@ -207,7 +207,6 @@ fn emit_findings(
     json: bool,
     empty_hint: &str,
 ) -> DynResult<()> {
-    let out_palette = crate::style::Palette::stdout();
     let err_palette = crate::style::Palette::stderr();
     let min_severity = parse_severity_filter(severity_filter)?;
     let findings: Vec<&TaintFinding> = all_findings
@@ -238,9 +237,9 @@ fn emit_findings(
     if json {
         println!("{}", serde_json::to_string_pretty(&findings)?);
     } else if summary {
-        render_summary(&findings, all_findings, &out_palette);
+        render_summary(&findings, all_findings);
     } else {
-        render_findings(&findings, all_findings, &HashMap::new(), &out_palette);
+        render_findings(&findings, all_findings, &HashMap::new());
     }
     Ok(())
 }
@@ -260,7 +259,6 @@ fn run_binary(
     sink_candidates: Option<&Path>,
     source_profile: Option<&Path>,
 ) -> DynResult<()> {
-    let out_palette = crate::style::Palette::stdout();
     let err_palette = crate::style::Palette::stderr();
     if !file.is_file() {
         return Err(format!("file not found: {}", file.display()).into());
@@ -437,9 +435,9 @@ fn run_binary(
     if json {
         println!("{}", serde_json::to_string_pretty(&findings)?);
     } else if summary {
-        render_summary(&findings, &all_findings, &out_palette);
+        render_summary(&findings, &all_findings);
     } else {
-        render_findings(&findings, &all_findings, &decomp_map, &out_palette);
+        render_findings(&findings, &all_findings, &decomp_map);
     }
 
     // Display cache status
@@ -757,63 +755,69 @@ fn severity_rank(s: &FindingSeverity) -> u8 {
     }
 }
 
-fn render_summary(
-    findings: &[&TaintFinding],
-    all: &[TaintFinding],
-    palette: &crate::style::Palette,
-) {
+/// Location shown in the shell summary: `file:line` for `<toplevel>` chains,
+/// otherwise the function name so named functions stay recognizable.
+fn summary_location(finding: &TaintFinding) -> &str {
+    finding
+        .chain
+        .last()
+        .filter(|step| step.function == "<toplevel>" && !step.location.is_empty())
+        .map(|step| step.location.as_str())
+        .or_else(|| finding.chain.first().map(|step| step.function.as_str()))
+        .unwrap_or("?")
+}
+
+fn render_summary(findings: &[&TaintFinding], all: &[TaintFinding]) {
     let total = all.len();
     let shown = findings.len();
+    let mut view = crate::report::Report::new("Taint analysis");
+    let palette = view.palette();
 
-    println!("{}", palette.heading("Taint Analysis"));
-    println!(
-        "{}",
-        palette.kv(
-            "summary",
-            format!("{total} finding(s) total, {shown} shown")
-        )
+    view.kv(
+        "Summary",
+        format!("{total} finding(s) total, {shown} shown"),
     );
-    println!();
-
-    for finding in findings {
-        let sev = palette.severity_tag(&finding.severity);
-        let source = finding
-            .chain
-            .first()
-            .map(|s| s.action.as_str())
-            .unwrap_or("?");
-        let sink = finding
-            .chain
-            .last()
-            .map(|s| s.action.as_str())
-            .unwrap_or("?");
-        let func = finding
-            .chain
-            .first()
-            .map(|s| s.function.as_str())
-            .unwrap_or("?");
-        println!(
-            "  [{}] {} {} -> {}  in {}",
-            sev,
-            palette.accent(&finding.id),
-            source,
-            sink,
-            palette.info(func)
-        );
-    }
-    println!();
+    view.section("Findings");
+    let rows = findings
+        .iter()
+        .map(|finding| {
+            let source = finding
+                .chain
+                .first()
+                .map(|step| step.action.as_str())
+                .unwrap_or("?");
+            let sink = finding
+                .chain
+                .last()
+                .map(|step| step.action.as_str())
+                .unwrap_or("?");
+            let func = summary_location(finding);
+            vec![
+                view.severity(finding.severity),
+                palette.accent(&finding.id),
+                palette.info(func),
+                format!("{source} {} {sink}", palette.muted("→")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(&["Sev", "ID", "Location", "Flow"], &rows);
+    println!("{}", view.finish());
 }
 
 fn render_findings(
     findings: &[&TaintFinding],
     all: &[TaintFinding],
     decomp_map: &HashMap<String, String>,
-    palette: &crate::style::Palette,
 ) {
     let total = all.len();
     let high = findings
         .iter()
-        .filter(|f| matches!(f.severity, FindingSeverity::High))
+        .filter(|f| {
+            matches!(
+                f.severity,
+                FindingSeverity::High | FindingSeverity::Critical
+            )
+        })
         .count();
     let medium = findings
         .iter()
@@ -824,44 +828,31 @@ fn render_findings(
         .filter(|f| matches!(f.severity, FindingSeverity::Low))
         .count();
 
-    if findings.len() < total {
-        println!("{}", palette.heading("Taint Analysis"));
-        println!(
-            "{}",
-            palette.kv(
-                "summary",
-                format!(
-                    "{} finding(s) total, {} shown (filtered) [high={}, medium={}, low={}]",
-                    total,
-                    findings.len(),
-                    high,
-                    medium,
-                    low
-                )
-            )
-        );
-        println!();
+    let mut view = crate::report::Report::new("Taint analysis");
+    let palette = view.palette();
+
+    let summary_text = if findings.len() < total {
+        format!(
+            "{} finding(s) total, {} shown (filtered) · high={}, medium={}, low={}",
+            total,
+            findings.len(),
+            high,
+            medium,
+            low
+        )
     } else {
-        println!("{}", palette.heading("Taint Analysis"));
-        println!(
-            "{}",
-            palette.kv(
-                "summary",
-                format!(
-                    "{} finding(s) [high={}, medium={}, low={}]",
-                    findings.len(),
-                    high,
-                    medium,
-                    low
-                )
-            )
-        );
-        println!();
-    }
+        format!(
+            "{} finding(s) · high={}, medium={}, low={}",
+            findings.len(),
+            high,
+            medium,
+            low
+        )
+    };
+    view.kv("Summary", summary_text);
+    view.section("Findings");
 
     for finding in findings {
-        let sev = palette.severity_tag(&finding.severity);
-
         let status_tag = match finding.status {
             fat_taint::FindingStatus::Proven => "proven",
             fat_taint::FindingStatus::Attested => "attested",
@@ -869,58 +860,50 @@ fn render_findings(
             fat_taint::FindingStatus::DynamicallyConfirmed => "confirmed",
             fat_taint::FindingStatus::Rejected => "rejected",
         };
-
         let source_tag = match finding.source_class {
             fat_taint::SourceClass::Primary => "direct input",
             fat_taint::SourceClass::Secondary => "persisted state",
         };
-
         let styled_status = palette.status_word(status_tag);
-        println!(
-            "[{}] [{}] [{}] {} ({}, score={:.2}, {:.0}% confidence)",
-            sev,
-            palette.accent(&finding.id),
-            finding.strength_band(),
-            finding.title,
-            styled_status,
-            finding.confidence,
-            finding.confidence * 100.0,
-        );
-        println!(
-            "  {} {}",
-            palette.key("Source class:"),
-            palette.info(source_tag)
-        );
-        println!(
-            "  {} {}",
-            palette.key("Method:"),
-            palette.info(&finding.status_reason)
-        );
 
-        if !finding.chain.is_empty() {
-            println!("  {}", palette.heading("Chain"));
-            for step in &finding.chain {
-                // Surface the step location (address/offset) when known, matching
-                // the byte-offset context `fat search` prints.
-                let location = if step.location.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", palette.muted(format!("@ {}", step.location)))
-                };
-                println!(
-                    "    {} [{}] {} in {}{}",
-                    palette.bullet("->"),
-                    palette.code(format_edge_type(&step.edge_type)),
+        let mut details = vec![
+            (
+                "Status".into(),
+                format!(
+                    "{styled_status} · score {:.2} ({:.0}% confidence)",
+                    finding.confidence,
+                    finding.confidence * 100.0
+                ),
+            ),
+            ("Source class".into(), palette.info(source_tag)),
+            ("Method".into(), palette.info(&finding.status_reason)),
+        ];
+
+        for (index, step) in finding.chain.iter().enumerate() {
+            let location = if step.location.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", palette.muted(format!("@ {}", step.location)))
+            };
+            let label = if index == 0 {
+                "Chain".into()
+            } else {
+                format!("Step {}", index + 1)
+            };
+            details.push((
+                label,
+                format!(
+                    "{} {} in {}{}",
+                    palette.code(format!("[{}]", format_edge_type(&step.edge_type))),
                     step.action,
                     palette.info(&step.function),
-                    location,
-                );
-            }
+                    location
+                ),
+            ));
         }
 
-        // Print decompiled source context if available
+        let mut blocks = Vec::new();
         if !decomp_map.is_empty() {
-            // Determine source and sink actions from the chain
             let source_action = finding
                 .chain
                 .first()
@@ -931,35 +914,33 @@ fn render_findings(
                 .last()
                 .map(|s| s.action.as_str())
                 .unwrap_or("");
-
-            // Collect unique functions in this finding's chain
             let mut printed_funcs = std::collections::HashSet::new();
             for step in &finding.chain {
-                if printed_funcs.contains(&step.function) {
+                if !printed_funcs.insert(&step.function) {
                     continue;
                 }
-                printed_funcs.insert(&step.function);
-
                 if let Some(raw_source) = decomp_map.get(&step.function) {
                     let annotated = annotate_decompilation(raw_source, source_action, sink_action);
                     let truncated = truncate_decompilation(&annotated, MAX_DECOMPILE_LINES);
-                    println!(
-                        "  {} {} ({})",
-                        palette.key("Decompiled:"),
-                        palette.info(&step.function),
-                        step.location
-                    );
-                    println!("  {}", palette.muted("-".repeat(60)));
-                    for line in truncated.lines() {
-                        println!("    {line}");
-                    }
-                    println!("  {}", palette.muted("-".repeat(60)));
+                    blocks.push((
+                        format!("Decompiled {} ({})", step.function, step.location),
+                        truncated,
+                    ));
                 }
             }
         }
 
-        println!();
+        view.finding(&crate::report::FindingEntry {
+            severity: finding.severity,
+            location: finding.id.clone(),
+            badge: Some(finding.strength_band().to_string()),
+            summary: finding.title.clone(),
+            details,
+            blocks,
+        });
     }
+
+    println!("{}", view.finish());
 }
 
 fn format_edge_type(edge: &EdgeType) -> &'static str {
@@ -1542,6 +1523,18 @@ void handler(void) {
             confidence: 0.95,
             source_class: SourceClass::Primary,
         }
+    }
+
+    #[test]
+    fn shell_summary_location_shows_file_line_for_toplevel() {
+        let toplevel = make_finding("<toplevel>", "init/wifi.sh:10", "source", "sink");
+        assert_eq!(summary_location(&toplevel), "init/wifi.sh:10");
+
+        let unnamed = make_finding("<toplevel>", "", "source", "sink");
+        assert_eq!(summary_location(&unnamed), "<toplevel>");
+
+        let named = make_finding("validate_remote_action", "0x1000", "source", "sink");
+        assert_eq!(summary_location(&named), "validate_remote_action");
     }
 
     #[test]

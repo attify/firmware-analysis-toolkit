@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 
+use crate::report::Report;
 use crate::schema_versions;
 use fat_taint::recon::trust_boundary::{
     analyze_rootfs, check_rabin2, BinaryRole, DependencyChain, Evidence, TrustBoundaryReport,
@@ -65,52 +66,154 @@ pub fn run(rootfs: &Path, json: bool, mode: RenderMode) -> DynResult<()> {
 }
 
 fn render_report(report: &TrustBoundaryReport) {
-    println!(
-        "Trust boundary analysis: {} ({} binaries scanned)\n",
-        report.rootfs_path, report.binaries_scanned,
+    let mut view = Report::new(&format!("Trust boundary analysis · {}", report.rootfs_path));
+    let palette = view.palette();
+
+    view.kv("Rootfs", &report.rootfs_path);
+    view.kv("Binaries scanned", report.binaries_scanned.to_string());
+
+    render_role_category(
+        &mut view,
+        palette,
+        "Firmware update path",
+        &report.update_binaries,
+        "No firmware update binaries identified.",
+    );
+    render_role_category(
+        &mut view,
+        palette,
+        "Authentication",
+        &report.auth_binaries,
+        "No authentication binaries identified.",
+    );
+    render_role_category(
+        &mut view,
+        palette,
+        "Crypto usage",
+        &report.crypto_binaries,
+        "No crypto-using binaries identified.",
     );
 
-    // -- Firmware update path --
-    if !report.update_binaries.is_empty() {
-        println!("Firmware update path");
-        for bin in &report.update_binaries {
-            render_binary_role(bin);
-        }
-        println!();
-    } else {
-        println!("Firmware update path: (none identified)\n");
-    }
-
-    // -- Authentication --
-    if !report.auth_binaries.is_empty() {
-        println!("Authentication");
-        for bin in &report.auth_binaries {
-            render_binary_role(bin);
-        }
-        println!();
-    } else {
-        println!("Authentication: (none identified)\n");
-    }
-
-    // -- Crypto usage --
-    if !report.crypto_binaries.is_empty() {
-        println!("Crypto usage");
-        for bin in &report.crypto_binaries {
-            render_binary_role(bin);
-        }
-        println!();
-    } else {
-        println!("Crypto usage: (none identified)\n");
-    }
-
-    // -- Dependency chains --
     if !report.dependency_chains.is_empty() {
-        println!("Dependency chains");
-        for chain in &report.dependency_chains {
-            render_chain(chain);
-        }
-        println!();
+        view.section("Dependency chains");
+        let rows = dependency_chain_rows(&report.dependency_chains, palette);
+        view.table(&["Binary", "Library", "Symbols"], &rows);
     }
+}
+
+fn render_role_category(
+    view: &mut Report,
+    palette: crate::style::Palette,
+    title: &str,
+    roles: &[BinaryRole],
+    empty_message: &str,
+) {
+    view.section(title);
+    if roles.is_empty() {
+        view.empty(empty_message);
+        return;
+    }
+    let rows = roles
+        .iter()
+        .map(|role| {
+            let links = if role.linked_libraries.is_empty() {
+                "-".to_string()
+            } else {
+                role.linked_libraries.join(", ")
+            };
+            vec![
+                role.path.clone(),
+                links,
+                render_role_evidence(role, palette),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(&["Binary", "Links", "Evidence"], &rows);
+}
+
+fn render_role_evidence(role: &BinaryRole, palette: crate::style::Palette) -> String {
+    let mut lines = Vec::new();
+    let mut symbol_count = 0usize;
+    let total_symbols = role
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.kind == "import" || evidence.kind == "export")
+        .count();
+    for evidence in &role.evidence {
+        let is_symbol = evidence.kind == "import" || evidence.kind == "export";
+        if is_symbol {
+            symbol_count += 1;
+            if symbol_count > MAX_SYMBOL_EVIDENCE {
+                continue;
+            }
+        }
+        let tag = match evidence.strength.as_str() {
+            "strong" => palette.bad("STRONG"),
+            "medium" => palette.warn("MEDIUM"),
+            "weak" => palette.muted("WEAK"),
+            other => other.to_string(),
+        };
+        lines.push(format!("[{tag}] {}", evidence.detail));
+    }
+    if total_symbols > MAX_SYMBOL_EVIDENCE {
+        lines.push(format!(
+            "... and {} more symbols",
+            total_symbols - MAX_SYMBOL_EVIDENCE
+        ));
+    }
+    if lines.is_empty() {
+        "-".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn dependency_chain_rows(
+    chains: &[DependencyChain],
+    palette: crate::style::Palette,
+) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for chain in chains {
+        if chain.imports_from.is_empty() {
+            let links = if chain.links.is_empty() {
+                "-".to_string()
+            } else {
+                chain.links.join(", ")
+            };
+            rows.push(vec![chain.binary.clone(), links, "-".to_string()]);
+            continue;
+        }
+        for import in &chain.imports_from {
+            let symbols = import
+                .symbols
+                .iter()
+                .map(|symbol| {
+                    if symbol.len() > 30 {
+                        &symbol[..30]
+                    } else {
+                        symbol.as_str()
+                    }
+                })
+                .take(5)
+                .collect::<Vec<_>>();
+            let suffix = if import.symbols.len() > 5 {
+                format!(", ... +{} more", import.symbols.len() - 5)
+            } else {
+                String::new()
+            };
+            let symbols = if symbols.is_empty() {
+                "-".to_string()
+            } else {
+                format!("{}{}", symbols.join(", "), suffix)
+            };
+            rows.push(vec![
+                chain.binary.clone(),
+                palette.info(&import.library),
+                symbols,
+            ]);
+        }
+    }
+    rows
 }
 
 #[derive(Clone)]
@@ -163,63 +266,100 @@ pub(crate) fn stable_score_bucket(candidate_classification: &str) -> u8 {
 
 fn render_trust_map_report(report: &TrustBoundaryReport) {
     let trust_map = build_trust_map_json_report(report);
+    let mut view = Report::new(&format!("Trust map · {}", trust_map.rootfs_path));
+    let palette = view.palette();
 
-    println!(
-        "Trust map: {} ({} binaries scanned)\n",
-        trust_map.rootfs_path, trust_map.binaries_scanned,
-    );
+    view.kv("Rootfs", &trust_map.rootfs_path);
+    view.kv("Binaries scanned", trust_map.binaries_scanned.to_string());
 
+    view.section("Governing update path");
     if let Some(primary) = &trust_map.governing_update_path {
-        println!("Governing update path");
-        println!("  {}", primary.path);
-        println!(
-            "    candidate classification: {}",
-            primary.candidate_classification
+        view.kv("Path", palette.info(&primary.path));
+        view.kv(
+            "Candidate classification",
+            &primary.candidate_classification,
         );
-        println!("    score: {:.2}", primary.score);
-        println!("    path confidence: {}", primary.path_confidence);
-        println!("    why:");
+        view.kv("Score", format!("{:.2}", primary.score));
+        view.kv("Path confidence", &primary.path_confidence);
+        view.text(palette.key("why:"));
         for line in primary.why.iter().take(3) {
-            println!("      - {line}");
+            view.text(format!("- {line}"));
         }
-        println!();
     } else {
-        println!("Governing update path: (none identified)\n");
+        view.empty("No governing update path identified.");
     }
 
-    println!("Trust-bearing binaries");
-    for binary in &trust_map.candidates {
-        println!("  {}", binary.path);
-        println!("    role: {}", binary.candidate_role);
-        println!(
-            "    candidate classification: {}",
-            binary.candidate_classification
+    view.section("Trust-bearing binaries");
+    if trust_map.candidates.is_empty() {
+        view.empty("No trust-bearing binaries identified.");
+    } else {
+        let rows = trust_map
+            .candidates
+            .iter()
+            .map(|binary| {
+                vec![
+                    binary.path.clone(),
+                    binary.candidate_role.clone(),
+                    binary.candidate_classification.clone(),
+                    format!("{:.2}", binary.score),
+                    binary.path_confidence.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(
+            &[
+                "Binary",
+                "Role",
+                "Classification",
+                "Score",
+                "Path confidence",
+            ],
+            &rows,
         );
-        println!("    score: {:.2}", binary.score);
-        println!("    path confidence: {}", binary.path_confidence);
-        if !binary.linked_libraries.is_empty() {
-            println!("    links: {}", binary.linked_libraries.join(", "));
-        }
-        println!("    why:");
-        for line in binary.why.iter().take(3) {
-            println!("      - {line}");
-        }
-        if !binary.negative_evidence.is_empty() {
-            println!("    negative evidence:");
-            for line in binary.negative_evidence.iter().take(3) {
-                println!("      - {line}");
-            }
+
+        let has_details = trust_map.candidates.iter().any(|binary| {
+            !binary.why.is_empty()
+                || !binary.negative_evidence.is_empty()
+                || !binary.linked_libraries.is_empty()
+        });
+        if has_details {
+            let rows = trust_map
+                .candidates
+                .iter()
+                .map(|binary| {
+                    vec![
+                        binary.path.clone(),
+                        render_note_list(&binary.why, 3),
+                        render_note_list(&binary.negative_evidence, 3),
+                        if binary.linked_libraries.is_empty() {
+                            "-".to_string()
+                        } else {
+                            binary.linked_libraries.join(", ")
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>();
+            view.table(&["Binary", "Why", "Negative evidence", "Links"], &rows);
         }
     }
-    println!();
 
     if !trust_map.dependency_chains.is_empty() {
-        println!("Dependency chains");
-        for chain in &trust_map.dependency_chains {
-            render_chain(chain);
-        }
-        println!();
+        view.section("Dependency chains");
+        let rows = dependency_chain_rows(&trust_map.dependency_chains, palette);
+        view.table(&["Binary", "Library", "Symbols"], &rows);
     }
+}
+
+fn render_note_list(notes: &[String], limit: usize) -> String {
+    if notes.is_empty() {
+        return "-".to_string();
+    }
+    notes
+        .iter()
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn merge_roles(report: &TrustBoundaryReport) -> Vec<TrustBearingBinary> {
@@ -637,75 +777,6 @@ fn score_role(role: &BinaryRole) -> f64 {
 /// Maximum number of symbol evidence lines to print per binary in text mode.
 /// JSON output is not capped.
 const MAX_SYMBOL_EVIDENCE: usize = 8;
-
-fn render_binary_role(role: &BinaryRole) {
-    println!("  {}", role.path);
-    if !role.linked_libraries.is_empty() {
-        println!("    Links: {}", role.linked_libraries.join(", "));
-    }
-    let mut symbol_count = 0usize;
-    let total_symbols = role
-        .evidence
-        .iter()
-        .filter(|e| e.kind == "import" || e.kind == "export")
-        .count();
-    for ev in &role.evidence {
-        let is_symbol = ev.kind == "import" || ev.kind == "export";
-        if is_symbol {
-            symbol_count += 1;
-            if symbol_count > MAX_SYMBOL_EVIDENCE {
-                continue; // skip excess symbol lines, show summary below
-            }
-        }
-        let tag = match ev.strength.as_str() {
-            "strong" => "STRONG",
-            "medium" => "MEDIUM",
-            "weak" => "  WEAK",
-            _ => "      ",
-        };
-        println!("    [{}] {}", tag, ev.detail);
-    }
-    if total_symbols > MAX_SYMBOL_EVIDENCE {
-        println!(
-            "    ... and {} more symbols",
-            total_symbols - MAX_SYMBOL_EVIDENCE
-        );
-    }
-}
-
-fn render_chain(chain: &DependencyChain) {
-    if chain.imports_from.is_empty() {
-        println!("  {} \u{2192} {}", chain.binary, chain.links.join(", "),);
-    } else {
-        for imp in &chain.imports_from {
-            let syms: Vec<&str> = imp
-                .symbols
-                .iter()
-                .map(|s| {
-                    // Truncate long symbol names for readability
-                    if s.len() > 30 {
-                        &s[..30]
-                    } else {
-                        s.as_str()
-                    }
-                })
-                .take(5)
-                .collect();
-            let suffix = if imp.symbols.len() > 5 {
-                format!(", ... +{} more", imp.symbols.len() - 5)
-            } else {
-                String::new()
-            };
-            println!(
-                "  {} \u{2192} {} ({}{})",
-                chain.binary,
-                imp.library,
-                syms.join(", "),
-                suffix,
-            );
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

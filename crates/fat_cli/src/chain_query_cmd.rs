@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 pub fn run(fixture: Option<&Path>, goal: &str, json: bool) -> DynResult<()> {
@@ -9,13 +11,26 @@ pub fn run(fixture: Option<&Path>, goal: &str, json: bool) -> DynResult<()> {
         .map_err(|e| format!("chain query failed: {e}"))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        let palette = crate::style::Palette::stdout();
-        println!("{}", palette.kv("goal", palette.accent(&result.goal)));
-        println!("{}", palette.heading("Steps"));
-        for step in result.steps {
-            println!("{} {}", palette.bullet("-"), palette.info(&step));
-        }
+        return Ok(());
     }
+
+    let mut view = Report::new("Chain query");
+    let palette = view.palette();
+    view.kv("Goal", palette.accent(&result.goal));
+    if result.steps.is_empty() {
+        view.empty("No path steps connect the source and sink for this goal.");
+        println!("{}", view.finish());
+        return Ok(());
+    }
+
+    view.section("Steps");
+    let rows = result
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| vec![palette.muted((index + 1).to_string()), palette.info(step)])
+        .collect::<Vec<_>>();
+    view.table(&["Step", "Node"], &rows);
+    println!("{}", view.finish());
     Ok(())
 }

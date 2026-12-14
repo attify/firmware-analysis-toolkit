@@ -4,6 +4,7 @@ use crate::handoff_evidence::{
     extract_entrypoint_clues, filter_non_runtime_libraries, rank_downstream_candidates,
     resolve_linked_target,
 };
+use crate::report::Report;
 use fat_query::adapters::traits::QueryKind;
 use fat_taint::recon::r2::{self, FunctionInfo};
 use serde::Serialize;
@@ -52,7 +53,7 @@ pub fn run(file: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        render_text_report(&report);
+        println!("{}", render_text_report(&report));
     }
 
     Ok(())
@@ -283,47 +284,49 @@ fn clue_boost(path: &Path, entrypoint_clues: &[String]) -> i32 {
         * 15
 }
 
-fn render_text_report(report: &LauncherReport) {
-    println!("=== Launcher Identification ===\n");
-    println!("Assessment");
-    println!(
-        "  {:?} (confidence {:.2})",
-        report.assessment, report.confidence
-    );
-    println!();
+fn render_text_report(report: &LauncherReport) -> String {
+    let name = crate::terminal_text::file_label(&report.binary);
+    let mut view = Report::new(&format!("Launcher identification · {name}"));
+    let palette = view.palette();
 
-    println!("Evidence");
+    view.kv("Binary", &report.binary);
+    view.section("Assessment");
+    view.kv("Verdict", format!("{:?}", report.assessment));
+    view.kv("Confidence", format!("{:.2}", report.confidence));
+    if !report.entrypoint_clues.is_empty() {
+        view.kv("Entrypoint clues", report.entrypoint_clues.join(", "));
+    }
+
+    view.section("Evidence");
     if report.evidence.is_empty() {
-        println!("  (none)");
+        view.empty("No classification evidence collected.");
     } else {
         for item in &report.evidence {
-            println!("  - {item}");
+            view.text(format!("- {item}"));
         }
     }
-    println!();
 
     if !report.evidence_notes.is_empty() {
-        println!("Evidence collection notes");
+        view.section("Evidence collection notes");
         for note in &report.evidence_notes {
-            println!("  - {note}");
+            view.text(palette.warn(format!("- {note}")));
         }
-        println!();
     }
 
-    println!("Likely handoff target");
+    view.section("Likely handoff target");
     match &report.likely_handoff_target {
-        Some(target) => println!("  {target}"),
-        None => println!("  (none inferred)"),
+        Some(target) => view.text(palette.info(target)),
+        None => view.empty("No handoff target inferred."),
     }
-    println!();
 
     if !report.execution_reality_notes.is_empty() {
-        println!("Execution reality notes");
+        view.section("Execution reality notes");
         for note in &report.execution_reality_notes {
-            println!("  - {note}");
+            view.text(palette.warn(format!("- {note}")));
         }
-        println!();
     }
+
+    view.finish()
 }
 
 #[cfg(test)]

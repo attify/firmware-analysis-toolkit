@@ -96,7 +96,7 @@ fn sink_discovery_without_json_renders_text_summary() {
 
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("sink-discovery:"), "{stdout}");
+    assert!(stdout.contains("Sink discovery"), "{stdout}");
     assert!(stdout.contains("sink-0"), "{stdout}");
 }
 
@@ -435,6 +435,34 @@ fn sink_discovery_keeps_repeated_string_only_hits_addressless() {
     assert_eq!(candidate["confidence"], "weak", "{json}");
     assert_eq!(candidate["score"], 0.35, "{json}");
     assert!(candidate["address"].is_null(), "{json}");
+}
+
+#[test]
+fn sink_discovery_rootfs_rejects_unknown_family_with_available_names() {
+    let dir = tempdir().expect("tempdir");
+    let rootfs = dir.path().join("rootfs");
+    fs::create_dir_all(rootfs.join("init")).expect("mkdir");
+    fs::write(
+        rootfs.join("init/boot.sh"),
+        "#!/bin/sh\neval \"echo ready\"\n",
+    )
+    .expect("write script");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args([
+            "sink-discovery",
+            "--rootfs",
+            rootfs.to_str().expect("utf8"),
+            "--family",
+            "list",
+        ])
+        .output()
+        .expect("fat sink-discovery --rootfs runs");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown sink family 'list'"), "{stderr}");
+    assert!(stderr.contains("sed-var-injection"), "{stderr}");
 }
 
 #[test]

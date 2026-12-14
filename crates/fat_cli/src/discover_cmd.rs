@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fat_core::discovery::{HarnessAttemptRecord, TriageRecord};
+use fat_core::discovery::{DiscoveryOutcomeClass, HarnessAttemptRecord, TriageRecord};
 use fat_query::adapters::source_clang_facts::{
     maybe_analyze_codeql_database_with_options, maybe_analyze_source_tree_with_options,
     SourceAnalysisOptions,
@@ -27,6 +27,9 @@ use fat_query::target_lanes::{
     load_target_lane_manifest, preflight_target_lane_manifest, TargetLaneManifest, TargetLaneRecord,
 };
 use serde::Serialize;
+
+use crate::report::Report;
+use crate::style::Palette;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -112,38 +115,33 @@ pub fn run_leads(
         return Ok(());
     }
 
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Discover Leads"));
-    println!(
-        "{}",
-        palette.kv("target", context.target.display().to_string())
-    );
-    println!("{}", palette.kv("mode", mode.as_str()));
-    if let Some(family_filter) = family_filter {
-        println!("{}", palette.kv("family", family_filter.as_str()));
+    let mut view = Report::new("Discover Leads");
+    view.kv("target", context.target.display().to_string());
+    view.kv("mode", mode.as_str());
+    if let Some(family_filter) = family_filter.as_ref() {
+        view.kv("family", family_filter.as_str());
     }
-    println!(
-        "{}",
-        palette.kv("lead_count", context.leads.len().to_string())
-    );
+    view.kv("lead_count", context.leads.len().to_string());
+    if context.leads.is_empty() {
+        view.empty("No discovery leads for this target and family.");
+        println!("{}", view.finish());
+        return Ok(());
+    }
 
     for lead in context.leads.iter().take(top_k) {
-        println!();
-        println!("{}", palette.kv("lead", &lead.symbol));
-        println!("{}", palette.kv("family", lead.family.as_str()));
-        println!(
-            "{}",
-            palette.kv("confidence", format!("{:.2}", lead.family_confidence))
-        );
-        println!("{}", palette.kv("locality", format!("{:?}", lead.locality)));
+        view.section(&lead.symbol);
+        view.kv("family", lead.family.as_str());
+        view.kv("confidence", format!("{:.2}", lead.family_confidence));
+        view.kv("locality", format!("{:?}", lead.locality));
         if let Some(trigger) = lead.suggested_trigger_recipe.first() {
-            println!("{}", palette.kv("trigger", &trigger.kind));
+            view.kv("trigger", &trigger.kind);
         }
         if let Some(signal) = lead.expected_proof_signal.first() {
-            println!("{}", palette.kv("proof", &signal.kind));
+            view.kv("proof", &signal.kind);
         }
     }
 
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -207,28 +205,54 @@ pub fn run_preflight(manifest_path: &Path, json: bool) -> DynResult<()> {
         return Ok(());
     }
 
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Discover Preflight"));
-    println!(
-        "{}",
-        palette.kv("manifest", manifest_path.display().to_string())
+    let mut view = Report::new("Discover Preflight");
+    let palette = view.palette();
+    view.kv("manifest", manifest_path.display().to_string());
+    view.kv(
+        "ok",
+        if report.ok {
+            palette.good("true")
+        } else {
+            palette.bad("false")
+        },
     );
-    println!("{}", palette.kv("ok", report.ok.to_string()));
-    for lane in report.lanes {
-        println!();
-        println!("{}", palette.kv("lane", lane.lane_id));
-        println!("{}", palette.kv("ok", lane.ok.to_string()));
-        for check in lane.checks {
-            let label = format!("check:{}", check.check_id);
-            println!(
-                "{}",
-                palette.kv(
-                    label.as_str(),
-                    format!("{} ({})", check.passed, check.detail)
-                )
-            );
-        }
+    if report.lanes.is_empty() {
+        view.empty("No lanes were validated.");
+        println!("{}", view.finish());
+        return Ok(());
     }
+    for lane in &report.lanes {
+        view.section(&lane.lane_id);
+        view.kv(
+            "ok",
+            if lane.ok {
+                palette.good("true")
+            } else {
+                palette.bad("false")
+            },
+        );
+        if lane.checks.is_empty() {
+            view.empty("No checks were declared for this lane.");
+            continue;
+        }
+        let rows = lane
+            .checks
+            .iter()
+            .map(|check| {
+                vec![
+                    palette.code(&check.check_id),
+                    if check.passed {
+                        palette.good("true")
+                    } else {
+                        palette.bad("false")
+                    },
+                    check.detail.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Check", "Passed", "Detail"], &rows);
+    }
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -272,26 +296,21 @@ pub fn run_harvest(
         return Ok(());
     }
 
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Discover Harvest"));
-    println!(
-        "{}",
-        palette.kv("manifest", manifest_path.display().to_string())
+    let mut view = Report::new("Discover Harvest");
+    let palette = view.palette();
+    view.kv("manifest", manifest_path.display().to_string());
+    view.kv("lane", &lane.lane_id);
+    view.kv("family", family.as_str());
+    view.kv("target", context.target.display().to_string());
+    view.kv("emitted", palette.good(harvest.emitted.len().to_string()));
+    view.kv(
+        "suppressed",
+        palette.muted(harvest.suppressed.len().to_string()),
     );
-    println!("{}", palette.kv("lane", &lane.lane_id));
-    println!("{}", palette.kv("family", family.as_str()));
-    println!(
-        "{}",
-        palette.kv("target", context.target.display().to_string())
-    );
-    println!(
-        "{}",
-        palette.kv("emitted", harvest.emitted.len().to_string())
-    );
-    println!(
-        "{}",
-        palette.kv("suppressed", harvest.suppressed.len().to_string())
-    );
+    if harvest.emitted.is_empty() {
+        view.empty("No candidate was emitted for this family.");
+    }
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -376,17 +395,43 @@ pub fn run_execute(
         return Ok(());
     }
 
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Discover Run"));
-    println!(
-        "{}",
-        palette.kv("manifest", manifest_path.display().to_string())
-    );
-    println!("{}", palette.kv("lane", &lane.lane_id));
-    println!("{}", palette.kv("family", family.as_str()));
-    println!("{}", palette.kv("plans", plans.len().to_string()));
-    println!("{}", palette.kv("attempts", attempts.len().to_string()));
-    println!("{}", palette.kv("triage", triage.len().to_string()));
+    let mut view = Report::new("Discover Run");
+    let palette = view.palette();
+    view.kv("manifest", manifest_path.display().to_string());
+    view.kv("lane", &lane.lane_id);
+    view.kv("family", family.as_str());
+    view.kv("plans", palette.info(plans.len().to_string()));
+    view.kv("attempts", palette.accent(attempts.len().to_string()));
+    view.kv("triage", palette.warn(triage.len().to_string()));
+    if !attempts.is_empty() {
+        view.section("Attempts");
+        let rows = attempts
+            .iter()
+            .map(|attempt| {
+                vec![
+                    palette.info(&attempt.harness_attempt_id),
+                    outcome_label(attempt.outcome.as_ref(), palette),
+                    palette.muted(&attempt.artifact_root),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Attempt", "Outcome", "Artifact root"], &rows);
+    }
+    if !triage.is_empty() {
+        view.section("Triage");
+        let rows = triage
+            .iter()
+            .map(|record| {
+                vec![
+                    palette.info(&record.triage_id),
+                    outcome_label(record.outcome.as_ref(), palette),
+                    record.summary.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Triage", "Outcome", "Summary"], &rows);
+    }
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -409,13 +454,14 @@ pub fn run_triage(attempt_record: &Path, json: bool) -> DynResult<()> {
         return Ok(());
     }
 
-    let palette = crate::style::Palette::stdout();
-    println!("{}", palette.heading("Discover Triage"));
-    println!("{}", palette.kv("attempt", &attempt.harness_attempt_id));
-    if let Some(outcome) = triage.outcome {
-        println!("{}", palette.kv("outcome", outcome.as_str()));
+    let mut view = Report::new("Discover Triage");
+    let palette = view.palette();
+    view.kv("attempt", &attempt.harness_attempt_id);
+    if let Some(outcome) = triage.outcome.as_ref() {
+        view.kv("outcome", palette.status_word(outcome.as_str()));
     }
-    println!("{}", palette.kv("summary", &triage.summary));
+    view.kv("summary", &triage.summary);
+    println!("{}", view.finish());
     Ok(())
 }
 
@@ -462,6 +508,13 @@ fn analyze_target(
         locality,
         leads,
     })
+}
+
+fn outcome_label(outcome: Option<&DiscoveryOutcomeClass>, palette: Palette) -> String {
+    match outcome {
+        Some(outcome) => palette.status_word(outcome.as_str()),
+        None => palette.muted("<none>"),
+    }
 }
 
 fn parse_family_required(value: &str) -> DynResult<BugFamily> {

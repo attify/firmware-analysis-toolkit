@@ -91,18 +91,20 @@ void replay_buffer_copy(unsigned long len, unsigned long pitch)
     assert!(text_output.status.success(), "{text_output:?}");
     let text_stdout = String::from_utf8_lossy(&text_output.stdout);
     assert!(text_stdout.contains("Discover Leads"), "{text_stdout}");
-    assert!(
-        text_stdout.contains("family: size-stride-arithmetic"),
-        "{text_stdout}"
-    );
-    assert!(
-        text_stdout.contains("trigger: pitch-depth-mismatch"),
-        "{text_stdout}"
-    );
-    assert!(
-        text_stdout.contains("proof: asan-heap-buffer-overflow"),
-        "{text_stdout}"
-    );
+    // The shared report layout pads labels, so collapse whitespace runs on each
+    // line before matching every label/value pair.
+    let normalized = text_stdout
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for pair in [
+        "family: size-stride-arithmetic",
+        "trigger: pitch-depth-mismatch",
+        "proof: asan-heap-buffer-overflow",
+    ] {
+        assert!(normalized.contains(pair), "{pair}: {text_stdout}");
+    }
 }
 
 #[test]

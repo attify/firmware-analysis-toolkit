@@ -1,5 +1,7 @@
 //! Small terminal reports shared by identification and inspection commands.
 //! Presentation only: widths and colors never change which evidence is shown.
+use fat_core::finding::FindingSeverity;
+
 use crate::style::Palette;
 use crate::terminal_table;
 use crate::terminal_text::{display_width, key_value, prefixed};
@@ -7,10 +9,26 @@ use crate::terminal_text::{display_width, key_value, prefixed};
 const DEFAULT_WIDTH: usize = 100;
 const MAX_WIDTH: usize = 120;
 
+/// One structured finding rendered through [`Report::finding`].
+pub struct FindingEntry {
+    pub severity: FindingSeverity,
+    /// Primary location or identifier (for example `init/wifi.sh:10` or `TAINT-001`).
+    pub location: String,
+    /// Rule family, category, or status badge rendered beside the location.
+    pub badge: Option<String>,
+    /// Short title or matched expression.
+    pub summary: String,
+    /// Ordered key/value detail rows indented beneath the finding header.
+    pub details: Vec<(String, String)>,
+    /// Optional code or decompilation blocks indented beneath details.
+    pub blocks: Vec<(String, String)>,
+}
+
 pub struct Report {
     palette: Palette,
     width: usize,
     lines: Vec<String>,
+    at_section_start: bool,
 }
 
 impl Report {
@@ -23,9 +41,11 @@ impl Report {
             palette,
             width: width.clamp(1, MAX_WIDTH),
             lines: Vec::new(),
+            at_section_start: false,
         };
         report.text(palette.heading(title));
         report.lines.push(palette.muted("─".repeat(report.width)));
+        report.at_section_start = true;
         report
     }
 
@@ -45,16 +65,19 @@ impl Report {
         } else {
             self.text(self.palette.heading(title));
         }
+        self.at_section_start = true;
     }
 
     pub fn kv(&mut self, key: &str, value: impl AsRef<str>) {
         self.lines
             .extend(key_value(key, value.as_ref(), self.width, self.palette));
+        self.at_section_start = false;
     }
 
     pub fn text(&mut self, text: impl AsRef<str>) {
         self.lines
             .extend(prefixed("", "", text.as_ref(), self.width, self.palette));
+        self.at_section_start = false;
     }
 
     pub fn table(&mut self, headers: &[&str], rows: &[Vec<String>]) {
@@ -64,6 +87,84 @@ impl Report {
             self.width,
             self.palette,
         ));
+        self.at_section_start = false;
+    }
+
+    /// Append one pre-formatted line verbatim. Callers that already wrapped
+    /// their text (or that must keep a word sequence intact) bypass `text`.
+    pub fn raw_line(&mut self, line: impl Into<String>) {
+        self.lines.push(line.into());
+        self.at_section_start = false;
+    }
+
+    /// Format a severity label (`CRIT`/`HIGH`/`MED`/`LOW`/`INFO`) using the
+    /// report's palette so every command styles severities identically.
+    pub fn severity(&self, severity: FindingSeverity) -> String {
+        let label = match severity {
+            FindingSeverity::Critical => "CRIT",
+            FindingSeverity::High => "HIGH",
+            FindingSeverity::Medium => "MED",
+            FindingSeverity::Low => "LOW",
+            FindingSeverity::Info => "INFO",
+        };
+        match severity {
+            FindingSeverity::Critical | FindingSeverity::High => self.palette.bad(label),
+            FindingSeverity::Medium => self.palette.warn(label),
+            FindingSeverity::Low | FindingSeverity::Info => self.palette.info(label),
+        }
+    }
+
+    /// Render a single structured finding with a styled severity badge,
+    /// location/id, optional category tag, summary, and indented details.
+    pub fn finding(&mut self, entry: &FindingEntry) {
+        if !self.at_section_start {
+            self.blank();
+        }
+        self.at_section_start = false;
+        let sev = self.severity(entry.severity);
+        let loc = self.palette.info(&entry.location);
+        let mut head = format!("{sev}  {loc}");
+        if let Some(badge) = entry.badge.as_deref().filter(|value| !value.is_empty()) {
+            head.push(' ');
+            head.push_str(&self.palette.code(format!("[{badge}]")));
+        }
+        if !entry.summary.is_empty() {
+            head.push(' ');
+            head.push_str(&entry.summary);
+        }
+        self.lines
+            .extend(prefixed("", "  ", &head, self.width, self.palette));
+
+        for (label, value) in &entry.details {
+            let first = format!("  {}: ", self.palette.key(label));
+            self.lines
+                .extend(prefixed(&first, "    ", value, self.width, self.palette));
+        }
+
+        for (label, body) in &entry.blocks {
+            self.lines.extend(prefixed(
+                "  ",
+                "  ",
+                &self.palette.key(format!("{label}:")),
+                self.width,
+                self.palette,
+            ));
+            let rule_width = self.width.saturating_sub(2).clamp(1, 60);
+            self.lines
+                .push(format!("  {}", self.palette.muted("─".repeat(rule_width))));
+            for line in body.lines() {
+                self.lines
+                    .extend(prefixed("    ", "    ", line, self.width, self.palette));
+            }
+            self.lines
+                .push(format!("  {}", self.palette.muted("─".repeat(rule_width))));
+        }
+    }
+
+    /// Render a muted empty-state message when a sweep found nothing.
+    pub fn empty(&mut self, message: impl AsRef<str>) {
+        self.blank();
+        self.text(self.palette.muted(message.as_ref()));
     }
 
     pub fn finish(self) -> String {
@@ -191,6 +292,41 @@ mod tests {
             assert!(output.contains(expected), "{output}");
         }
         assert!(output.lines().all(|line| display_width(line) <= 40));
+    }
+
+    #[test]
+    fn finding_entries_respect_width_and_keep_color_invariant_layout() {
+        for width in [40, 80, 120] {
+            let render = |styled| {
+                let mut report = Report::with_layout("Audit", palette(styled), width);
+                report.section("Findings");
+                report.finding(&FindingEntry {
+                    severity: FindingSeverity::High,
+                    location: "init/wifi.sh:10".into(),
+                    badge: Some("sed-var-injection".into()),
+                    summary: "sed -i \"s/$key=.*/$key=$newvalue/g\" $file".into(),
+                    details: vec![(
+                        "Provenance".into(),
+                        "$2 → $key → sed -i \"s/$key=.*/$key=$newvalue/g\" $file".into(),
+                    )],
+                    blocks: vec![],
+                });
+                report.empty("No additional hits.");
+                report.finish()
+            };
+            let plain_out = render(false);
+            let styled_out = render(true);
+            assert!(!plain_out.contains('\u{1b}'));
+            assert!(styled_out.contains('\u{1b}'));
+            assert_eq!(plain(&styled_out), plain_out);
+            for line in plain_out.lines() {
+                assert!(display_width(line) <= width, "width={width}: {line:?}");
+            }
+            assert!(plain_out.contains("HIGH"));
+            assert!(plain_out.contains("init/wifi.sh:10"));
+            assert!(plain_out.contains("[sed-var-injection]"));
+            assert!(plain_out.contains("Provenance:"));
+        }
     }
 
     #[test]

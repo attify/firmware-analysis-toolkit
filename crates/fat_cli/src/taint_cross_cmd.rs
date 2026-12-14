@@ -700,45 +700,60 @@ fn cross_findings_to_taint_findings(findings: &[CrossBinaryFinding]) -> Vec<Tain
 // ---------------------------------------------------------------------------
 
 fn render_cross_findings(findings: &[CrossBinaryFinding]) {
-    println!(
-        "Cross-binary taint analysis: {} finding(s)\n",
-        findings.len()
-    );
+    let mut view = crate::report::Report::new("Cross-binary taint analysis");
+    let palette = view.palette();
 
-    for f in findings {
-        let sev_tag = if f.severity == "High" { "HIGH" } else { " MED" };
-        println!(
-            "[{}] [{}] [confidence:{}] {}",
-            sev_tag,
-            f.id,
-            f.confidence.as_str(),
-            f.title
-        );
-        println!(
-            "  Write: {} in {} [{}] ({})",
-            f.write_obs.function,
-            f.write_obs.binary,
-            grade_label(f.write_obs.grade),
-            f.write_obs.provenance.detail,
-        );
-        println!(
-            "  Read→sink: {} → {} in {} [{}] ({})",
-            f.read_obs.function,
-            f.read_obs.sink.as_deref().unwrap_or("?"),
-            f.read_obs.binary,
-            grade_label(f.read_obs.grade),
-            f.read_obs.provenance.detail,
-        );
-        if let Some(key) = &f.shared_key {
-            println!("  Shared state: {} key \"{}\"", f.shared_family, key);
+    view.kv("Findings", findings.len().to_string());
+    view.section("Findings");
+
+    for finding in findings {
+        let severity = if finding.severity.eq_ignore_ascii_case("high") {
+            FindingSeverity::High
         } else {
-            println!(
-                "  Shared state: {} (key unknown — manual verification needed)",
-                f.shared_family
-            );
-        }
-        println!();
+            FindingSeverity::Medium
+        };
+        let shared_state = match &finding.shared_key {
+            Some(key) => format!("{} key \"{key}\"", finding.shared_family),
+            None => format!(
+                "{} {}",
+                finding.shared_family,
+                palette.muted("(key unknown — manual verification needed)")
+            ),
+        };
+        view.finding(&crate::report::FindingEntry {
+            severity,
+            location: finding.id.clone(),
+            badge: Some(format!("confidence:{}", finding.confidence.as_str())),
+            summary: finding.title.clone(),
+            details: vec![
+                (
+                    "Write".into(),
+                    format!(
+                        "{} in {} {} ({})",
+                        finding.write_obs.function,
+                        palette.info(&finding.write_obs.binary),
+                        palette.code(format!("[{}]", grade_label(finding.write_obs.grade))),
+                        finding.write_obs.provenance.detail
+                    ),
+                ),
+                (
+                    "Read→sink".into(),
+                    format!(
+                        "{} → {} in {} {} ({})",
+                        finding.read_obs.function,
+                        finding.read_obs.sink.as_deref().unwrap_or("?"),
+                        palette.info(&finding.read_obs.binary),
+                        palette.code(format!("[{}]", grade_label(finding.read_obs.grade))),
+                        finding.read_obs.provenance.detail
+                    ),
+                ),
+                ("Shared state".into(), shared_state),
+            ],
+            blocks: Vec::new(),
+        });
     }
+
+    println!("{}", view.finish());
 }
 
 fn grade_label(grade: EvidenceGrade) -> &'static str {

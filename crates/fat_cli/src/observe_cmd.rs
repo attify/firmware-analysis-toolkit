@@ -7,6 +7,7 @@ use crate::debug_cmd::{
     build_network_snapshot, build_process_snapshot, build_service_snapshot, load_context,
     load_latest_readiness_report, readiness_state_for_network_entry, write_runtime_json_artifact,
 };
+use crate::report::Report;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -31,7 +32,7 @@ pub fn run_ps(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynRe
     if json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
     } else {
-        print!("{}", render_process_snapshot(&snapshot));
+        println!("{}", render_process_snapshot(&snapshot));
     }
     Ok(())
 }
@@ -57,24 +58,35 @@ pub fn run_services(project_dir: &Path, session_id: Option<&str>, json: bool) ->
     if json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
     } else {
-        print!("{}", render_service_snapshot(&snapshot));
+        println!("{}", render_service_snapshot(&snapshot));
     }
     Ok(())
 }
 
 fn render_process_snapshot(snapshot: &fat_core::debug::ObservedProcessSnapshot) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", snapshot.session_id));
-    output.push_str(&format!("run: {}\n", snapshot.run_id));
-    output.push_str(&format!("backend: {}\n", snapshot.backend_id));
-    output.push_str(&format!("process count: {}\n", snapshot.processes.len()));
-    for process in &snapshot.processes {
-        output.push_str(&format!(
-            "process {} [{}]: {}\n",
-            process.pid, process.source_kind, process.command
-        ));
+    let mut view = Report::new("Observed processes");
+    view.kv("session", &snapshot.session_id);
+    view.kv("run", &snapshot.run_id);
+    view.kv("backend", &snapshot.backend_id);
+    view.kv("process count", snapshot.processes.len().to_string());
+    if snapshot.processes.is_empty() {
+        view.empty("No processes were observed.");
+    } else {
+        view.section("Processes");
+        let rows = snapshot
+            .processes
+            .iter()
+            .map(|process| {
+                vec![
+                    process.pid.to_string(),
+                    process.source_kind.clone(),
+                    process.command.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["PID", "Source", "Command"], &rows);
     }
-    output
+    view.finish()
 }
 
 pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
@@ -113,63 +125,72 @@ pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynR
         println!("{contents}");
     } else {
         println!("{}", crate::debug_cmd::session_context(&context.view.run));
-        print!("{}", render_network_snapshot(&snapshot));
+        println!("{}", render_network_snapshot(&snapshot));
     }
     Ok(())
 }
 
 fn render_service_snapshot(snapshot: &fat_core::debug::ObservedServiceSnapshot) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", snapshot.session_id));
-    output.push_str(&format!("run: {}\n", snapshot.run_id));
-    output.push_str(&format!("backend: {}\n", snapshot.backend_id));
-    output.push_str(&format!("service count: {}\n", snapshot.services.len()));
-    for service in &snapshot.services {
-        match &service.endpoint {
-            Some(endpoint) => output.push_str(&format!(
-                "service {} {} [{}]\n",
-                service.name, endpoint, service.source_kind
-            )),
-            None => output.push_str(&format!(
-                "service {} [{}]\n",
-                service.name, service.source_kind
-            )),
-        }
+    let mut view = Report::new("Observed services");
+    let palette = view.palette();
+    view.kv("session", &snapshot.session_id);
+    view.kv("run", &snapshot.run_id);
+    view.kv("backend", &snapshot.backend_id);
+    view.kv("service count", snapshot.services.len().to_string());
+    if snapshot.services.is_empty() {
+        view.empty("No services were observed.");
+    } else {
+        view.section("Services");
+        let rows = snapshot
+            .services
+            .iter()
+            .map(|service| {
+                vec![
+                    palette.info(&service.name),
+                    service
+                        .endpoint
+                        .clone()
+                        .unwrap_or_else(|| palette.muted("—")),
+                    service.source_kind.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Service", "Endpoint", "Source"], &rows);
     }
-    output
+    view.finish()
 }
 
 fn render_network_snapshot(snapshot: &fat_core::debug::ObservedNetworkSnapshot) -> String {
-    let width = crate::report::terminal_width();
-    let mut output = format!(
-        "backend: {}\nnetwork endpoint count: {}\n",
-        snapshot.backend_id,
-        snapshot.endpoints.len()
+    let mut view = Report::new("Observed network endpoints");
+    view.kv("backend", &snapshot.backend_id);
+    view.kv(
+        "network endpoint count",
+        snapshot.endpoints.len().to_string(),
     );
-    for endpoint in &snapshot.endpoints {
-        let address = endpoint
-            .uri
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port));
-        let state = endpoint
-            .recorded_state
-            .map(|s| format!(" recorded-state={}", s.as_str()))
-            .unwrap_or_default();
-        let row = format!(
-            "network {} [{}]{state}: {address}",
-            endpoint.name,
-            endpoint.surface_kind.as_str()
-        );
-        for (index, line) in crate::terminal_text::wrap(&row, width, false)
-            .iter()
-            .enumerate()
-        {
-            if index > 0 && crate::terminal_text::display_width(line) + 2 <= width {
-                output.push_str("  ");
-            }
-            output.push_str(line.trim_end());
-            output.push('\n');
-        }
+    if snapshot.endpoints.is_empty() {
+        view.empty("No network endpoints were observed.");
+        return view.finish();
     }
-    output
+    view.section("Endpoints");
+    view.text("Recorded readiness from the run's readiness report · not a live listener check.");
+    for endpoint in &snapshot.endpoints {
+        view.text(network_endpoint_row(endpoint));
+    }
+    view.finish()
+}
+
+fn network_endpoint_row(endpoint: &fat_core::debug::ObservedNetworkEntry) -> String {
+    let address = endpoint
+        .uri
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port));
+    let state = endpoint
+        .recorded_state
+        .map(|state| format!(" recorded-state={}", state.as_str()))
+        .unwrap_or_default();
+    format!(
+        "network {} [{}]{state}: {address}",
+        endpoint.name,
+        endpoint.surface_kind.as_str()
+    )
 }

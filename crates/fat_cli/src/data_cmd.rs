@@ -11,6 +11,8 @@ use fat_core::zip_preflight::{preflight_zip_file, ZipPreflightLimits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::report::Report;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 const MAX_DATA_ARCHIVE_ENTRIES: usize = 1_024;
@@ -152,31 +154,32 @@ fn status(explicit_root: Option<PathBuf>, json: bool) -> DynResult<()> {
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else if result.status == "ready" {
-        println!(
-            "FAT data: {} ({})\nRoot: {}\nOrigin: {}",
-            result.status,
-            result.data_version.as_deref().unwrap_or("unknown version"),
-            result.data_root,
-            result.origin.as_deref().unwrap_or("unknown")
-        );
-    } else if result.status == "broken" {
-        let version = result
-            .data_version
-            .as_deref()
-            .map(|version| format!(" ({version})"))
-            .unwrap_or_default();
-        println!(
-            "FAT data: broken{version}\nRoot: {}\nOrigin: {}",
-            result.data_root,
-            result.origin.as_deref().unwrap_or("unknown")
-        );
     } else {
-        println!(
-            "FAT data: not installed\nRoot: {}\nOrigin: {}\nRun `fat data install --release`, or `fat data install --archive <path>` for a local bundle.",
-            result.data_root,
-            result.origin.as_deref().unwrap_or("unknown")
-        );
+        let mut view = if result.status == "ready" {
+            Report::new(&format!(
+                "FAT data: {} ({})",
+                result.status,
+                result.data_version.as_deref().unwrap_or("unknown version")
+            ))
+        } else {
+            let version = result
+                .data_version
+                .as_deref()
+                .map(|version| format!(" ({version})"))
+                .unwrap_or_default();
+            let title = if result.status == "broken" {
+                format!("FAT data: broken{version}")
+            } else {
+                "FAT data: not installed".to_string()
+            };
+            Report::new(&title)
+        };
+        view.kv("Root", &result.data_root);
+        view.kv("Origin", result.origin.as_deref().unwrap_or("unknown"));
+        if result.status == "missing" {
+            view.text("Run `fat data install --release`, or `fat data install --archive <path>` for a local bundle.");
+        }
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -319,10 +322,13 @@ fn install(archive: &Path, root: &Path, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        println!(
-            "Installed FAT data {} ({} verified files) at {}",
-            result.data_version, result.verified_files, result.data_root
-        );
+        let mut view = Report::new("FAT data install");
+        let palette = view.palette();
+        view.kv("status", palette.good("installed"));
+        view.kv("version", &result.data_version);
+        view.kv("verified files", result.verified_files.to_string());
+        view.kv("root", &result.data_root);
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -466,10 +472,13 @@ fn verify(explicit_root: Option<PathBuf>, json: bool) -> DynResult<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        println!(
-            "Verified FAT data {} ({} files)",
-            result.data_version, result.verified_files
-        );
+        let mut view = Report::new("FAT data verify");
+        let palette = view.palette();
+        view.kv("status", palette.good("verified"));
+        view.kv("version", &result.data_version);
+        view.kv("verified files", result.verified_files.to_string());
+        view.kv("root", &result.data_root);
+        println!("{}", view.finish());
     }
     Ok(())
 }
@@ -495,13 +504,19 @@ fn list(root: &Path, json: bool) -> DynResult<()> {
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else if result.versions.is_empty() {
-        println!("No FAT data versions are installed at {}", result.data_root);
     } else {
-        println!("Installed FAT data versions:");
-        for version in &result.versions {
-            println!("  {version}");
+        let mut view = Report::new("FAT data versions");
+        view.kv("root", &result.data_root);
+        if result.versions.is_empty() {
+            view.empty("No FAT data versions are installed.");
+        } else {
+            view.section("Installed versions");
+            let palette = view.palette();
+            for version in &result.versions {
+                view.text(format!("{} {version}", palette.bullet("-")));
+            }
         }
+        println!("{}", view.finish());
     }
     Ok(())
 }

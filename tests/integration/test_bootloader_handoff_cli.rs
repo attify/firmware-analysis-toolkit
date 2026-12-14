@@ -112,6 +112,7 @@ fn bootloader_handoff_text_is_compact_operator_output() {
     write_handoff_decompile(&decompile);
 
     let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "120")
         .args([
             "bootloader",
             "handoff",
@@ -132,9 +133,10 @@ fn bootloader_handoff_text_is_compact_operator_output() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("bootloader handoff"));
+    assert!(stdout.contains("Bootloader handoff"));
     assert!(stdout.contains("candidate_mips_pic_0x00000f24"));
-    assert!(stdout.contains("code_hit"));
+    assert!(stdout.contains("Signals"));
+    assert!(stdout.contains("code_hit 0x000012e8"));
     assert!(stdout.contains("bswap32"));
     assert!(stdout.contains("indirect"));
     assert!(!stdout.contains("Integrity vocabulary"));

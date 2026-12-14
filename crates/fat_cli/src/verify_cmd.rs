@@ -1,6 +1,9 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::report::Report;
+use crate::style::Palette;
+
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
 pub fn run(fixture: Option<&Path>, json: bool) -> DynResult<()> {
@@ -27,19 +30,40 @@ pub fn run(fixture: Option<&Path>, json: bool) -> DynResult<()> {
         .map_err(|e| format!("verify failed: {e}"))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        let palette = crate::style::Palette::stdout();
-        println!("{}", palette.kv("adapter", palette.muted(&adapter_note)));
-        println!(
-            "{}",
-            palette.kv("finding", palette.accent(&result.finding_id))
-        );
-        let verdict = if result.verdict.eq_ignore_ascii_case("confirmed") {
-            palette.good(&result.verdict)
-        } else {
-            palette.warn(&result.verdict)
-        };
-        println!("{}", palette.kv("verdict", verdict));
+        return Ok(());
     }
+
+    let mut view = Report::new("Verification");
+    let palette = view.palette();
+    view.kv("adapter", palette.muted(&adapter_note));
+    view.kv("finding", palette.accent(&result.finding_id));
+    view.kv("verdict", verdict_style(&palette, &result.verdict));
+    view.kv("observed_sink", &result.observed_sink);
+    if !result.evidence.is_empty() {
+        view.section("Evidence");
+        let rows = result
+            .evidence
+            .iter()
+            .enumerate()
+            .map(|(index, evidence)| {
+                vec![
+                    palette.muted((index + 1).to_string()),
+                    palette.info(evidence),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Step", "Evidence"], &rows);
+    }
+    println!("{}", view.finish());
     Ok(())
+}
+
+/// Color a runtime verdict: confirmation is good news, rejection is bad news,
+/// and anything inconclusive (for example `inconclusive`) stays a warning.
+fn verdict_style(palette: &Palette, verdict: &str) -> String {
+    match verdict.to_ascii_lowercase().as_str() {
+        "confirmed" => palette.good(verdict),
+        "rejected" | "failed" | "false" => palette.bad(verdict),
+        _ => palette.warn(verdict),
+    }
 }

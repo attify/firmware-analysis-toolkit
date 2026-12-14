@@ -46,7 +46,12 @@ fn fat_identify_launcher_runs_on_the_fat_binary() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for needle in ["Launcher Identification", "Assessment", "Evidence"] {
+    for needle in [
+        "Launcher identification",
+        "Assessment",
+        "Verdict",
+        "Evidence",
+    ] {
         assert!(
             stdout.contains(needle),
             "expected output to contain {needle}, got:\n{stdout}"

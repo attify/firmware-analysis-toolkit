@@ -169,10 +169,13 @@ fn data_status_resolves_and_verifies_executable_relative_share_data() {
         .output()
         .expect("installed fat runs");
     assert!(human.status.success(), "{human:?}");
+    let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(
-        String::from_utf8_lossy(&human.stdout).contains("Origin: executable-relative"),
-        "{}",
-        String::from_utf8_lossy(&human.stdout)
+        stdout
+            .lines()
+            .any(|line| line.starts_with("Origin:")
+                && line.trim_end().ends_with("executable-relative")),
+        "{stdout}"
     );
 
     let verify = Command::new(&installed_fat)
@@ -475,7 +478,12 @@ fn data_status_reports_malformed_authoritative_active_record_as_broken() {
     assert!(human.status.success(), "{human:?}");
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("FAT data: broken"), "{stdout}");
-    assert!(stdout.contains("Origin: environment"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("Origin:") && line.trim_end().ends_with("environment")),
+        "{stdout}"
+    );
     assert!(!stdout.contains("not installed"), "{stdout}");
 
     let verify = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -521,7 +529,12 @@ fn data_status_reports_malformed_direct_manifest_as_broken() {
     assert!(human.status.success(), "{human:?}");
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("FAT data: broken"), "{stdout}");
-    assert!(stdout.contains("Origin: explicit"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("Origin:") && line.trim_end().ends_with("explicit")),
+        "{stdout}"
+    );
     assert!(!stdout.contains("not installed"), "{stdout}");
 
     let verify = run(&[

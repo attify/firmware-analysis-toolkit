@@ -1,4 +1,5 @@
 use crate::debug_cmd;
+use crate::report::Report;
 use crate::runtime_augment::{self, RuntimeAugmentationReport, RuntimeDecision};
 use crate::trace_ingest_cmd;
 use fat_query::ir::{EdgeKind, EdgeRecord, NodeKind, NodeRecord, Provenance};
@@ -70,7 +71,7 @@ pub(crate) fn run_plan(
     if json {
         println!("{contents}");
     } else {
-        print!("{}", render_probe_plan(&plan));
+        println!("{}", render_probe_plan(&plan));
     }
     Ok(())
 }
@@ -89,7 +90,7 @@ pub(crate) fn run_ingest_runner(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", render_runner_ingest_report(&report));
+        println!("{}", render_runner_ingest_report(&report));
     }
     Ok(())
 }
@@ -104,7 +105,7 @@ pub(crate) fn run_enrich_svd(svd_path: &Path, output: Option<&Path>, json: bool)
     if json {
         println!("{rendered_json}");
     } else {
-        print!("{}", render_svd_enrichment(&enrichment));
+        println!("{}", render_svd_enrichment(&enrichment));
     }
     Ok(())
 }
@@ -161,9 +162,11 @@ pub(crate) fn run_probe(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("marker: {}", report.marker);
-        println!("injection: {}", report.injection_command);
-        println!("trace wait: {}", report.trace_wait);
+        let mut view = Report::new("Probe run");
+        view.kv("marker", &report.marker);
+        view.kv("injection", &report.injection_command);
+        view.kv("trace wait", &report.trace_wait);
+        println!("{}", view.finish());
         print!(
             "{}",
             runtime_augment::render_runtime_augmentation_summary(&report.evaluation)
@@ -523,27 +526,32 @@ fn build_probe_plan(request: ProbePlanRequest<'_>) -> Result<ProbePlan, String> 
 }
 
 fn render_probe_plan(plan: &ProbePlan) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("probe plan: {}\n", plan.target_class));
+    let mut view = Report::new(&format!("Probe plan · {}", plan.target_class));
     if let Some(architecture) = &plan.architecture {
-        output.push_str(&format!("architecture: {architecture}\n"));
+        view.kv("architecture", architecture);
     }
     if !plan.runner_requirements.is_empty() {
-        output.push_str("runner requirements:\n");
+        view.section("Runner requirements");
         for requirement in &plan.runner_requirements {
-            output.push_str(&format!("  - {requirement}\n"));
+            view.text(format!("  - {requirement}"));
         }
     }
     if !plan.probes.is_empty() {
-        output.push_str("probes:\n");
-        for probe in &plan.probes {
-            output.push_str(&format!(
-                "  - {} -> {} ({})\n",
-                probe.intent, probe.target, probe.oracle
-            ));
-        }
+        view.section("Probes");
+        let rows = plan
+            .probes
+            .iter()
+            .map(|probe| {
+                vec![
+                    probe.intent.clone(),
+                    probe.target.clone(),
+                    probe.oracle.clone(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["Intent", "Target", "Oracle"], &rows);
     }
-    output
+    view.finish()
 }
 
 fn ingest_runner_jsonl(content: &str) -> RunnerIngestReport {
@@ -583,13 +591,13 @@ fn ingest_runner_jsonl(content: &str) -> RunnerIngestReport {
 }
 
 fn render_runner_ingest_report(report: &RunnerIngestReport) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("runner events: {}\n", report.event_count));
-    output.push_str(&format!("parse errors: {}\n", report.parse_error_count));
+    let mut view = Report::new("Runner trace ingest");
+    view.kv("runner events", report.event_count.to_string());
+    view.kv("parse errors", report.parse_error_count.to_string());
     if let Some(path) = &report.source_path {
-        output.push_str(&format!("source: {path}\n"));
+        view.kv("source", path);
     }
-    output
+    view.finish()
 }
 
 fn write_runner_evidence_snapshot(
@@ -712,13 +720,11 @@ fn render_svd_enrichment(enrichment: &SvdEnrichment) -> String {
         .iter()
         .map(|peripheral| peripheral.registers.len())
         .sum();
-    format!(
-        "svd enrichment: {}\nperipherals: {}\nregisters: {}\nsource: {}\n",
-        enrichment.device,
-        enrichment.peripherals.len(),
-        register_count,
-        enrichment.source_path
-    )
+    let mut view = Report::new(&format!("SVD enrichment · {}", enrichment.device));
+    view.kv("peripherals", enrichment.peripherals.len().to_string());
+    view.kv("registers", register_count.to_string());
+    view.kv("source", &enrichment.source_path);
+    view.finish()
 }
 
 fn extract_tag(content: &str, tag: &str) -> Option<String> {
