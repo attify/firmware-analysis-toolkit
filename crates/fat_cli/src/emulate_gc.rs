@@ -18,8 +18,6 @@ pub struct GcReport {
 
 #[derive(Debug)]
 pub struct GcStopEntry {
-    pub session_id: String,
-    pub run_id: String,
     pub backend: String,
     pub outcome: String,
 }
@@ -63,8 +61,6 @@ pub fn run_gc(project_dir: &Path, store: &RuntimeStore) -> DynResult<()> {
                             .map(|()| "stopped".to_string())
                             .unwrap_or_else(|err| format!("stop-failed: {err}"));
                     report.stopped_sessions.push(GcStopEntry {
-                        session_id: session.session_id.clone(),
-                        run_id: run.run_id.clone(),
                         backend: run.backend_driver.clone(),
                         outcome,
                     });
@@ -111,10 +107,7 @@ pub fn run_gc(project_dir: &Path, store: &RuntimeStore) -> DynResult<()> {
         println!("gc: nothing to clean up");
     } else {
         for entry in &report.stopped_sessions {
-            println!(
-                "gc: {}  {} ({} / {})",
-                entry.outcome, entry.session_id, entry.backend, entry.run_id
-            );
+            println!("gc: {} ({})", entry.outcome, entry.backend);
         }
         for run_id in &report.marked_stale {
             println!("gc: marked stale  {}", run_id);

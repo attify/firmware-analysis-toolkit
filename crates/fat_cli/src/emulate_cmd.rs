@@ -6338,12 +6338,7 @@ fn stop_native_system_session(
         view.run.status,
         RunStatus::Launching | RunStatus::Running | RunStatus::DegradedRunning
     ) {
-        let pid = supervisor_pid.ok_or_else(|| {
-            format!(
-                "cannot verify native stop for session {}: no process ID was recorded",
-                view.session.session_id
-            )
-        })?;
+        let pid = supervisor_pid.ok_or("cannot verify native stop: no process ID was recorded")?;
         let identity = view.run.supervisor_identity.as_deref().ok_or_else(|| {
             format!("cannot verify ownership of native process {pid}: missing launch identity. No signal sent")
         })?;
@@ -6368,10 +6363,7 @@ fn stop_native_system_session(
     let removed_sockets = cleanup_native_system_sockets(&view)?;
     if stopped.is_none() && removed_sockets.is_empty() {
         // A repeated stop should preserve the original termination evidence.
-        println!(
-            "session: {}\nstop: no active native process recorded",
-            view.session.session_id
-        );
+        println!("stop: no active native process recorded");
         return Ok(());
     }
     let project_record = load_project(&ProjectDb::open(project_dir)?, project_dir)?;
@@ -6393,17 +6385,10 @@ fn stop_native_system_session(
         }))?,
     )?;
     if let Some(pid) = stopped {
-        let stopped_view = complete_supervised_session_stop(project_dir, store, view)?;
-        println!(
-            "session: {}\nrun: {}\nstatus: completed\nstop: verified\nprocess: {pid} exited",
-            stopped_view.session.session_id, stopped_view.run.run_id
-        );
+        complete_supervised_session_stop(project_dir, store, view)?;
+        println!("status: completed\nstop: verified\nprocess: {pid} exited");
     } else {
-        println!(
-            "session: {}\nstop: cleaned up {} native sockets",
-            view.session.session_id,
-            removed_sockets.len()
-        );
+        println!("stop: cleaned up {} native sockets", removed_sockets.len());
     }
     Ok(())
 }

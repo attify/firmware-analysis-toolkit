@@ -1801,6 +1801,14 @@ fn explicit_qemu_direct_system_first_overrides_launchable_service_selection() {
     );
 }
 
+fn assert_stop_omits_ids(output: &std::process::Output, session_id: &str, run_id: &str) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(session_id));
+        assert!(!text.contains(run_id));
+    }
+}
+
 #[test]
 fn native_host_system_runner_stop_reaps_qemu_process() {
     let projects_dir = tempdir().expect("projects dir");
@@ -1905,10 +1913,8 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
         panic!("unqualified stop left the dummy running: {stop_output:?}");
     }
     assert!(stop_output.status.success(), "{stop_output:?}");
-    assert!(
-        stdout.contains(&format!("session: {session_id}")),
-        "{stdout}"
-    );
+    assert_stop_omits_ids(&stop_output, session_id, run_id);
+    assert!(stdout.contains("stop: verified"), "{stdout}");
     assert!(
         stdout.contains(&format!("process: {supervisor_pid} exited")),
         "{stdout}"
@@ -1964,6 +1970,8 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
     );
     unrelated.kill().expect("terminate unrelated process");
     unrelated.wait().expect("reap unrelated process");
+    assert_stop_omits_ids(&second_stop, session_id, run_id);
+    assert!(String::from_utf8_lossy(&second_stop.stdout).contains("no active native process"));
 }
 
 #[test]
@@ -2112,6 +2120,13 @@ fn native_host_system_runner_status_refreshes_after_qemu_exit() {
         .expect("stale native stop runs");
     assert!(stop_output.status.success(), "{stop_output:?}");
     assert!(owned_socket_paths.iter().all(|path| !path.exists()));
+    assert_stop_omits_ids(&stop_output, session_id, run_id);
+    assert!(
+        String::from_utf8_lossy(&stop_output.stdout).contains(&format!(
+            "cleaned up {} native sockets",
+            owned_socket_paths.len()
+        ))
+    );
     assert_eq!(
         store
             .read_run(session_id, run_id)

@@ -278,6 +278,11 @@ fn stop_refuses_ambiguous_missing_and_stale_process_identities() {
         (no_pid, "no process ID was recorded"),
     ] {
         assert!(!result.status.success(), "{result:?}");
+        for stream in [&result.stdout, &result.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains("sess-reused"));
+            assert!(!text.contains("sess-legacy"));
+        }
         assert!(
             String::from_utf8_lossy(&result.stderr).contains(reason),
             "{result:?}"
@@ -321,7 +326,16 @@ fn gc_stops_an_idle_session_through_the_real_stop_path() {
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(stdout.contains("gc: stopped"), "got:\n{stdout}");
-    assert!(stdout.contains("sess-idle"), "got:\n{stdout}");
+    assert!(stdout.contains("qemu-direct"), "got:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("process: {pid} exited")),
+        "{stdout}"
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("sess-idle"));
+        assert!(!text.contains("run-idle"));
+    }
     assert!(
         !stdout.contains("does not support gc stop"),
         "every backend the CLI can stop should be sweepable, got:\n{stdout}"
