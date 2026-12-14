@@ -2686,6 +2686,25 @@ exit 0
         .expect("backends")
         .is_empty());
 
+    // Boot discovery reads the same legacy manifest independently. The unit
+    // must not turn an empty kernel list into a hybrid boot recommendation.
+    let plain = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .arg("preflight")
+        .arg(&project_dir)
+        .env("PATH", &path)
+        .env("FAT_COLOR", "never")
+        .output()
+        .expect("fat preflight runs");
+    assert!(plain.status.success(), "{plain:?}");
+    let stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        stdout.contains("boot mode support: inspect-only"),
+        "{stdout}"
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path_to_manifest).unwrap()).unwrap();
+    assert_eq!(persisted, old);
+
     // Default output is unchanged by the flag existing.
     let text = Command::new(env!("CARGO_BIN_EXE_fat"))
         .args(["analyze", project_dir.to_str().expect("project dir")])

@@ -23,7 +23,7 @@ use fat_extract::extractors::{
     ExtractionOutcome, ExtractionRequest, Extractor, ExtractorRegistry, ExtractorSelection,
     StrategyContext, Sufficiency,
 };
-use fat_extract::manifest::{EngineReport, EngineStatus, ExtractionManifest};
+use fat_extract::manifest::{is_systemd_unit, EngineReport, EngineStatus, ExtractionManifest};
 use fat_extract::rootfs::{find_all_trees, find_rootfs};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -5166,7 +5166,7 @@ fn analyze_json(
             "binaries": binaries,
             "elf_architectures": inventory.counts,
             "unreadable_entries": inventory.unreadable,
-            "configured_init": inventory.init,
+            "configured_init": inventory.init.as_deref().map(|path| path.display().to_string()),
             "findings": findings,
         }),
     )
@@ -5733,11 +5733,7 @@ fn project_signals_path(project_dir: &Path) -> PathBuf {
 
 fn load_manifest(project_dir: &Path) -> DynResult<ExtractionManifest> {
     let bytes = fs::read(extraction_manifest_path(project_dir))?;
-    let mut manifest: ExtractionManifest = serde_json::from_slice(&bytes)?;
-    // Old manifests included systemd unit names containing "kernel". Keep
-    // the original on disk and preserve explicitly supplied custom images.
-    manifest.kernel_paths.retain(|path| !is_systemd_unit(path));
-    Ok(manifest)
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn load_bootloader_snapshot(project_dir: &Path) -> DynResult<BootloaderSnapshot> {
@@ -5814,25 +5810,6 @@ fn recover_rootfs_if_needed(
 
     fs::write(log_path, log)?;
     Ok(manifest)
-}
-
-fn is_systemd_unit(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|s| s.to_str()),
-        Some(
-            "mount"
-                | "socket"
-                | "service"
-                | "target"
-                | "timer"
-                | "path"
-                | "automount"
-                | "slice"
-                | "device"
-                | "swap"
-                | "scope"
-        )
-    )
 }
 
 fn kernel_candidates(root: &Path) -> Vec<PathBuf> {
@@ -7010,6 +6987,21 @@ mod tests {
     };
     use std::path::Path;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn analyze_json_displays_non_utf8_init_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let project = super::Project::new("demo".into(), "demo.bin".into());
+        let inventory = super::rootfs_inventory::Inventory {
+            init: Some(OsStr::from_bytes(b"/sbin/init-\xff").into()),
+            ..Default::default()
+        };
+        let report = super::analyze_json(&project, Path::new("."), &[], &inventory, 0);
+        assert_eq!(report["configured_init"], "/sbin/init-\u{fffd}");
+    }
 
     #[test]
     fn stale_or_missing_evidence_never_labels_edited_signals_measured() {

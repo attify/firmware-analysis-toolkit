@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,7 @@ pub struct ExtractionManifest {
     #[serde(default)]
     pub recovery_status: Option<String>,
     pub rootfs_path: Option<PathBuf>,
+    #[serde(deserialize_with = "read_kernel_paths")]
     pub kernel_paths: Vec<PathBuf>,
     pub file_count: usize,
     #[serde(default)]
@@ -89,4 +90,35 @@ pub struct ExtractionManifest {
     /// considered.
     #[serde(default)]
     pub engine_reports: Vec<EngineReport>,
+}
+
+// Older manifests matched any filename containing "kernel". Apply the
+// exclusion when reading so all consumers see the same candidates without
+// rewriting the saved artifact or dropping custom image names.
+fn read_kernel_paths<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<PathBuf>, D::Error> {
+    let mut paths = Vec::<PathBuf>::deserialize(deserializer)?;
+    paths.retain(|path| !is_systemd_unit(path));
+    Ok(paths)
+}
+
+/// Systemd units can refer to the kernel in their names.
+pub fn is_systemd_unit(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some(
+            "mount"
+                | "socket"
+                | "service"
+                | "target"
+                | "timer"
+                | "path"
+                | "automount"
+                | "slice"
+                | "device"
+                | "swap"
+                | "scope"
+        )
+    )
 }

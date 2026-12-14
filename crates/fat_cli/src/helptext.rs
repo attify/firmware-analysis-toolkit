@@ -2054,7 +2054,7 @@ Examples:
 
 Tips:
   - Run analyze after extraction finishes and before evaluating emulator backends.
-  - analysis/signals.txt stays a bare signal list; provenance rides in the summary.
+  - analysis/signals.txt lists signals. analysis/signals.json records their sources.
   - The resulting analysis artifacts drive backend ranking and expose runtime selection facts.
 "#;
 

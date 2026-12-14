@@ -254,3 +254,16 @@ fn a_directory_name_and_readme_do_not_prove_rootfs_recovery() {
         "filesystem"
     );
 }
+
+#[test]
+fn legacy_kernel_list_excludes_units_and_preserves_custom_images() {
+    let manifest: ExtractionManifest = serde_json::from_value(serde_json::json!({
+        "rootfs_path": null,
+        "kernel_paths": ["systemd-udevd-kernel.socket", "vendor-kernel.raw", "sys-kernel-config.mount"],
+        "file_count": 3
+    })).unwrap();
+    assert_eq!(
+        manifest.kernel_paths,
+        vec![PathBuf::from("vendor-kernel.raw")]
+    );
+}
