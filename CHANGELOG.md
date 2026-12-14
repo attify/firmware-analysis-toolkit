@@ -53,6 +53,8 @@
   accepted node. A run does not establish a partition boundary.
 - `identify` keeps compression members that cross filesystem boundaries visible.
   Use `--details` to see nested members and headers whose spans are unresolved.
+- `emulate --stop` selects a single active run, verifies native process
+  ownership before signaling, and reports exit separately from saved endpoints.
 
 ## [2.1.0]
 

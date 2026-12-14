@@ -1541,14 +1541,38 @@ pub(crate) fn stop_session(
     store: &RuntimeStore,
     session_id: Option<&str>,
 ) -> DynResult<()> {
-    let Some(view) = load_runtime_view_with_refresh(project_dir, store, session_id)? else {
-        return Err("no session records available to stop".into());
+    // A later completed or failed attempt can obscure a still-running
+    // session. Never guess between live candidates on a destructive action.
+    let selected = if session_id.is_none() {
+        let mut runs = crate::emulate_list::collect_live_runs(store)?
+            .into_iter()
+            .filter(|entry| entry.state != crate::emulate_list::ProcessState::Stale);
+        let first = runs.next();
+        if runs.next().is_some() {
+            return Err(
+                "multiple active runs. Use fat emulate list and specify --session-id".into(),
+            );
+        }
+        first
+    } else {
+        None
     };
+    let session_id =
+        session_id.or_else(|| selected.as_ref().map(|s| s.session.session_id.as_str()));
+    let Some(view) = load_runtime_view(store, session_id)? else {
+        return Err("no matching session records available to stop".into());
+    };
+    if selected.is_some_and(|entry| entry.run.run_id != view.run.run_id) {
+        return Err(
+            "selected session no longer points to the active run. No process was stopped".into(),
+        );
+    }
     if view.run.substrate_kind == fat_core::runs::SubstrateKind::NativeHost
         && view.run.backend_driver == "qemu-direct"
     {
         return stop_native_system_session(project_dir, store, view);
     }
+    let view = refresh_runtime_view(project_dir, store, view)?;
     if matches!(
         view.run.status,
         fat_core::runs::RunStatus::Completed | fat_core::runs::RunStatus::DegradedCompleted
@@ -1637,18 +1661,26 @@ pub fn load_runtime_view_with_refresh(
         return Ok(None);
     };
 
+    refresh_runtime_view(project_dir, store, view).map(Some)
+}
+
+fn refresh_runtime_view(
+    project_dir: &Path,
+    store: &RuntimeStore,
+    view: crate::run_cmd::RuntimeView,
+) -> DynResult<crate::run_cmd::RuntimeView> {
     if view.run.substrate_kind == fat_core::runs::SubstrateKind::ManagedLinuxVm
         && matches!(view.run.backend_driver.as_str(), "firmae" | "firmadyne")
         && view.run.status == fat_core::runs::RunStatus::Running
     {
         return match view.run.supervision_mode {
-            fat_core::runs::SupervisionMode::ProbeOnStatus => Ok(Some(
-                refresh_managed_linux_vm_status(project_dir, store, view)?,
-            )),
-            fat_core::runs::SupervisionMode::BackgroundSupervisor => Ok(Some(
-                refresh_managed_linux_vm_background_supervision(project_dir, store, view)?,
-            )),
-            fat_core::runs::SupervisionMode::None => Ok(Some(view)),
+            fat_core::runs::SupervisionMode::ProbeOnStatus => {
+                refresh_managed_linux_vm_status(project_dir, store, view)
+            }
+            fat_core::runs::SupervisionMode::BackgroundSupervisor => {
+                refresh_managed_linux_vm_background_supervision(project_dir, store, view)
+            }
+            fat_core::runs::SupervisionMode::None => Ok(view),
         };
     }
 
@@ -1657,14 +1689,10 @@ pub fn load_runtime_view_with_refresh(
         && view.run.status == fat_core::runs::RunStatus::Running
         && view.run.supervisor_pid.is_some()
     {
-        return Ok(Some(refresh_native_system_status(
-            project_dir,
-            store,
-            view,
-        )?));
+        return refresh_native_system_status(project_dir, store, view);
     }
 
-    Ok(Some(view))
+    Ok(view)
 }
 
 fn refresh_native_system_status(
@@ -3213,6 +3241,9 @@ fn launch_native_system_session(
     if let Err(diagnostic) = prepared {
         return persist_failed_launch(project_dir, store, &recipe, plan.launch(), diagnostic);
     }
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err("native system process ownership requires Linux or macOS".into());
+    }
     let launch_result = match launch_native_system_with(
         &blueprint.launch,
         crate::launch_guard::arm_process_group,
@@ -3241,7 +3272,13 @@ fn launch_native_system_session(
             fat_core::runs::HealthState::Unknown,
             None,
         );
-    active = active.with_supervisor_runtime(launch_result.process_id, None, None);
+    let Some((pid, identity)) = launch_result.process_id.and_then(|pid| {
+        fat_backend::native_host::supervisor_identity(pid).map(|identity| (pid, identity))
+    }) else {
+        crate::launch_guard::terminate_and_disarm();
+        return Err("cannot verify the new native process group leader".into());
+    };
+    active = active.with_native_supervisor(pid, identity);
     for endpoint in &launch_result.registered_surfaces {
         active = active.reattach_endpoint(endpoint.clone());
     }
@@ -6274,18 +6311,61 @@ fn stop_native_system_session(
     store: &RuntimeStore,
     view: crate::run_cmd::RuntimeView,
 ) -> DynResult<()> {
-    let was_running = view.run.status == fat_core::runs::RunStatus::Running;
+    // Stop must not depend on serial log parsing or guest health. Only refresh
+    // a dead leader to preserve its failed-run diagnostic and status.
+    let view = if view.run.status == RunStatus::Running
+        && view
+            .run
+            .supervisor_pid
+            .is_some_and(|pid| !process_is_running(pid))
+    {
+        if view
+            .run
+            .supervisor_pid
+            .is_some_and(process_group_is_running)
+        {
+            return Err(
+                "native process group remains without its recorded leader. Cannot verify ownership"
+                    .into(),
+            );
+        }
+        refresh_native_system_status(project_dir, store, view)?
+    } else {
+        view
+    };
     let supervisor_pid = view.run.supervisor_pid;
-    terminate_native_system_supervisor(supervisor_pid)?;
-    let process_running = supervisor_pid.is_some_and(process_is_running);
-    if process_running {
-        return Err(format!(
-            "native-host system process {} is still running after stop",
-            supervisor_pid.unwrap_or_default()
-        )
-        .into());
-    }
+    let stopped = if matches!(
+        view.run.status,
+        RunStatus::Launching | RunStatus::Running | RunStatus::DegradedRunning
+    ) {
+        let pid = supervisor_pid.ok_or("cannot verify native stop: no process ID was recorded")?;
+        let identity = view.run.supervisor_identity.as_deref().ok_or_else(|| {
+            format!("cannot verify ownership of native process {pid}: missing launch identity. No signal sent")
+        })?;
+        terminate_process_group(
+            pid,
+            "native-host system",
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Some(identity),
+        )?;
+        if process_is_running(pid) {
+            return Err(
+                format!("native-host system process {pid} is still running after stop").into(),
+            );
+        }
+        Some(pid)
+    } else if supervisor_pid.is_some_and(process_is_running) {
+        return Err("the recorded run is inactive but its PID is live. Refusing to signal an unowned process".into());
+    } else {
+        None
+    };
     let removed_sockets = cleanup_native_system_sockets(&view)?;
+    if stopped.is_none() && removed_sockets.is_empty() {
+        // A repeated stop should preserve the original termination evidence.
+        println!("stop: no active native process recorded");
+        return Ok(());
+    }
     let project_record = load_project(&ProjectDb::open(project_dir)?, project_dir)?;
     write_runtime_state_artifact(
         store,
@@ -6298,18 +6378,19 @@ fn stop_native_system_session(
         "native-host system stop verification",
         &serde_json::to_string_pretty(&serde_json::json!({
             "supervisor_pid": supervisor_pid,
-            "termination_requested": supervisor_pid.is_some(),
-            "process_running": process_running,
+            "termination_requested": stopped.is_some(),
+            "process_running": false,
             "removed_sockets": removed_sockets,
             "verified_at": current_timestamp_string(),
         }))?,
     )?;
-    if was_running {
-        complete_supervised_session_stop(project_dir, store, view)
+    if let Some(pid) = stopped {
+        complete_supervised_session_stop(project_dir, store, view)?;
+        println!("status: completed\nstop: verified\nprocess: {pid} exited");
     } else {
-        print!("{}", render_runtime_view("", &view));
-        Ok(())
+        println!("stop: cleaned up {} native sockets", removed_sockets.len());
     }
+    Ok(())
 }
 
 fn cleanup_native_system_sockets(view: &crate::run_cmd::RuntimeView) -> DynResult<Vec<String>> {
@@ -6377,14 +6458,16 @@ fn stop_emux_session(
             .into())
         }
     }
-    complete_supervised_session_stop(project_dir, store, view)
+    let stopped = complete_supervised_session_stop(project_dir, store, view)?;
+    print!("{}", render_runtime_view("", &stopped));
+    Ok(())
 }
 
 fn complete_supervised_session_stop(
     project_dir: &Path,
     store: &RuntimeStore,
     view: crate::run_cmd::RuntimeView,
-) -> DynResult<()> {
+) -> DynResult<crate::run_cmd::RuntimeView> {
     let session = fat_emulate::EmulationSession::new(
         view.session.session_id.clone(),
         view.session,
@@ -6402,15 +6485,8 @@ fn complete_supervised_session_stop(
         &active.session_record().session_id,
         &active.run_record().run_id,
     )?;
-    print!(
-        "{}",
-        render_runtime_view(
-            "",
-            &load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
-                .expect("runtime view"),
-        )
-    );
-    Ok(())
+    load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
+        .ok_or_else(|| "session disappeared after stop".into())
 }
 
 fn emux_dir_from_env() -> Option<PathBuf> {
@@ -7308,6 +7384,7 @@ pub fn terminate_native_system_supervisor(supervisor_pid: Option<u32>) -> DynRes
         "native-host system",
         Duration::from_secs(5),
         Duration::from_secs(2),
+        None,
     )
 }
 
@@ -7320,6 +7397,7 @@ pub fn terminate_emux_supervisor(supervisor_pid: Option<u32>) -> DynResult<()> {
         "EmuX",
         Duration::from_secs(2),
         Duration::from_secs(2),
+        None,
     )
 }
 
@@ -7335,7 +7413,20 @@ fn terminate_process_group(
     label: &str,
     terminate_grace: Duration,
     kill_grace: Duration,
+    expected_identity: Option<&str>,
 ) -> DynResult<()> {
+    let verify_owner = || -> DynResult<()> {
+        if let Some(expected) = expected_identity
+            && fat_backend::native_host::supervisor_identity(process_group_id).as_deref()
+                != Some(expected)
+        {
+            return Err(format!(
+                "cannot verify ownership of native process {process_group_id}: stale PID or changed process group. Refusing to signal"
+            ).into());
+        }
+        Ok(())
+    };
+    verify_owner()?;
     if let Err(err) = signal_process_group(process_group_id, terminate_signal()) {
         if !matches!(err.raw_os_error(), Some(code) if code == no_such_process_code()) {
             return Err(format!(
@@ -7349,6 +7440,7 @@ fn terminate_process_group(
         return Ok(());
     }
 
+    verify_owner()?;
     if let Err(err) = signal_process_group(process_group_id, kill_signal()) {
         if !matches!(err.raw_os_error(), Some(code) if code == no_such_process_code()) {
             return Err(format!(
@@ -8709,6 +8801,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("group should terminate");
 
@@ -8723,6 +8816,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("first stop terminates the group");
 
@@ -8733,6 +8827,7 @@ mod termination_tests {
             "test",
             Duration::from_millis(200),
             Duration::from_millis(200),
+            None,
         )
         .expect("an absent group is not a failure");
     }

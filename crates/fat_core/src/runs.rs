@@ -144,6 +144,9 @@ pub struct RunRecord {
     pub health_state: HealthState,
     pub last_health_check_at: Option<String>,
     pub supervisor_pid: Option<u32>,
+    /// Host process birth identity, absent in older and non-native records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_identity: Option<String>,
     pub last_heartbeat_at: Option<String>,
     pub supervision_lease_expires_at: Option<String>,
 }
@@ -193,6 +196,7 @@ impl RunRecord {
             health_state: HealthState::Unknown,
             last_health_check_at: None,
             supervisor_pid: None,
+            supervisor_identity: None,
             last_heartbeat_at: None,
             supervision_lease_expires_at: None,
         }
@@ -244,6 +248,9 @@ impl RunRecord {
     }
 
     pub fn with_supervisor_pid(mut self, supervisor_pid: Option<u32>) -> Self {
+        if self.supervisor_pid != supervisor_pid || supervisor_pid.is_none() {
+            self.supervisor_identity = None;
+        }
         self.supervisor_pid = supervisor_pid;
         self
     }
