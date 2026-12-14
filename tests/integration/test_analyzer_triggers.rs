@@ -301,18 +301,22 @@ fn analyze_summary_lists_binaries_with_architecture_and_caps_long_lists() {
     elf[18] = 40; // EM_ARM
     elf[20] = 1;
     elf[40] = 52;
-    fs::write(fake_bin_dir.path().join("arm.so"), elf).unwrap();
+    fs::write(fake_bin_dir.path().join("arm.so"), &elf).unwrap();
+
+    elf[16] = 2; // ET_EXEC, without a conventional firmware basename
+    fs::write(fake_bin_dir.path().join("console-tool"), elf).unwrap();
 
     // Twelve discoverable binaries: two past the cap, so the tail collapses.
     write_script(
         &fake_bin_dir.path().join("binwalk"),
         r#"#!/bin/sh
 i=1
-while [ $i -le 12 ]; do
+while [ $i -le 11 ]; do
   mkdir -p "_many.bin.extracted/squashfs-root/opt/app$i/bin"
   cp "$(dirname "$0")/arm.so" "_many.bin.extracted/squashfs-root/opt/app$i/bin/renamed.so"
   i=$((i + 1))
 done
+cp "$(dirname "$0")/console-tool" "_many.bin.extracted/squashfs-root/opt/app1/bin/console-tool"
 mkdir -p _many.bin.extracted/squashfs-root/bin
 echo text > _many.bin.extracted/squashfs-root/bin/busybox
 ln -s ../opt/app1/bin/renamed.so _many.bin.extracted/squashfs-root/bin/alias
@@ -374,6 +378,10 @@ exit 0
         "{analyze_stdout}"
     );
     assert!(analyze_stdout.contains("arch:armel (measured)"));
+    assert!(
+        analyze_stdout.contains("plugin input: 12 ELF records"),
+        "{analyze_stdout}"
+    );
     assert!(!analyze_stdout.contains("init:busybox"));
     let listed = analyze_stdout
         .lines()
@@ -392,4 +400,25 @@ exit 0
     let summary = fs::read_to_string(project_dir.join("analysis").join("summary.txt"))
         .expect("analysis summary");
     assert_eq!(summary, analyze_stdout.as_ref());
+
+    let json = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("PATH", &path)
+        .arg("analyze")
+        .arg(&project_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let binaries = report["binaries"].as_array().unwrap();
+    assert_eq!(report["plugin_input_count"], 12);
+    assert_eq!(binaries.len(), 12);
+    assert_eq!(
+        binaries
+            .iter()
+            .filter(|b| b["name"] == "renamed.so")
+            .count(),
+        11
+    );
+    assert!(binaries.iter().any(|b| b["name"] == "console-tool"));
 }
