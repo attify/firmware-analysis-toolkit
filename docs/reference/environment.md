@@ -37,6 +37,8 @@ export FAT_PYTHON="$HOME/.local/share/fat-angr-venv/bin/python"
 
 `fat doctor --strict` checks core prerequisites; it does not validate the optional angr environment.
 
+Without `FAT_PYTHON`, FAT probes `.fat-runtime/angr311/bin/python` and `.venv/bin/python` under the working directory, then `python3`, `python3.12`, `python3.11`, and `python3.10` on `PATH`. Detection follows the working directory, so a checkout-local `.fat-runtime` needs no exported variable; `FAT_PYTHON` overrides every probe.
+
 ## Rehosting packs
 
 `FAT_REHOSTING_PACKS` uses the platform path separator (`:` on Unix). Directories are searched in order after any `--packs-dir` arguments. Embedded BMC profiles are not discovered this way; they require explicit `--pack` selection.

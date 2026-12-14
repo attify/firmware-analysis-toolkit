@@ -24,6 +24,8 @@ build/
 # Python virtual environments
 .venv/
 venv/
+# Repo-local Python runtime used by `fat taint` interpreter discovery
+.fat-runtime/
 
 # Python test, lint, and type-check caches
 .pytest_cache/
