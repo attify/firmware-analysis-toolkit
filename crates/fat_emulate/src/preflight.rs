@@ -131,13 +131,7 @@ impl PreflightReport {
         S: AsRef<str>,
         P: CommandProbe + ?Sized,
     {
-        let normalized_signals: Vec<String> = signals
-            .into_iter()
-            .map(|signal| signal.as_ref().trim().to_ascii_lowercase())
-            .collect();
-
-        let primary_family =
-            classifier::classify(normalized_signals.iter().map(|signal| signal.as_str()));
+        let primary_family = classifier::classify_for_preflight(signals);
         let registry = BackendRegistry::with_test_backends();
         let scores = registry.rank_family_with_probe(&primary_family.family_id, probe);
         let backend_summaries = scores

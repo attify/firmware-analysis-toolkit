@@ -71,10 +71,101 @@ pub fn run_surfaces(project_dir: &Path, session_id: Option<&str>, json: bool) ->
     Ok(())
 }
 
+/// Flatten the existing payload so older readers still find their fields at
+/// the top level. Both the artifact and stdout use the same serialization.
+pub(crate) fn session_report_json(
+    report: &impl serde::Serialize,
+    run: &fat_core::runs::RunRecord,
+    network_observed_at: Option<&str>,
+) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct SessionContext<'a> {
+        run_status: RunStatus,
+        started_at: Option<&'a str>,
+        finished_at: Option<&'a str>,
+        last_health_check_at: Option<&'a str>,
+        network_source: &'static str,
+        network_observed_at: Option<&'a str>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct SessionReport<'a, T> {
+        #[serde(flatten)]
+        report: &'a T,
+        session_context: SessionContext<'a>,
+    }
+
+    serde_json::to_string_pretty(&SessionReport {
+        report,
+        session_context: SessionContext {
+            run_status: run.status,
+            started_at: run.started_at.as_deref(),
+            finished_at: run.finished_at.as_deref(),
+            last_health_check_at: run.last_health_check_at.as_deref(),
+            network_source: if run.backend_driver == "emux" {
+                "emux-helper"
+            } else {
+                "saved-endpoints"
+            },
+            network_observed_at,
+        },
+    })
+}
+
+fn display_timestamp(raw: &str) -> String {
+    let Some(timestamp) = raw
+        .strip_prefix("unix-ms:")
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|ms| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+        })
+    else {
+        return raw.to_owned();
+    };
+    let fraction = match timestamp.millisecond() {
+        0 => String::new(),
+        ms => format!(".{ms:03}"),
+    };
+    format!(
+        "{} {:02}:{:02}:{:02}{fraction} UTC",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second()
+    )
+}
+
+/// Stored run state is not a fresh liveness check. EMUX samples its
+/// endpoints separately, so do not call that network result historical.
+pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
+    let mut lines = vec![format!(
+        "Recorded session · last run status: {}",
+        run_status_label(run.status)
+    )];
+    if let Some(end) = &run.finished_at {
+        lines.push(format!("Run finished: {}", display_timestamp(end)));
+    } else if let Some(start) = &run.started_at {
+        lines.push(format!("Run started: {}", display_timestamp(start)));
+    }
+    if let Some(check) = &run.last_health_check_at {
+        lines.push(format!("Last health check: {}", display_timestamp(check)));
+    }
+    if run.backend_driver == "emux" {
+        lines.push("Network source: EMUX helper".into());
+    } else {
+        lines.push("Network source: saved endpoints · current availability unchecked".into());
+    }
+    crate::terminal_text::wrap(&lines.join("\n"), crate::report::terminal_width(), false)
+        .iter()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
     let context = load_context(project_dir, session_id)?;
     let services = build_service_snapshot(&context.store, &context.view)?;
-    let network = build_network_snapshot(&context)?;
+    let (network, observed_at) = build_network_snapshot(&context)?;
     let readiness_report = load_latest_readiness_report(
         &context.store,
         &context.view.session.session_id,
@@ -96,6 +187,7 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
         retry_backend.as_ref(),
         readiness_report.as_ref(),
     );
+    let contents = session_report_json(&report, &context.view.run, observed_at.as_deref())?;
     write_runtime_json_artifact(
         &context.store,
         &context.project,
@@ -108,12 +200,13 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
         "debug",
         &report.backend_id,
         context.view.run.substrate_kind,
-        &serde_json::to_string_pretty(&report)?,
+        &contents,
     )?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{contents}");
     } else {
+        println!("{}", session_context(&context.view.run));
         print!("{}", render_suggestion_report(&report));
     }
     Ok(())
@@ -681,10 +774,17 @@ pub(crate) fn build_service_snapshot(
     })
 }
 
-pub(crate) fn build_network_snapshot(context: &DebugContext) -> DynResult<ObservedNetworkSnapshot> {
+pub(crate) fn build_network_snapshot(
+    context: &DebugContext,
+) -> DynResult<(ObservedNetworkSnapshot, Option<String>)> {
+    let mut observed_at = None;
     let endpoints = if context.view.run.backend_driver == "emux" {
         let emux_dir = emux_dir_from_env().ok_or("missing FAT_EMUX_DIR")?;
         let output = invoke_emux_helper(&emux_dir, "emuxnetstat", &["-tnl"])?;
+        // A helper response has its own time, separate from a run health check.
+        if output.exit_code == Some(0) {
+            observed_at = Some(current_timestamp_string());
+        }
         parse_emux_netstat_output(&output.stdout)
     } else {
         context
@@ -696,16 +796,28 @@ pub(crate) fn build_network_snapshot(context: &DebugContext) -> DynResult<Observ
             .collect()
     };
 
-    Ok(ObservedNetworkSnapshot {
+    let snapshot = ObservedNetworkSnapshot {
         session_id: context.view.session.session_id.clone(),
         run_id: context.view.run.run_id.clone(),
         backend_id: context.view.run.backend_driver.clone(),
         substrate_kind: context.view.run.substrate_kind,
         endpoints,
-    })
+    };
+    Ok((snapshot, observed_at))
 }
 
 pub(crate) fn build_process_snapshot(context: &DebugContext) -> DynResult<ObservedProcessSnapshot> {
+    let run = &context.view.run;
+    if run.backend_driver != "emux" {
+        return Err(format!(
+            "observe ps cannot collect guest processes on backend '{}' (run status: {}). \
+             Only the emux backend supports process snapshots. \
+             Recorded network endpoints contain no process information.",
+            run.backend_driver,
+            run_status_label(run.status),
+        )
+        .into());
+    }
     ensure_emux_runtime(context)?;
     let emux_dir = emux_dir_from_env().ok_or("missing FAT_EMUX_DIR")?;
     let output = invoke_emux_helper(&emux_dir, "emuxps", &[])?;
@@ -1045,10 +1157,9 @@ fn runtime_surface_record_matches_surface(
 }
 
 pub(crate) fn readiness_state_for_network_entry(
-    readiness_report: Option<&ReadinessReport>,
+    readiness_report: &ReadinessReport,
     endpoint: &ObservedNetworkEntry,
 ) -> Option<DebugSurfaceState> {
-    let readiness_report = readiness_report?;
     let surface = DebugSurface::new(
         endpoint.surface_kind,
         DebugSurfaceState::Registered,
@@ -1067,7 +1178,11 @@ pub(crate) fn readiness_state_for_network_entry(
     readiness_report
         .surfaces
         .iter()
-        .find(|record| runtime_surface_record_matches_surface(record, &surface))
+        .find(|record| {
+            record.session_id == readiness_report.session_id
+                && record.run_id == readiness_report.run_id
+                && runtime_surface_record_matches_surface(record, &surface)
+        })
         .map(|record| debug_surface_state_from_readiness(record.readiness))
 }
 
@@ -1352,19 +1467,31 @@ fn render_surface_report(report: &DebugSurfaceReport) -> String {
 }
 
 fn render_suggestion_report(report: &DebugSuggestionReport) -> String {
-    let mut output = String::new();
-    output.push_str(&format!("session: {}\n", report.session_id));
-    output.push_str(&format!("run: {}\n", report.run_id));
-    output.push_str(&format!("backend: {}\n", report.backend_id));
-    output.push_str(&format!("suggestion count: {}\n", report.suggestions.len()));
+    let width = crate::report::terminal_width();
+    let palette = crate::style::Palette::stdout();
+    let mut lines = vec![
+        format!("backend: {}", report.backend_id),
+        format!("suggestion count: {}", report.suggestions.len()),
+    ];
     for suggestion in &report.suggestions {
-        output.push_str(&format!("suggestion: {}\n", suggestion.summary));
-        output.push_str(&format!("  rationale: {}\n", suggestion.rationale));
+        for (prefix, text) in [
+            ("suggestion: ", &suggestion.summary),
+            ("  rationale: ", &suggestion.rationale),
+        ] {
+            lines.extend(crate::terminal_text::prefixed(
+                prefix,
+                &" ".repeat(prefix.len()),
+                text,
+                width,
+                palette,
+            ));
+        }
         if let Some(command) = &suggestion.command {
-            output.push_str(&format!("  command: {command}\n"));
+            // Keep each command intact so a copied line still runs verbatim.
+            lines.push(format!("  command: {command}"));
         }
     }
-    output
+    lines.join("\n") + "\n"
 }
 
 fn normalize_project_dir(project_dir: &Path) -> DynResult<PathBuf> {
@@ -1959,6 +2086,39 @@ fn read_monitor_prompt(stream: &mut impl std::io::Read) -> DynResult<String> {
 #[cfg(all(test, unix))]
 mod bmc_monitor_tests {
     use super::*;
+    #[test]
+    fn saved_session_times_preserve_unknown_formats_and_handle_rollover() {
+        for value in ["legacy", "unix-ms:invalid", "unix-ms:9223372036854775807"] {
+            assert_eq!(display_timestamp(value), value);
+        }
+        assert_eq!(
+            display_timestamp("unix-ms:-1"),
+            "1969-12-31 23:59:59.999 UTC"
+        );
+    }
+
+    #[test]
+    fn saved_session_labels_do_not_claim_a_current_probe() {
+        use fat_core::runs::{RunOrigin, RunRecord, SubstrateKind};
+        let mut run = RunRecord::new(
+            "s",
+            "r",
+            "qemu-direct",
+            SubstrateKind::NativeHost,
+            1,
+            RunOrigin::Manual,
+        );
+        run.status = RunStatus::Completed;
+        run.finished_at = Some("2026-01-01T00:00:00Z".into());
+        let text = session_context(&run);
+        assert!(text.contains("Recorded session · last run status: completed"));
+        assert!(text.contains("Run finished: 2026-01-01T00:00:00Z"));
+        assert!(text.contains("current availability unchecked"));
+        assert!(!text.contains("Last health check"));
+        run.backend_driver = "emux".into();
+        assert!(!session_context(&run).contains("saved endpoints"));
+    }
+
     #[test]
     fn bmc_stopped_surfaces_do_not_reuse_successful_probe() {
         let launched = fat_emulate::EmulationPlan::new("bmc", "qemu-direct", vec![])

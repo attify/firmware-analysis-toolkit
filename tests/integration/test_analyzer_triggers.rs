@@ -17,7 +17,7 @@ fn signals_do_not_depend_on_which_engine_extracted_the_firmware() {
 
     assert!(binwalk_signals.contains("fs:squashfs"), "{binwalk_signals}");
     assert!(
-        binwalk_signals.contains("init:busybox"),
+        binwalk_signals.contains("busybox:present"),
         "{binwalk_signals}"
     );
     assert_eq!(
@@ -294,29 +294,36 @@ fn analyze_summary_lists_binaries_with_architecture_and_caps_long_lists() {
     let firmware_dir = tempdir().expect("firmware dir");
     let fake_bin_dir = tempdir().expect("fake bin dir");
     let firmware_path = firmware_dir.path().join("many.bin");
-    fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
+    fs::write(&firmware_path, b"arm64 riscv64 firmware-bytes").expect("firmware file");
+    let mut elf = vec![0; 8192];
+    elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    elf[16] = 3; // ET_DYN
+    elf[18] = 40; // EM_ARM
+    elf[20] = 1;
+    elf[40] = 52;
+    fs::write(fake_bin_dir.path().join("arm.so"), &elf).unwrap();
+
+    elf[16] = 2; // ET_EXEC, without a conventional firmware basename
+    fs::write(fake_bin_dir.path().join("console-tool"), elf).unwrap();
 
     // Twelve discoverable binaries: two past the cap, so the tail collapses.
     write_script(
         &fake_bin_dir.path().join("binwalk"),
         r#"#!/bin/sh
 i=1
-while [ $i -le 12 ]; do
+while [ $i -le 11 ]; do
   mkdir -p "_many.bin.extracted/squashfs-root/opt/app$i/bin"
-  dd if=/dev/zero of="_many.bin.extracted/squashfs-root/opt/app$i/bin/busybox" bs=1024 count=8 2>/dev/null
+  cp "$(dirname "$0")/arm.so" "_many.bin.extracted/squashfs-root/opt/app$i/bin/renamed.so"
   i=$((i + 1))
 done
+cp "$(dirname "$0")/console-tool" "_many.bin.extracted/squashfs-root/opt/app1/bin/console-tool"
 mkdir -p _many.bin.extracted/squashfs-root/bin
-ln -s ../opt/app1/bin/busybox _many.bin.extracted/squashfs-root/bin/busybox
+echo text > _many.bin.extracted/squashfs-root/bin/busybox
+ln -s ../opt/app1/bin/renamed.so _many.bin.extracted/squashfs-root/bin/alias
 exit 0
 "#,
     );
     write_script(&fake_bin_dir.path().join("unblob"), "#!/bin/sh\nexit 0\n");
-    // Architecture is derived from file(1) output, so the stub decides it.
-    write_script(
-        &fake_bin_dir.path().join("file"),
-        "#!/bin/sh\nprintf '%s: ELF 32-bit LSB executable, ARM, EABI5 version 1\\n' \"$1\"\n",
-    );
     let path = format!(
         "{}:{}",
         fake_bin_dir.path().display(),
@@ -350,7 +357,7 @@ exit 0
         .find(|line| line.starts_with("rootfs: "))
         .expect("rootfs line");
     assert!(
-        rootfs_line.contains("KB, squashfs)") || rootfs_line.contains("MB, squashfs)"),
+        rootfs_line.contains("KiB, squashfs)") || rootfs_line.contains("MiB, squashfs)"),
         "rootfs line must carry size and filesystem kind: {rootfs_line}"
     );
     assert!(
@@ -366,7 +373,16 @@ exit 0
     assert!(analyze_output.status.success(), "{analyze_output:?}");
 
     let analyze_stdout = String::from_utf8_lossy(&analyze_output.stdout);
-    assert!(analyze_stdout.contains("binaries: 12"), "{analyze_stdout}");
+    assert!(
+        analyze_stdout.contains("ELF binaries: 12 (armel 12)"),
+        "{analyze_stdout}"
+    );
+    assert!(analyze_stdout.contains("arch:armel (measured)"));
+    assert!(
+        analyze_stdout.contains("plugin input: 12 ELF records"),
+        "{analyze_stdout}"
+    );
+    assert!(!analyze_stdout.contains("init:busybox"));
     let listed = analyze_stdout
         .lines()
         .filter(|line| line.trim_start().starts_with("- "))
@@ -377,11 +393,32 @@ exit 0
         "{analyze_stdout}"
     );
     assert!(
-        analyze_stdout.contains("/bin/busybox (armel, 8.0 KB)"),
+        analyze_stdout.contains("/bin/renamed.so (armel, 8.0 KiB)"),
         "each entry carries architecture and size: {analyze_stdout}"
     );
 
     let summary = fs::read_to_string(project_dir.join("analysis").join("summary.txt"))
         .expect("analysis summary");
     assert_eq!(summary, analyze_stdout.as_ref());
+
+    let json = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("PATH", &path)
+        .arg("analyze")
+        .arg(&project_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let binaries = report["binaries"].as_array().unwrap();
+    assert_eq!(report["plugin_input_count"], 12);
+    assert_eq!(binaries.len(), 12);
+    assert_eq!(
+        binaries
+            .iter()
+            .filter(|b| b["name"] == "renamed.so")
+            .count(),
+        11
+    );
+    assert!(binaries.iter().any(|b| b["name"] == "console-tool"));
 }

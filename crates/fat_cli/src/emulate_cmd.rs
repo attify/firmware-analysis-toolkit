@@ -248,7 +248,7 @@ pub fn run(
     }
     parse_substrate_preference(substrate_policy.as_deref())?;
 
-    let result = launch_session(
+    let status = launch_session(
         &project_dir,
         &store,
         &project_record,
@@ -261,13 +261,13 @@ pub fn run(
         experimental_rehosting,
         accept_degraded_rehosting,
         kernel_class,
-    );
-    if result.is_ok() {
+    )?;
+    if status != RunStatus::Completed {
         let mut running_project = project_record;
         running_project.status = ProjectStatus::Emulating;
         db.save(&running_project)?;
     }
-    result
+    Ok(())
 }
 
 fn resolve_project_dir(project: Option<PathBuf>) -> DynResult<PathBuf> {
@@ -404,7 +404,7 @@ fn launch_session(
     experimental_rehosting: bool,
     accept_degraded_rehosting: bool,
     kernel_class: Option<String>,
-) -> DynResult<()> {
+) -> DynResult<RunStatus> {
     // Resolve an explicit --pack up front so an invalid one fails fast, before
     // any session records are written.
     let explicit_pack = crate::rehost_cmd::resolve_pack_for_emulate(pack.as_deref(), &[])?;
@@ -436,7 +436,17 @@ fn launch_session(
     let pack_overlay = selected_pack
         .as_ref()
         .map(fat_core::rehosting_pack_overlay::PackOverlay::from_pack);
+    if backend.as_deref() == Some("docker-native") {
+        return Err("Docker Native has no emulation launch adapter".into());
+    }
     let family_guess = fat_family::classify(target_signals.iter().map(String::as_str));
+    let identity = fat_family::classifier::classify_for_preflight(&target_signals);
+    if identity.family_id != family_guess.family_id {
+        eprintln!(
+            "preflight identity: {}. Using {} only as a compatibility hint for planning.",
+            identity.family_id, family_guess.family_id
+        );
+    }
     let probe = PathCommandProbe;
     let docker_binary = probe
         .command_path("docker")
@@ -556,13 +566,14 @@ fn launch_session(
             plan.rehosting_recipe.rehosting_capability = Some(report);
             if overlay.bmc_boot.is_some() {
                 plan.rehosting_recipe.validators = overlay.extra_validators.clone();
-                plan.readiness_goals = overlay
-                    .extra_validators
-                    .iter()
-                    .map(|v| v.goal.clone())
-                    .collect();
                 plan.run.record.active_endpoints.clear();
             }
+            plan.readiness_goals = plan
+                .rehosting_recipe
+                .validators
+                .iter()
+                .map(|validator| validator.goal.clone())
+                .collect();
         }
         let recipe = persist_plan_execution_records(
             project_dir,
@@ -593,7 +604,7 @@ fn launch_session(
         }
         let run = store.read_run(plan.session.session_id.as_str(), current_run_id.as_str())?;
         if !run_status_is_failed(run.status) {
-            return Ok(());
+            return Ok(run.status);
         }
         let diagnostics = store
             .read_run_diagnostics(plan.session.session_id.as_str(), current_run_id.as_str())?;
@@ -1521,6 +1532,7 @@ fn prepare_emux_reference_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -1541,14 +1553,38 @@ pub(crate) fn stop_session(
     store: &RuntimeStore,
     session_id: Option<&str>,
 ) -> DynResult<()> {
-    let Some(view) = load_runtime_view_with_refresh(project_dir, store, session_id)? else {
-        return Err("no session records available to stop".into());
+    // A later completed or failed attempt can obscure a still-running
+    // session. Never guess between live candidates on a destructive action.
+    let selected = if session_id.is_none() {
+        let mut runs = crate::emulate_list::collect_live_runs(store)?
+            .into_iter()
+            .filter(|entry| entry.state != crate::emulate_list::ProcessState::Stale);
+        let first = runs.next();
+        if runs.next().is_some() {
+            return Err(
+                "multiple active runs. Use fat emulate list and specify --session-id".into(),
+            );
+        }
+        first
+    } else {
+        None
     };
+    let session_id =
+        session_id.or_else(|| selected.as_ref().map(|s| s.session.session_id.as_str()));
+    let Some(view) = load_runtime_view(store, session_id)? else {
+        return Err("no matching session records available to stop".into());
+    };
+    if selected.is_some_and(|entry| entry.run.run_id != view.run.run_id) {
+        return Err(
+            "selected session no longer points to the active run. No process was stopped".into(),
+        );
+    }
     if view.run.substrate_kind == fat_core::runs::SubstrateKind::NativeHost
         && view.run.backend_driver == "qemu-direct"
     {
         return stop_native_system_session(project_dir, store, view);
     }
+    let view = refresh_runtime_view(project_dir, store, view)?;
     if matches!(
         view.run.status,
         fat_core::runs::RunStatus::Completed | fat_core::runs::RunStatus::DegradedCompleted
@@ -1588,7 +1624,7 @@ pub(crate) fn stop_session(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string());
+        .stopped_at(current_timestamp_string());
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
     fat_plugin_host::dispatch_run_analysis(
@@ -1637,18 +1673,26 @@ pub fn load_runtime_view_with_refresh(
         return Ok(None);
     };
 
+    refresh_runtime_view(project_dir, store, view).map(Some)
+}
+
+fn refresh_runtime_view(
+    project_dir: &Path,
+    store: &RuntimeStore,
+    view: crate::run_cmd::RuntimeView,
+) -> DynResult<crate::run_cmd::RuntimeView> {
     if view.run.substrate_kind == fat_core::runs::SubstrateKind::ManagedLinuxVm
         && matches!(view.run.backend_driver.as_str(), "firmae" | "firmadyne")
         && view.run.status == fat_core::runs::RunStatus::Running
     {
         return match view.run.supervision_mode {
-            fat_core::runs::SupervisionMode::ProbeOnStatus => Ok(Some(
-                refresh_managed_linux_vm_status(project_dir, store, view)?,
-            )),
-            fat_core::runs::SupervisionMode::BackgroundSupervisor => Ok(Some(
-                refresh_managed_linux_vm_background_supervision(project_dir, store, view)?,
-            )),
-            fat_core::runs::SupervisionMode::None => Ok(Some(view)),
+            fat_core::runs::SupervisionMode::ProbeOnStatus => {
+                refresh_managed_linux_vm_status(project_dir, store, view)
+            }
+            fat_core::runs::SupervisionMode::BackgroundSupervisor => {
+                refresh_managed_linux_vm_background_supervision(project_dir, store, view)
+            }
+            fat_core::runs::SupervisionMode::None => Ok(view),
         };
     }
 
@@ -1657,14 +1701,10 @@ pub fn load_runtime_view_with_refresh(
         && view.run.status == fat_core::runs::RunStatus::Running
         && view.run.supervisor_pid.is_some()
     {
-        return Ok(Some(refresh_native_system_status(
-            project_dir,
-            store,
-            view,
-        )?));
+        return refresh_native_system_status(project_dir, store, view);
     }
 
-    Ok(Some(view))
+    Ok(view)
 }
 
 fn refresh_native_system_status(
@@ -1680,6 +1720,7 @@ fn refresh_native_system_status(
             &project_record,
             view.session.session_id.as_str(),
             view.run.run_id.as_str(),
+            &[],
         )?;
         return load_runtime_view(store, Some(view.session.session_id.as_str()))?
             .ok_or_else(|| "native system runtime view disappeared during refresh".into());
@@ -1979,6 +2020,7 @@ fn promote_runtime_validation_state(
     project_record: &fat_core::project::Project,
     session_id: &str,
     run_id: &str,
+    observed_endpoints: &[fat_core::runs::RuntimeEndpoint],
 ) -> DynResult<()> {
     let Some(recipe) = load_rehosting_recipe_record(store, session_id, run_id)? else {
         return Ok(());
@@ -1997,7 +2039,9 @@ fn promote_runtime_validation_state(
         artifact.subkind == "http-probe-state"
             && artifact_json_bool(artifact, "reply_received").unwrap_or(false)
     });
-    if !has_successful_http_probe {
+    let connected = if has_successful_http_probe {
+        None
+    } else {
         persist_http_probe_artifact(
             store,
             project_record,
@@ -2006,8 +2050,8 @@ fn promote_runtime_validation_state(
             &run.backend_driver,
             run.substrate_kind,
             &readiness,
-        )?;
-    }
+        )?
+    };
     if !existing_artifacts
         .iter()
         .any(|artifact| artifact.subkind == "process-chain-state")
@@ -2032,7 +2076,13 @@ fn promote_runtime_validation_state(
     let artifacts = store
         .read_run_artifacts(session_id, run_id)
         .unwrap_or_default();
-    let snapshot = runtime_validation_snapshot(&readiness, &run, &artifacts);
+    let snapshot = runtime_validation_snapshot(
+        &readiness,
+        &run,
+        &artifacts,
+        connected.as_ref(),
+        observed_endpoints,
+    );
     let validated = apply_runtime_validation(&recipe, &readiness, &snapshot);
     store.write_readiness_report(&validated)?;
 
@@ -2060,6 +2110,8 @@ fn runtime_validation_snapshot(
     readiness: &ReadinessReport,
     run: &fat_core::runs::RunRecord,
     artifacts: &[ArtifactRecord],
+    connected: Option<&HttpProbeTarget>,
+    observed_endpoints: &[fat_core::runs::RuntimeEndpoint],
 ) -> RuntimeValidationSnapshot {
     let mut snapshot = RuntimeValidationSnapshot::default();
 
@@ -2075,20 +2127,32 @@ fn runtime_validation_snapshot(
             "shell" => snapshot.shell_surface_ready = true,
             "monitor" => snapshot.monitor_surface_ready = true,
             "debugger" => snapshot.debugger_surface_ready = true,
-            "service" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-            }
-            "port-forward" => {
-                if surface
-                    .uri
-                    .as_deref()
-                    .map(|uri| uri.starts_with("http://") || uri.starts_with("https://"))
-                    .unwrap_or_else(|| surface.port == Some(80))
+            // Only a direct service reached in this validation pass supplies
+            // a listener port. A saved state or a host forward is insufficient.
+            "service" if matches!(run.status, RunStatus::Running | RunStatus::DegradedRunning) => {
+                let (Some(host), Some(port)) = (&surface.host, surface.port) else {
+                    continue;
+                };
+                let observed = connected.is_some_and(|target| {
+                    target.surface_name == surface.name
+                        && &target.host == host
+                        && target.port == port
+                }) || observed_endpoints.iter().any(|endpoint| {
+                    endpoint.kind == fat_core::runs::RuntimeEndpointKind::Service
+                        && endpoint.name == surface.name
+                        && &endpoint.host == host
+                        && endpoint.port == port
+                });
+                if observed && surface.session_id == run.session_id && surface.run_id == run.run_id
                 {
                     snapshot.service_surface_ready = true;
+                    snapshot.service_listener_bound = true;
+                    push_unique(&mut snapshot.listener_ports, port);
+                    push_unique(
+                        &mut snapshot.listener_surface_ids,
+                        surface.surface_id.clone(),
+                    );
                 }
-                snapshot.service_listener_bound = true;
             }
             _ => {}
         }
@@ -2114,26 +2178,10 @@ fn runtime_validation_snapshot(
                     }
                 }
             }
-            "service-snapshot" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-                snapshot.service_snapshot_present = true;
-            }
-            "network-snapshot" => {
-                snapshot.service_surface_ready = true;
-                snapshot.service_listener_bound = true;
-                snapshot.network_snapshot_present = true;
-                if let Ok(network_snapshot) = serde_json::from_str::<ObservedNetworkSnapshot>(
-                    &artifact_text(artifact).unwrap_or_default(),
-                ) {
-                    for endpoint in network_snapshot.endpoints {
-                        push_unique(
-                            &mut snapshot.listener_ports,
-                            endpoint.target_port.unwrap_or(endpoint.port),
-                        );
-                    }
-                }
-            }
+            // Captures may be old or just a copy of configured endpoints. Keep
+            // their presence separate from a current service or listener.
+            "service-snapshot" => snapshot.service_snapshot_present = true,
+            "network-snapshot" => snapshot.network_snapshot_present = true,
             "emux-launch-state" | "emux-userspace-state" | "emux-runtime-status" => {
                 snapshot.reference_runtime_ready = true;
             }
@@ -2218,9 +2266,9 @@ fn persist_http_probe_artifact(
     backend: &str,
     substrate_kind: fat_core::runs::SubstrateKind,
     readiness: &ReadinessReport,
-) -> DynResult<()> {
+) -> DynResult<Option<HttpProbeTarget>> {
     let Some(target) = select_http_probe_target(readiness) else {
-        return Ok(());
+        return Ok(None);
     };
     let (state, transcript) = execute_http_probe(&target, 1000);
     write_runtime_state_artifact(
@@ -2247,7 +2295,7 @@ fn persist_http_probe_artifact(
             &transcript,
         )?;
     }
-    Ok(())
+    Ok(state.connected.then_some(target))
 }
 
 fn persist_process_chain_artifact(
@@ -3076,8 +3124,16 @@ fn launch_service_user_mode_session(
         .architecture
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
-    let qemu_binary = find_first_command(probe, qemu_user_candidates_for_arch(&architecture))
-        .unwrap_or_else(|| project_dir.join("work").join("missing-qemu-user"));
+    let candidates = qemu_user_candidates_for_arch(&architecture);
+    let Some(qemu_binary) = find_first_command(probe, candidates) else {
+        return persist_failed_launch(
+            project_dir,
+            store,
+            &recipe,
+            plan.launch(),
+            missing_service_runtime_diagnostic(&run_id, &architecture, candidates),
+        );
+    };
     let manager = ServiceUserModeManager::new();
     let prepared = match manager.prepare(
         ServiceUserModeRequest::new(
@@ -3106,19 +3162,31 @@ fn launch_service_user_mode_session(
         }
     };
 
-    let mut active = plan
-        .launch()
+    // launch() has already waited for the launcher. Only an explicit,
+    // nonempty handoff describes a separate runtime after that exit.
+    let handoff = launch_result.launch_manifest.as_ref().is_some_and(|m| {
+        !m.endpoints.is_empty() || !m.processes.is_empty() || !m.services.is_empty()
+    });
+    let mut session = plan.launch();
+    if !handoff {
+        session.run.record.active_endpoints.clear();
+    }
+    let mut active = session
         .into_active_run()
         .preparing_at(current_timestamp_string())
         .launching_at(current_timestamp_string())
-        .running_at(current_timestamp_string())
-        .with_supervision(
+        .running_at(current_timestamp_string());
+    if handoff {
+        active = active.with_supervision(
             fat_core::runs::SupervisionMode::ProbeOnStatus,
             fat_core::runs::HealthState::Unknown,
             None,
         );
-    for endpoint in &launch_result.endpoints {
-        active = active.reattach_endpoint(endpoint.clone());
+        for endpoint in &launch_result.endpoints {
+            active = active.reattach_endpoint(endpoint.clone());
+        }
+    } else {
+        active = active.stopped_at(current_timestamp_string());
     }
 
     store.write_recipe(active.session().session_id(), &recipe)?;
@@ -3132,7 +3200,11 @@ fn launch_service_user_mode_session(
         &readiness_goals,
         active.run_record().active_endpoints.as_slice(),
         SurfaceReadiness::Ready,
-        "service runner launched with qemu-user staging",
+        if handoff {
+            "service runner returned a runtime manifest"
+        } else {
+            "service launcher exited without a runtime handoff"
+        },
     ))?;
 
     write_runtime_log_artifact(
@@ -3166,6 +3238,7 @@ fn launch_service_user_mode_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -3213,6 +3286,9 @@ fn launch_native_system_session(
     if let Err(diagnostic) = prepared {
         return persist_failed_launch(project_dir, store, &recipe, plan.launch(), diagnostic);
     }
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err("native system process ownership requires Linux or macOS".into());
+    }
     let launch_result = match launch_native_system_with(
         &blueprint.launch,
         crate::launch_guard::arm_process_group,
@@ -3241,7 +3317,13 @@ fn launch_native_system_session(
             fat_core::runs::HealthState::Unknown,
             None,
         );
-    active = active.with_supervisor_runtime(launch_result.process_id, None, None);
+    let Some((pid, identity)) = launch_result.process_id.and_then(|pid| {
+        fat_backend::native_host::supervisor_identity(pid).map(|identity| (pid, identity))
+    }) else {
+        crate::launch_guard::terminate_and_disarm();
+        return Err("cannot verify the new native process group leader".into());
+    };
+    active = active.with_native_supervisor(pid, identity);
     for endpoint in &launch_result.registered_surfaces {
         active = active.reattach_endpoint(endpoint.clone());
     }
@@ -3360,7 +3442,7 @@ fn verify_native_system_kernel_identity(
     }
     if profile.support_tier == "external-required" && operator_sha256.is_none() {
         return Err(format!(
-            "operator-supplied kernel {} requires {}=<64-hex-sha256>",
+            "operator-supplied kernel {} requires {}=<64-hex-sha256>. Compute the digest with `shasum -a 256 <kernel>` or `sha256sum <kernel>` and compare it with a trusted digest before use.",
             kernel_path.display(),
             SYSTEM_KERNEL_SHA256_ENV
         ));
@@ -3422,6 +3504,25 @@ fn sha256_file_hex(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn missing_kernel_asset(
+    profile: &fat_emulate::kernel_catalog::KernelProfile,
+    path: &Path,
+) -> String {
+    if profile.support_tier == "external-required" {
+        format!(
+            "external kernel asset is missing at {} (profile {}). Runtime data does not include kernel binaries. \
+             Supply {} in FAT_SYSTEM_KERNEL_DIR and set {SYSTEM_KERNEL_SHA256_ENV}=<64-hex-sha256>. \
+             For managed kernels, see `fat kernel recipes`, `fat kernel install --bundle <path>` and profiles/kernels/README.md.",
+            path.display(), profile.profile_id, profile.image_hint
+        )
+    } else {
+        format!(
+            "kernel asset for profile {} is missing at {}. Check the selected kernel store and bundle against profiles/kernels/README.md.",
+            profile.profile_id, path.display()
+        )
+    }
+}
+
 fn materialize_native_system_boot_assets(
     project_dir: &Path,
     plan: &fat_emulate::EmulationPlan,
@@ -3429,16 +3530,13 @@ fn materialize_native_system_boot_assets(
     probe: &impl CommandProbe,
 ) -> Result<(), DiagnosticRecord> {
     let kernel_profile = blueprint.kernel_profile.as_ref().ok_or_else(|| {
-        native_system_preparation_error(plan, "no vendored kernel profile was selected")
+        native_system_preparation_error(plan, "no compatible kernel profile was selected. Check the target architecture and available profiles in profiles/kernels/README.md")
     })?;
     let kernel_source = resolve_kernel_asset_source(kernel_profile);
     if !kernel_source.is_file() {
         return Err(native_system_preparation_error(
             plan,
-            format!(
-                "vendored kernel asset is missing: {}",
-                kernel_source.display()
-            ),
+            missing_kernel_asset(kernel_profile, &kernel_source),
         ));
     }
     let expected_kernel_sha256 = std::env::var(SYSTEM_KERNEL_SHA256_ENV).ok();
@@ -3988,8 +4086,37 @@ fn native_system_preparation_error(
         Vec::new(),
         vec![
             "inspect the staged system boot assets".to_string(),
-            "verify the extraction manifest rootfs and vendored kernel inputs".to_string(),
+            "verify the extraction manifest rootfs and selected kernel inputs".to_string(),
         ],
+    )
+}
+
+fn missing_service_runtime_diagnostic(
+    run_id: &str,
+    arch: &str,
+    candidates: &[&str],
+) -> DiagnosticRecord {
+    let detail = if candidates.is_empty() {
+        format!("no user-mode emulator is defined for architecture {arch}")
+    } else {
+        format!(
+            "missing user-mode emulator for {arch}. Expected {}",
+            candidates.join(" or ")
+        )
+    };
+    DiagnosticRecord::new(
+        run_id.to_string(),
+        DiagnosticPhase::Preparation,
+        DiagnosticOwner::Substrate,
+        DiagnosticClass::SubstrateUnavailable,
+        Some("qemu-user-missing".into()),
+        DiagnosticSeverity::High,
+        DiagnosticConfidence::High,
+        DiagnosticActionability::RequiresSubstrateFix,
+        detail,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
     )
 }
 
@@ -4003,10 +4130,10 @@ fn missing_qemu_runtime_diagnostic(run_id: &str, family_id: &str) -> DiagnosticR
         DiagnosticSeverity::High,
         DiagnosticConfidence::High,
         DiagnosticActionability::RequiresSubstrateFix,
-        format!("no compatible QEMU executable was found for family {family_id}"),
+        format!("no executable service or fat-qemu-direct wrapper for {family_id}. Stock QEMU cannot run the wrapper protocol"),
         Vec::new(),
         Vec::new(),
-        vec!["install the required QEMU system emulator and rerun `fat doctor`".to_string()],
+        vec!["check the service executable or select a compatible system profile".to_string()],
     )
 }
 
@@ -4365,9 +4492,10 @@ mod tests {
     use super::{
         assemble_native_system_partitions, docker_ext2_args, final_pack_capability_report,
         locate_native_system_rootfs, materialize_native_system_guest_adaptations,
-        materialize_native_system_recipe_transforms, native_system_init_handoff_candidates,
-        native_system_preinit_script, native_system_script_init, sha256_file_hex,
-        validate_ext2_builder_image, verify_native_system_kernel_identity, LogicalSubstrateKind,
+        materialize_native_system_recipe_transforms, missing_kernel_asset,
+        native_system_init_handoff_candidates, native_system_preinit_script,
+        native_system_script_init, sha256_file_hex, validate_ext2_builder_image,
+        verify_native_system_kernel_identity, LogicalSubstrateKind,
     };
     use fat_core::rehosting_pack::PackPartitionRole;
     use fat_core::rehosting_pack_overlay::PackOverlay;
@@ -4389,6 +4517,132 @@ mod tests {
             SubstratePreference::SystemFirst,
             SubstrateKind::System,
         )
+    }
+
+    #[test]
+    fn recorded_snapshots_do_not_supply_live_listener_evidence() {
+        use super::{
+            runtime_validation_snapshot, ArtifactKind, ArtifactRecord, ArtifactRetentionPolicy,
+            ReadinessReport, RunOrigin, RunStatus, RuntimeSurfaceRecord, SurfaceReadiness,
+        };
+        use fat_core::runs::{RunRecord, SubstrateKind};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("capture.json");
+        let run = RunRecord::new(
+            "session",
+            "recipe",
+            "qemu-direct",
+            SubstrateKind::NativeHost,
+            1,
+            RunOrigin::Manual,
+        )
+        .with_status(RunStatus::Running);
+        let mut report =
+            ReadinessReport::new("project", "target", "session", &run.run_id, vec![], vec![]);
+        let artifact = |kind| {
+            ArtifactRecord::new(
+                "project",
+                "target",
+                "session",
+                &run.run_id,
+                ArtifactKind::RuntimeCapture,
+                kind,
+                "fat",
+                "observe",
+                "unix-ms:1",
+                path.to_str().unwrap(),
+                "application/json",
+                0,
+                None,
+                "recorded",
+                ArtifactRetentionPolicy::Session,
+            )
+        };
+        let captures = [artifact("service-snapshot"), artifact("network-snapshot")];
+        let mut saved = serde_json::json!({
+            "session_id": "session", "run_id": run.run_id, "backend_id": "qemu-direct",
+            "substrate_kind": "native-host", "endpoints": [], "services": [],
+        });
+        let empty = saved.to_string();
+        saved["endpoints"] = serde_json::json!([{
+            "surface_kind": "service", "host": "localhost", "name": "web",
+            "port": 8080, "target_port": 80
+        }]);
+        saved["services"] = serde_json::json!([{
+            "name": "web", "endpoint": "localhost:8080", "source_kind": "runtime-endpoint"
+        }]);
+        let legacy = saved.to_string();
+        saved["session_context"] = serde_json::json!({
+            "run_status": "completed", "network_source": "saved-endpoints"
+        });
+        for contents in [
+            None,
+            Some("{".into()),
+            Some(empty),
+            Some(legacy),
+            Some(saved.to_string()),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let snapshot = runtime_validation_snapshot(&report, &run, &captures, None, &[]);
+            assert!(snapshot.service_snapshot_present && snapshot.network_snapshot_present);
+            assert!(!snapshot.service_surface_ready);
+            assert!(!snapshot.service_listener_bound);
+            assert!(snapshot.listener_ports.is_empty());
+        }
+
+        report.surfaces.push(
+            RuntimeSurfaceRecord::new(
+                "project",
+                "target",
+                "session",
+                &run.run_id,
+                "current",
+                "service",
+                "localhost:443",
+                SurfaceReadiness::Ready,
+            )
+            .with_host("localhost")
+            .with_port(443),
+        );
+        let connected = super::select_http_probe_target(&report).unwrap();
+        let other_host = RuntimeSurfaceRecord::new(
+            "project",
+            "target",
+            "session",
+            &run.run_id,
+            "current",
+            "service",
+            "other:443",
+            SurfaceReadiness::Ready,
+        )
+        .with_host("other")
+        .with_port(443);
+        report.surfaces.push(other_host);
+        let current = runtime_validation_snapshot(&report, &run, &captures, Some(&connected), &[]);
+        assert!(current.service_surface_ready && current.service_listener_bound);
+        assert_eq!(current.listener_ports, [443]);
+        assert_eq!(
+            current.listener_surface_ids,
+            [report.surfaces[0].surface_id.clone()]
+        );
+
+        let assert_unverified = |run: &RunRecord, report: &ReadinessReport, measured| {
+            let snapshot = runtime_validation_snapshot(report, run, &captures, measured, &[]);
+            assert!(!snapshot.service_surface_ready);
+            assert!(!snapshot.service_listener_bound);
+            assert!(snapshot.listener_ports.is_empty());
+        };
+        assert_unverified(&run, &report, None);
+        let completed = run.clone().with_status(RunStatus::Completed);
+        assert_unverified(&completed, &report, Some(&connected));
+        report.surfaces[0].kind = "port-forward".into();
+        assert_unverified(&run, &report, Some(&connected));
+        report.surfaces[0].kind = "service".into();
+        report.surfaces[0].port = Some(444);
+        assert_unverified(&run, &report, Some(&connected));
     }
 
     #[cfg(unix)]
@@ -4543,10 +4797,53 @@ mod tests {
     }
 
     #[test]
+    fn service_candidates_never_cross_word_size_or_byte_order() {
+        for arch in ["arm64", "aarch64"] {
+            assert_eq!(
+                super::qemu_user_candidates_for_arch(arch),
+                &["qemu-aarch64"]
+            );
+        }
+        assert_eq!(
+            super::qemu_user_candidates_for_arch("mipsel"),
+            &["qemu-mipsel"]
+        );
+        assert!(super::qemu_user_candidates_for_arch("unknown").is_empty());
+    }
+
+    #[test]
     fn native_system_script_init_classifies_rcs_and_preinit_as_scripts() {
         assert!(native_system_script_init("/etc/init.d/rcS"));
         assert!(native_system_script_init("/sbin/preinit"));
         assert!(!native_system_script_init("/sbin/init"));
+    }
+
+    #[test]
+    fn missing_kernel_guidance_distinguishes_external_and_managed_inputs() {
+        let mut profile = fat_emulate::kernel_catalog::KernelProfile::new(
+            "mipsel-external",
+            "mipsel",
+            "linux-",
+            1,
+            "vmlinux.mipsel.4",
+            "external-required",
+            "operator supplied",
+        );
+        let path = std::path::Path::new("profiles/kernels/vmlinux.mipsel.4");
+        let message = missing_kernel_asset(&profile, path);
+        for hint in [
+            "external kernel",
+            "vmlinux.mipsel.4",
+            "FAT_SYSTEM_KERNEL_DIR",
+            "FAT_SYSTEM_KERNEL_SHA256",
+            "fat kernel recipes",
+            "fat kernel install --bundle",
+            "profiles/kernels/README.md",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
+        profile.support_tier = "experimental".into();
+        assert!(!missing_kernel_asset(&profile, path).contains("FAT_SYSTEM_KERNEL_SHA256"));
     }
 
     #[test]
@@ -4567,6 +4864,8 @@ mod tests {
         let missing = verify_native_system_kernel_identity(&profile, &kernel, None)
             .expect_err("external kernel without expected digest");
         assert!(missing.contains("FAT_SYSTEM_KERNEL_SHA256"), "{missing}");
+        assert!(missing.contains("shasum -a 256"), "{missing}");
+        assert!(missing.contains("sha256sum"), "{missing}");
 
         let actual = sha256_file_hex(&kernel).expect("digest");
         let mismatch =
@@ -5385,7 +5684,9 @@ fn launch_qemu_direct_session(
     probe: &impl CommandProbe,
 ) -> DynResult<()> {
     let readiness_goals = plan.readiness_goals.clone();
-    let Some(qemu_binary) = find_first_command(probe, qemu_candidates_for_family(family_id)) else {
+    // This legacy adapter speaks FAT's --family/--placement protocol.
+    // A stock qemu-system-* binary cannot consume these arguments.
+    let Some(qemu_binary) = probe.command_path("fat-qemu-direct") else {
         let run_id = plan.run.record.run_id.clone();
         return persist_failed_launch(
             project_dir,
@@ -5484,6 +5785,7 @@ fn launch_qemu_direct_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        &[],
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -5976,6 +6278,13 @@ fn prepare_managed_linux_vm_session(
         project_record,
         active.session_record().session_id.as_str(),
         active.run_record().run_id.as_str(),
+        if upstream_launch_result.is_some() {
+            // Only the upstream observation contains the services reached
+            // during this launch. The planned forwards are separate.
+            &runtime_status.endpoints
+        } else {
+            &[]
+        },
     )?;
     let view = load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
         .expect("runtime view");
@@ -6192,7 +6501,7 @@ fn stop_managed_linux_vm_session(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string())
+        .stopped_at(current_timestamp_string())
         .with_supervisor_runtime(None, None, None);
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
@@ -6274,18 +6583,61 @@ fn stop_native_system_session(
     store: &RuntimeStore,
     view: crate::run_cmd::RuntimeView,
 ) -> DynResult<()> {
-    let was_running = view.run.status == fat_core::runs::RunStatus::Running;
+    // Stop must not depend on serial log parsing or guest health. Only refresh
+    // a dead leader to preserve its failed-run diagnostic and status.
+    let view = if view.run.status == RunStatus::Running
+        && view
+            .run
+            .supervisor_pid
+            .is_some_and(|pid| !process_is_running(pid))
+    {
+        if view
+            .run
+            .supervisor_pid
+            .is_some_and(process_group_is_running)
+        {
+            return Err(
+                "native process group remains without its recorded leader. Cannot verify ownership"
+                    .into(),
+            );
+        }
+        refresh_native_system_status(project_dir, store, view)?
+    } else {
+        view
+    };
     let supervisor_pid = view.run.supervisor_pid;
-    terminate_native_system_supervisor(supervisor_pid)?;
-    let process_running = supervisor_pid.is_some_and(process_is_running);
-    if process_running {
-        return Err(format!(
-            "native-host system process {} is still running after stop",
-            supervisor_pid.unwrap_or_default()
-        )
-        .into());
-    }
+    let stopped = if matches!(
+        view.run.status,
+        RunStatus::Launching | RunStatus::Running | RunStatus::DegradedRunning
+    ) {
+        let pid = supervisor_pid.ok_or("cannot verify native stop: no process ID was recorded")?;
+        let identity = view.run.supervisor_identity.as_deref().ok_or_else(|| {
+            format!("cannot verify ownership of native process {pid}: missing launch identity. No signal sent")
+        })?;
+        terminate_process_group(
+            pid,
+            "native-host system",
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Some(identity),
+        )?;
+        if process_is_running(pid) {
+            return Err(
+                format!("native-host system process {pid} is still running after stop").into(),
+            );
+        }
+        Some(pid)
+    } else if supervisor_pid.is_some_and(process_is_running) {
+        return Err("the recorded run is inactive but its PID is live. Refusing to signal an unowned process".into());
+    } else {
+        None
+    };
     let removed_sockets = cleanup_native_system_sockets(&view)?;
+    if stopped.is_none() && removed_sockets.is_empty() {
+        // A repeated stop should preserve the original termination evidence.
+        println!("stop: no active native process recorded");
+        return Ok(());
+    }
     let project_record = load_project(&ProjectDb::open(project_dir)?, project_dir)?;
     write_runtime_state_artifact(
         store,
@@ -6298,18 +6650,19 @@ fn stop_native_system_session(
         "native-host system stop verification",
         &serde_json::to_string_pretty(&serde_json::json!({
             "supervisor_pid": supervisor_pid,
-            "termination_requested": supervisor_pid.is_some(),
-            "process_running": process_running,
+            "termination_requested": stopped.is_some(),
+            "process_running": false,
             "removed_sockets": removed_sockets,
             "verified_at": current_timestamp_string(),
         }))?,
     )?;
-    if was_running {
-        complete_supervised_session_stop(project_dir, store, view)
+    if let Some(pid) = stopped {
+        complete_supervised_session_stop(project_dir, store, view)?;
+        println!("status: completed\nstop: verified\nprocess: {pid} exited");
     } else {
-        print!("{}", render_runtime_view("", &view));
-        Ok(())
+        println!("stop: cleaned up {} native sockets", removed_sockets.len());
     }
+    Ok(())
 }
 
 fn cleanup_native_system_sockets(view: &crate::run_cmd::RuntimeView) -> DynResult<Vec<String>> {
@@ -6377,14 +6730,16 @@ fn stop_emux_session(
             .into())
         }
     }
-    complete_supervised_session_stop(project_dir, store, view)
+    let stopped = complete_supervised_session_stop(project_dir, store, view)?;
+    print!("{}", render_runtime_view("", &stopped));
+    Ok(())
 }
 
 fn complete_supervised_session_stop(
     project_dir: &Path,
     store: &RuntimeStore,
     view: crate::run_cmd::RuntimeView,
-) -> DynResult<()> {
+) -> DynResult<crate::run_cmd::RuntimeView> {
     let session = fat_emulate::EmulationSession::new(
         view.session.session_id.clone(),
         view.session,
@@ -6392,7 +6747,7 @@ fn complete_supervised_session_stop(
     );
     let active = session
         .into_active_run()
-        .completed_at(current_timestamp_string())
+        .stopped_at(current_timestamp_string())
         .with_supervisor_runtime(None, None, None);
     store.write_session(active.session_record())?;
     store.write_run(active.run_record())?;
@@ -6402,15 +6757,8 @@ fn complete_supervised_session_stop(
         &active.session_record().session_id,
         &active.run_record().run_id,
     )?;
-    print!(
-        "{}",
-        render_runtime_view(
-            "",
-            &load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
-                .expect("runtime view"),
-        )
-    );
-    Ok(())
+    load_runtime_view(store, Some(active.session_record().session_id.as_str()))?
+        .ok_or_else(|| "session disappeared after stop".into())
 }
 
 fn emux_dir_from_env() -> Option<PathBuf> {
@@ -7081,33 +7429,14 @@ fn architecture_for_signals(signals: &[String]) -> String {
     "unknown".to_string()
 }
 
-fn qemu_candidates_for_family(family_id: &str) -> &'static [&'static str] {
-    match family_id {
-        "linux-router-arm" | "linux-medical-appliance-arm" => {
-            &["qemu-system-arm", "qemu-system-aarch64"]
-        }
-        "linux-gateway-arm64" => &["qemu-system-aarch64", "qemu-system-arm"],
-        "linux-router-mips" | "linux-camera-mips" => &[
-            "qemu-system-mipsel",
-            "qemu-system-mips",
-            "qemu-system-mipseb",
-        ],
-        _ => &[
-            "qemu-system-arm",
-            "qemu-system-aarch64",
-            "qemu-system-mipsel",
-        ],
-    }
-}
-
 fn qemu_user_candidates_for_arch(architecture: &str) -> &'static [&'static str] {
     match architecture {
         "armel" | "armhf" | "arm" => &["qemu-arm"],
-        "aarch64" | "arm64" => &["qemu-aarch64", "qemu-arm"],
-        "mipsel" => &["qemu-mipsel", "qemu-mips"],
+        "aarch64" | "arm64" => &["qemu-aarch64"],
+        "mipsel" => &["qemu-mipsel"],
         "mips" | "mipseb" => &["qemu-mips", "qemu-mipseb"],
         "x86_64" => &["qemu-x86_64"],
-        _ => &["qemu-arm", "qemu-aarch64", "qemu-mipsel", "qemu-mips"],
+        _ => &[],
     }
 }
 
@@ -7248,7 +7577,7 @@ fn attempt_idle_stop(
         view.session,
         fat_emulate::EmulationRun::new(view.run),
     );
-    let completed = session.into_active_run().completed_at(stopped_at.clone());
+    let completed = session.into_active_run().stopped_at(stopped_at.clone());
     let _ = store.write_session(completed.session_record());
     let _ = store.write_run(completed.run_record());
     let _ = store.append_diagnostic_index(&DiagnosticRecord::new(
@@ -7308,6 +7637,7 @@ pub fn terminate_native_system_supervisor(supervisor_pid: Option<u32>) -> DynRes
         "native-host system",
         Duration::from_secs(5),
         Duration::from_secs(2),
+        None,
     )
 }
 
@@ -7320,6 +7650,7 @@ pub fn terminate_emux_supervisor(supervisor_pid: Option<u32>) -> DynResult<()> {
         "EmuX",
         Duration::from_secs(2),
         Duration::from_secs(2),
+        None,
     )
 }
 
@@ -7335,7 +7666,20 @@ fn terminate_process_group(
     label: &str,
     terminate_grace: Duration,
     kill_grace: Duration,
+    expected_identity: Option<&str>,
 ) -> DynResult<()> {
+    let verify_owner = || -> DynResult<()> {
+        if let Some(expected) = expected_identity
+            && fat_backend::native_host::supervisor_identity(process_group_id).as_deref()
+                != Some(expected)
+        {
+            return Err(format!(
+                "cannot verify ownership of native process {process_group_id}: stale PID or changed process group. Refusing to signal"
+            ).into());
+        }
+        Ok(())
+    };
+    verify_owner()?;
     if let Err(err) = signal_process_group(process_group_id, terminate_signal()) {
         if !matches!(err.raw_os_error(), Some(code) if code == no_such_process_code()) {
             return Err(format!(
@@ -7349,6 +7693,7 @@ fn terminate_process_group(
         return Ok(());
     }
 
+    verify_owner()?;
     if let Err(err) = signal_process_group(process_group_id, kill_signal()) {
         if !matches!(err.raw_os_error(), Some(code) if code == no_such_process_code()) {
             return Err(format!(
@@ -8709,6 +9054,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("group should terminate");
 
@@ -8723,6 +9069,7 @@ mod termination_tests {
             "test",
             Duration::from_secs(2),
             Duration::from_secs(2),
+            None,
         )
         .expect("first stop terminates the group");
 
@@ -8733,6 +9080,7 @@ mod termination_tests {
             "test",
             Duration::from_millis(200),
             Duration::from_millis(200),
+            None,
         )
         .expect("an absent group is not a failure");
     }

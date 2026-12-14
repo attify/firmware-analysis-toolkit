@@ -2,6 +2,7 @@ use crate::schema_versions;
 use fat_analyze::image_measurements::measure_repetition;
 use fat_core::mcu_inspection::RepetitionMeasurements;
 use serde::Serialize;
+use std::io::Cursor;
 use std::path::Path;
 
 type DynResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -18,9 +19,68 @@ pub struct EnvelopeReport {
     pub ecb_assessment: String,
     pub reason: String,
     pub evidence: Vec<String>,
+    // Retain the legacy key. This heuristic does not parse a header boundary.
     pub likely_plaintext_header_len: Option<usize>,
+    pub lower_entropy_prefix_len: Option<usize>,
     pub reference_prefix_len: Option<usize>,
     pub repetition: RepetitionMeasurements,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip: Option<ZipMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ZipMetadata {
+    entries: usize,
+    deflated_entries: usize,
+    encrypted_entries: usize,
+}
+
+// Restrict this probe to standalone ZIPs with a bounded, conventional
+// directory. The footer only sets a budget. The ZIP reader must independently
+// agree on the directory and validate the local headers and member bounds.
+fn zip_metadata(bytes: &[u8]) -> Option<ZipMetadata> {
+    const FOOTER: usize = 22;
+    if !bytes.starts_with(b"PK\x03\x04") && !bytes.starts_with(b"PK\x05\x06") {
+        return None;
+    }
+    let tail = &bytes[bytes.len().saturating_sub(FOOTER + u16::MAX as usize)..];
+    let pos = tail
+        .windows(FOOTER)
+        .rposition(|w| w.starts_with(b"PK\x05\x06"))?;
+    let end = &tail[pos..];
+    let count = usize::from(u16::from_le_bytes([end[10], end[11]]));
+    let size = u32::from_le_bytes(end[12..16].try_into().ok()?);
+    let start = u32::from_le_bytes(end[16..20].try_into().ok()?);
+    let comment = usize::from(u16::from_le_bytes([end[20], end[21]]));
+    if (count == 0 && end.len() != bytes.len())
+        || count > 4096
+        || size > 4 * 1024 * 1024
+        || end.len() != FOOTER + comment
+        || start.checked_add(size)? as usize != bytes.len() - end.len()
+    {
+        return None;
+    }
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    if archive.offset() != 0
+        || archive.len() != count
+        || archive.central_directory_start() != u64::from(start)
+    {
+        return None;
+    }
+    archive.validate_header_consistency().ok()?;
+    let mut metadata = ZipMetadata {
+        entries: count,
+        deflated_entries: 0,
+        encrypted_entries: 0,
+    };
+    for i in 0..count {
+        let entry = archive.by_index_data(i).ok()?;
+        metadata.deflated_entries +=
+            usize::from(entry.compression() == zip::CompressionMethod::Deflated);
+        metadata.encrypted_entries += usize::from(entry.encrypted());
+    }
+    Some(metadata)
 }
 
 impl EnvelopeReport {
@@ -36,8 +96,6 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
     let duplicate_block_count = repetition.duplicate_block_count;
     let total_block_count = repetition.total_block_count;
     let reference_prefix_len = reference.map(|other| common_prefix_len(bytes, other));
-    let likely_plaintext_header_len =
-        reference_prefix_len.or_else(|| detect_plaintext_header_len(bytes, entropy));
 
     let mut evidence = vec![
         format!("Entropy: {:.2}/8.0", entropy),
@@ -67,44 +125,71 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
         evidence.push(format!("Shared prefix with reference: {prefix_len} bytes"));
     }
 
-    if let Some(header_len) = likely_plaintext_header_len {
-        evidence.push(format!("Likely plaintext header span: 0x{header_len:X}"));
+    let lower_entropy_prefix_len = prefix_samples(bytes).and_then(|(first, mean, count)| {
+        evidence.push(format!(
+            "32-byte entropy samples: first {first:.2}, next {count} average {mean:.2} bits/byte"
+        ));
+        (entropy >= 6.5 && first + 1.0 < mean).then_some(32)
+    });
+    if let Some(sample_len) = lower_entropy_prefix_len {
+        evidence.push(format!("Lower-entropy prefix sample: {sample_len} bytes"));
     }
 
-    let (classification, ecb_assessment, confidence, reason) =
-        if total_block_count >= 16 && duplicate_block_count > total_block_count / 4 {
-            (
-                "repetitive-payload".to_string(),
-                "not-indicated".to_string(),
-                0.72,
-                if repetition.unexplained_duplicate_blocks == 0 {
-                    "repeated blocks are fully accounted for by exact copies and uniform fill"
-                        .to_string()
-                } else {
-                    "repeated blocks observed; repetition alone does not establish encryption"
-                        .to_string()
-                },
-            )
-        } else if entropy >= 7.5 && unique_byte_count >= 200 && duplicate_block_count <= 1 {
-            (
-                "opaque-wrapper-likely".to_string(),
-                if total_block_count >= 16 {
-                    "ecb-unlikely".to_string()
-                } else {
-                    "insufficient-block-evidence".to_string()
-                },
-                0.93,
-                "high entropy with minimal repeated AES-sized blocks suggests an opaque wrapper"
-                    .to_string(),
-            )
-        } else {
-            (
-                "structured-or-plaintext-like".to_string(),
-                "not-indicated".to_string(),
-                0.61,
-                "the byte distribution looks more structured than encrypted".to_string(),
-            )
-        };
+    let zip = zip_metadata(bytes);
+    let (classification, ecb_assessment, confidence, reason) = if let Some(metadata) = &zip {
+        evidence.insert(
+            1,
+            format!(
+                "ZIP entries: {} total, {} DEFLATE, {} with encryption flag",
+                metadata.entries, metadata.deflated_entries, metadata.encrypted_entries
+            ),
+        );
+        (
+            "zip-archive".to_string(),
+            "not-assessed".to_string(),
+            1.0,
+            "ZIP directory and local headers agree".to_string(),
+        )
+    } else if total_block_count >= 16 && duplicate_block_count > total_block_count / 4 {
+        (
+            "repetitive-payload".to_string(),
+            "not-indicated".to_string(),
+            0.72,
+            if repetition.unexplained_duplicate_blocks == 0 {
+                "repeated blocks are fully accounted for by exact copies and uniform fill"
+                    .to_string()
+            } else {
+                "repeated blocks observed; repetition alone does not establish encryption"
+                    .to_string()
+            },
+        )
+    } else if entropy >= 7.5 && unique_byte_count >= 200 && duplicate_block_count <= 1 {
+        (
+            "opaque-wrapper-likely".to_string(),
+            if total_block_count >= 16 {
+                "ecb-unlikely".to_string()
+            } else {
+                "insufficient-block-evidence".to_string()
+            },
+            0.93,
+            "high entropy with minimal repeated AES-sized blocks suggests an opaque wrapper"
+                .to_string(),
+        )
+    } else if entropy >= 7.5 {
+        (
+            "high-entropy".to_string(),
+            "not-assessed".to_string(),
+            0.0,
+            "byte frequencies alone cannot distinguish compression from encryption".to_string(),
+        )
+    } else {
+        (
+            "structured-or-plaintext-like".to_string(),
+            "not-indicated".to_string(),
+            0.61,
+            "the byte distribution looks more structured than encrypted".to_string(),
+        )
+    };
 
     EnvelopeReport {
         schema_version: schema_versions::ENVELOPE_ANALYSIS_V1,
@@ -117,9 +202,11 @@ pub fn analyze_envelope(bytes: &[u8], reference: Option<&[u8]>) -> EnvelopeRepor
         ecb_assessment,
         reason,
         evidence,
-        likely_plaintext_header_len,
+        likely_plaintext_header_len: None,
+        lower_entropy_prefix_len,
         reference_prefix_len,
         repetition,
+        zip,
     }
 }
 
@@ -166,10 +253,13 @@ pub fn render_report(file: &Path, report: &EnvelopeReport, has_reference: bool) 
         ),
     };
 
-    let mut lines = vec![format!(
-        "{dot} {classification} · confidence {}",
-        palette.bar(report.confidence as f32, 12)
-    )];
+    let mut lines = vec![match report.classification.as_str() {
+        "zip-archive" | "high-entropy" => format!("{dot} {classification}"),
+        _ => format!(
+            "{dot} {classification} · confidence {}",
+            palette.bar(report.confidence as f32, 12)
+        ),
+    }];
     lines.push(format!("· {}", palette.muted(&report.reason)));
     lines.push(format!(
         "{} · {}",
@@ -196,6 +286,8 @@ pub fn render_classification(classification: &str) -> &str {
     match classification {
         "opaque-wrapper-likely" => "Opaque wrapper likely",
         "repetitive-payload" => "Repetitive payload",
+        "zip-archive" => "ZIP archive",
+        "high-entropy" => "High entropy, contents undetermined",
         _ => "Structured or plaintext-like",
     }
 }
@@ -234,19 +326,17 @@ fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
         .count()
 }
 
-fn detect_plaintext_header_len(bytes: &[u8], total_entropy: f64) -> Option<usize> {
-    if bytes.len() < 96 {
+// A 32-byte sample can have at most 5 bits/byte of empirical entropy.
+// Comparing it with a single large window biases even uniform random data.
+fn prefix_samples(bytes: &[u8]) -> Option<(f64, f64, usize)> {
+    let mut samples = bytes.chunks_exact(32);
+    let first = shannon_entropy(samples.next()?);
+    let count = samples.len().min(32);
+    if count < 2 {
         return None;
     }
-    let header = &bytes[..32];
-    let body = &bytes[32..usize::min(bytes.len(), 32 + 1024)];
-    let header_entropy = shannon_entropy(header);
-    let body_entropy = shannon_entropy(body);
-    if header_entropy + 1.0 < body_entropy && total_entropy >= 6.5 {
-        Some(32)
-    } else {
-        None
-    }
+    let mean = samples.take(count).map(shannon_entropy).sum::<f64>() / count as f64;
+    Some((first, mean, count))
 }
 
 #[cfg(test)]
@@ -354,6 +444,18 @@ mod tests {
     }
 
     #[test]
+    fn uniformly_distributed_bytes_have_no_low_entropy_prefix() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        let report = analyze_envelope(&bytes, None);
+        assert_eq!(report.lower_entropy_prefix_len, None);
+        assert!(report
+            .evidence
+            .iter()
+            .any(|s| s.contains("first 5.00, next 32 average 5.00")));
+        assert!(super::prefix_samples(&bytes[..95]).is_none());
+    }
+
+    #[test]
     fn reference_comparison_reports_longest_common_prefix() {
         let mut left = vec![0x55, 0xAA, 0x01, 0x02];
         left.extend_from_slice(&pseudo_random_bytes(512));
@@ -362,6 +464,8 @@ mod tests {
 
         let report = analyze_envelope(&left, Some(&right));
         assert_eq!(report.reference_prefix_len, Some(4));
+        assert_eq!(report.likely_plaintext_header_len, None);
+        assert_eq!(report.lower_entropy_prefix_len, None);
     }
 
     #[test]

@@ -72,6 +72,12 @@ impl ActiveRun {
         self
     }
 
+    pub fn with_native_supervisor(mut self, pid: u32, identity: String) -> Self {
+        self.session.run.record.supervisor_pid = Some(pid);
+        self.session.run.record.supervisor_identity = Some(identity);
+        self
+    }
+
     pub fn preparing_at(self, updated_at: impl Into<String>) -> Self {
         self.transition(
             SessionStatus::Active,
@@ -131,7 +137,17 @@ impl ActiveRun {
         )
     }
 
+    /// Ending a process is independent of satisfying the requested goals.
+    pub fn stopped_at(self, updated_at: impl Into<String>) -> Self {
+        let progress = self.session_record().progress;
+        self.finish_at(updated_at, progress)
+    }
+
     pub fn completed_at(self, updated_at: impl Into<String>) -> Self {
+        self.finish_at(updated_at, GoalProgress::Achieved)
+    }
+
+    fn finish_at(self, updated_at: impl Into<String>, progress: GoalProgress) -> Self {
         let updated_at = updated_at.into();
         let started_at = self
             .run_record()
@@ -140,7 +156,7 @@ impl ActiveRun {
             .unwrap_or_else(|| updated_at.clone());
         self.transition(
             SessionStatus::Completed,
-            GoalProgress::Achieved,
+            progress,
             RunStatus::Completed,
             updated_at.clone(),
             Some(started_at),

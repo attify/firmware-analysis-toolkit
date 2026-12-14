@@ -1544,6 +1544,8 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
         debug_surfaces_stdout.contains("surface count: 2"),
         "{debug_surfaces_stdout}"
     );
+    // The upstream fixture confirms only the direct service. A separate
+    // declared host forward has no matching observation.
     assert!(
         debug_surfaces_stdout
             .contains("surface port-80 [service] state=validated: http://192.168.0.1:80"),
@@ -1551,7 +1553,7 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
     );
     assert!(
         debug_surfaces_stdout
-            .contains("surface port-8080 [forwarded-port] state=validated: 127.0.0.1:8080"),
+            .contains("surface port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"),
         "{debug_surfaces_stdout}"
     );
 }

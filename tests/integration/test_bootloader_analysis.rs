@@ -303,6 +303,94 @@ fn native_scanner_reports_one_header_per_jffs2_node_run() {
 }
 
 #[test]
+fn jffs2_empty_blocks_do_not_mask_a_later_filesystem() {
+    use firmware_formats::{jffs2_fixture, FixtureEndian::*};
+    for order in [Little, Big] {
+        let image = jffs2_fixture(order);
+        let mut bytes = vec![0xff; 4 * 65_536];
+        for block in bytes.chunks_exact_mut(65_536) {
+            block[..12].copy_from_slice(&image[..12]);
+        }
+        bytes.extend([0xff; 16]);
+        let offset = bytes.len() as u64;
+        bytes.extend(image);
+        let scan = fat_analyze::firmware_formats::scan(&bytes);
+        assert_eq!(scan.filesystem_headers.len(), 1);
+        assert_eq!(scan.filesystem_headers[0].offset, offset);
+    }
+}
+
+#[test]
+fn jffs2_layout_excludes_erased_tail_from_the_observed_span() {
+    let mut image = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    let extent = image.len() as u64;
+    image.extend([0xff; 4096]);
+    let snapshot = fat_analyze::bootloader::analyze_firmware_bytes(&image).unwrap();
+    let layout =
+        fat_analyze::bootloader::build_layout_report_with_bytes(&snapshot, &image).unwrap();
+    let run = layout.regions.iter().find(|r| r.format == "jffs2").unwrap();
+    assert_eq!(run.end_offset, Some(extent));
+    assert!(!run.fills_to_eof);
+    assert_eq!(run.span_source.as_deref(), Some("observed JFFS2 node run"));
+}
+
+#[test]
+fn jffs2_extent_stops_at_last_valid_node_and_preserves_other_formats() {
+    use firmware_formats::{
+        cpio_newc_fixture, jffs2_fixture, set_jffs2_second_totlen, FixtureEndian::*,
+    };
+    for order in [Little, Big] {
+        let base = jffs2_fixture(order);
+        for tail in [
+            vec![0xff; 11],
+            vec![0xff; 12],
+            vec![0xff; 65536],
+            [vec![0xff; 4096], vec![0; 16]].concat(),
+        ] {
+            let scan = fat_analyze::firmware_formats::scan(&[base.clone(), tail].concat());
+            assert_eq!(
+                scan.filesystem_headers[0].image_size,
+                Some(base.len() as u64)
+            );
+        }
+        let mut image = base.clone();
+        image.push(1);
+        set_jffs2_second_totlen(&mut image, order, 69);
+        let scan = fat_analyze::firmware_formats::scan(&image);
+        assert_eq!(scan.filesystem_headers[0].image_size, Some(81));
+
+        let archive = cpio_newc_fixture();
+        let mut nested = base.clone();
+        set_jffs2_second_totlen(&mut nested, order, 68 + archive.len() as u32);
+        nested.extend_from_slice(&archive);
+        let scan = fat_analyze::firmware_formats::scan(&nested);
+        assert!(scan
+            .filesystem_headers
+            .iter()
+            .any(|h| h.format == "cpio-newc" && h.offset == base.len() as u64));
+    }
+}
+
+#[test]
+fn jffs2_walk_matches_reconstruction_across_gaps_and_obsolete_nodes() {
+    use firmware_formats::{jffs2_fixture, FixtureEndian::*};
+    for order in [Little, Big] {
+        let base = jffs2_fixture(order);
+        let mut obsolete = base[12..].to_vec();
+        obsolete[if matches!(order, Little) { 3 } else { 2 }] &= !0x20;
+        for middle in [vec![0xff], vec![0xff; 65536], obsolete] {
+            let image = [base.clone(), middle, base.clone()].concat();
+            let scan = fat_analyze::firmware_formats::scan(&image);
+            assert_eq!(scan.filesystem_headers.len(), 1);
+            assert_eq!(
+                scan.filesystem_headers[0].image_size,
+                Some(image.len() as u64)
+            );
+        }
+    }
+}
+
+#[test]
 fn native_scanner_accepts_only_structurally_valid_jffs2_runs() {
     for endian in [
         firmware_formats::FixtureEndian::Little,

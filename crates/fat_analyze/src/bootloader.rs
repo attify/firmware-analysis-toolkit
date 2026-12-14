@@ -250,7 +250,10 @@ fn build_layout_report_internal(
             end_offset: exact_region_end(header.offset, size),
             span_is_exact: size.is_some(),
             fills_to_eof: false,
-            span_source: size.map(|_| "validated filesystem image length".to_string()),
+            span_source: size.map(|_| match header.format.as_str() {
+                "jffs2" => "observed JFFS2 node run".to_string(),
+                _ => "validated filesystem image length".to_string(),
+            }),
             original_name: None,
             architecture: None,
             kernel_format: None,

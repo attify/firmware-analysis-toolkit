@@ -6,10 +6,23 @@ Emulation executes untrusted vendor code. Review [Security](../SECURITY.md) firs
 
 ```bash
 fat preflight .fat-projects/firmware
-fat preflight --signal arch:mips --signal web:cgi --json
+fat preflight --signal arch:mips --signal video:onvif --json
 ```
 
 `preflight` ranks emulator backends and reports host readiness from project signals or manual `--signal` values. It does not start firmware.
+
+An ARM userspace and SquashFS can occur on many device types. With only those signals,
+`preflight` reports `unknown` and leaves the backend ranking empty. A CPU-specific
+family requires consistent architecture evidence and a signal for the device role,
+such as ONVIF for a MIPS camera. A tie between eligible families also returns
+`unknown`. The report retains architecture and filesystem inputs with their sources.
+Use `--json` to see all signals and their provenance.
+
+For a project, `preflight --json` includes `boot_mode.mode` and
+`boot_mode.reason`. The mode follows the same artifact checks as
+`bootloader inspect`. Raw hints alone yield `inspect-only`. A primary boot
+set without an extracted bootloader yields `hybrid-boot-chain`. Reports based
+only on `--signal` omit `boot_mode`.
 
 ## Start, inspect, stop
 
@@ -48,6 +61,22 @@ fat observe --help
 
 `debug surfaces` lists current attachable endpoints. `debug shell` attaches to the serial console; it does not supply credentials. `debug monitor` speaks to the QEMU monitor. `debug gdb` connects to the whole-system QEMU stub. `observe` inspects runtime processes, services, networking, shells, maps, and monitors.
 
+`fat observe net --json` and `fat debug suggest --json` include a
+`session_context` object in stdout and the saved report. It records
+`run_status`, `started_at`, `finished_at` and `last_health_check_at`.
+Missing times are `null`. When `network_source` is `saved-endpoints`,
+`network_observed_at` stays `null` because the report reuses the run's endpoints.
+For `emux-helper`, it records when a successful helper query returned,
+using `unix-ms` timestamps. A failed query leaves it `null`.
+The helper lists endpoints without checking their reachability.
+
+Both commands show UTC dates for `unix-ms` times in the text summary.
+Use `--json` for the original timestamps and full session and run IDs.
+For a matching saved readiness record, `observe net` labels the historical
+state as `recorded-state` in text and `recorded_state` in the endpoint JSON.
+The field is absent if there is no match. This value describes the recorded run
+and does not indicate current reachability.
+
 BMC-specific userspace debugging is covered in [BMC session and process debugging](../bmc-session-debugging.md).
 
 ## Instrumentation and traces
@@ -64,3 +93,8 @@ fat probe evaluate --taint taint.json --trace hooks.jsonl --marker FAT_MARKER
 ## Fidelity boundaries
 
 An emulation validator proves only what that validator checked during that run on that backend. A booted userspace does not establish physical sensor fidelity, secure boot, update-signature enforcement, or hardware behavior. Keep the source image hash, profile, adaptations, and observations together when comparing runs.
+## What the host command check covers
+
+An ARM64 gateway requires `qemu-system-aarch64`. Finding an emulator says nothing about whether a matching kernel and machine are installed. User-mode launch also requires an executable service and a matching emulator. FAT rejects unknown user-mode architectures and incompatible word sizes or byte order.
+
+The legacy direct adapter uses a separate wrapper named `fat-qemu-direct` on PATH. FAT does not ship that wrapper. Stock `qemu-system-*` executables belong to the system runner. A CGI directory alone cannot identify an executable service. The Docker Native registry entry has no CLI launch adapter, even on a host with a working Docker daemon.

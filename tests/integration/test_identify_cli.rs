@@ -65,6 +65,84 @@ fn fat_identify_reports_one_jffs2_region_per_node_run() {
 }
 
 #[test]
+fn identify_keeps_crossing_members_visible_and_expands_nested_members() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("members.bin");
+    let order = firmware_formats::FixtureEndian::Little;
+    let gzip = firmware_formats::gzip_payload(b"layout example", "readme");
+    for prefix in [0, 12, gzip.len()] {
+        let mut bytes = firmware_formats::jffs2_fixture(order);
+        firmware_formats::set_jffs2_second_totlen(&mut bytes, order, 68 + prefix as u32);
+        bytes.extend_from_slice(&gzip);
+        std::fs::write(&file, bytes).unwrap();
+        let compact = identify_presentation(&file, "never", false);
+        assert_eq!(compact.contains("gzip"), prefix != gzip.len(), "{compact}");
+        let details = identify_presentation_with_details(&file, "never", false, true);
+        assert!(details.contains("gzip @"), "{details}");
+        assert_eq!(
+            identify_presentation(&file, "never", true),
+            identify_presentation_with_details(&file, "never", true, true)
+        );
+    }
+}
+
+#[test]
+fn identify_structured_overview_groups_nested_content_before_measurements() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("map.bin");
+    let mut image = vec![0xff; 0x1000];
+    write_squashfs_header(&mut image, 0, 0x1000, 2910);
+    let fdt = firmware_formats::fdt_fixture(false).image;
+    image[128..128 + fdt.len()].copy_from_slice(&fdt);
+    let lzma = [
+        0x5d, 0, 0, 0x80, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    image[512..525].copy_from_slice(&lzma);
+    image.extend(firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    image.extend([0xff; 4096]);
+    std::fs::write(&file, image).unwrap();
+    let plain = identify_presentation(&file, "never", false);
+    for field in [
+        "Structured firmware",
+        "4.00 KiB",
+        "↳ FDT",
+        "inside SquashFS",
+        "largest filesystem",
+        "JFFS2",
+        "80 bytes",
+    ] {
+        assert!(plain.contains(field), "missing {field} in {plain}");
+    }
+    for field in [
+        "LZMA",
+        "Repetitive payload",
+        "Dominant rootfs",
+        "inodes",
+        "fills to EOF",
+    ] {
+        assert!(!plain.contains(field), "{field} in {plain}");
+    }
+    assert_eq!(
+        strip_terminal_style(&identify_presentation(&file, "always", false)),
+        plain
+    );
+    let details = identify_presentation_with_details(&file, "never", false, true);
+    assert!(details.find("File layout").unwrap() < details.find("Uniform file range").unwrap());
+    assert!(
+        details.contains("2,910 inodes")
+            && details.contains("LZMA @")
+            && details.contains("end unknown"),
+        "{details}"
+    );
+    assert_eq!(
+        identify_presentation(&file, "never", true),
+        identify_presentation_with_details(&file, "always", true, true)
+    );
+}
+
+#[test]
 fn fat_identify_reports_ubi_with_nested_ubifs() {
     let dir = tempdir().expect("tempdir");
     let firmware = dir.path().join("nand-ubi.bin");
@@ -885,20 +963,24 @@ fn fat_identify_reports_moxa_rom_map_kernel_and_cramfs() {
     );
     let stdout = readable_output(&output.stdout);
     for needle in [
-        "Likely class: structured-firmware-container",
-        "[high]",
+        "Structured firmware",
+        "high confidence",
         "Moxa ROM map",
         "Firmware version: 5.7",
-        "gzip @ 0x00000020",
+        "0x00000020",
+        "gzip",
         "vmlinux.64",
-        "pad @ 0x00000055 .. 0x0000041F",
-        "cramfs @ 0x00000420",
-        "Dominant rootfs",
+        "0x00000055",
+        "Padding",
+        "971 bytes",
+        "0x00000420",
+        "CramFS",
+        "filesystem",
     ] {
         assert!(stdout.contains(needle), "missing {needle} in:\n{stdout}");
     }
     assert!(
-        !stdout.contains("gzip @ 0x000004A0"),
+        !stdout.contains("0x000004A0"),
         "nested gzip must not be a peer hit:\n{stdout}"
     );
     assert!(!stdout.contains("Next steps"), "stdout:\n{stdout}");
@@ -1192,10 +1274,11 @@ fn fat_identify_file_reports_structured_firmware_container() {
     let stdout = readable_output(&output.stdout);
     for needle in [
         "Identification",
-        "Likely class: structured-firmware-container",
-        "Envelope",
-        "Structure",
-        "uimage @ 0x00000000",
+        "Structured firmware",
+        "high confidence",
+        "File layout",
+        "0x00000000",
+        "uImage",
     ] {
         assert!(stdout.contains(needle), "missing {needle} in:\n{stdout}");
     }
@@ -1224,9 +1307,10 @@ fn fat_identify_reports_partition_interpretation_for_split_root_firmware() {
     );
     let stdout = readable_output(&output.stdout);
     for needle in [
-        "squashfs @ 0x001F0040",
+        "0x001F0040",
+        "SquashFS",
         "mtdblock2/rootfs",
-        "squashfs @ 0x005C0040",
+        "0x005C0040",
         "mtdblock3/app",
         "/system",
         "Partitioning",
@@ -1700,10 +1784,7 @@ fn fat_bare_file_path_routes_to_identify() {
     );
     let stdout = readable_output(&output.stdout);
     assert!(stdout.contains("Identification"), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("structured-firmware-container"),
-        "stdout:\n{stdout}"
-    );
+    assert!(stdout.contains("Structured firmware"), "stdout:\n{stdout}");
 }
 
 fn strip_terminal_style(text: &str) -> String {

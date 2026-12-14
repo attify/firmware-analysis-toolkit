@@ -1822,7 +1822,7 @@ fn fat_extract_zero_file_error_includes_repetitive_envelope_measurements() {
 }
 
 #[test]
-fn fat_extract_zero_file_error_includes_plaintext_header_measurement() {
+fn fat_extract_zero_file_error_labels_lower_entropy_sample() {
     let workspace = tempdir().expect("workspace");
     let fake_bin_dir = tempdir().expect("fake bin dir");
     let firmware_path = workspace.path().join("header-and-opaque.bin");
@@ -1850,7 +1850,7 @@ fn fat_extract_zero_file_error_includes_plaintext_header_measurement() {
     for evidence in [
         "classification: opaque-wrapper-likely",
         "ecb_assessment: ecb-unlikely",
-        "likely_plaintext_header_len: 0x20",
+        "lower-entropy prefix sample: 32 bytes",
     ] {
         assert!(stderr.contains(evidence), "missing {evidence}:\n{stderr}");
     }
@@ -2572,6 +2572,8 @@ fn fat_extract_and_analyze_emit_parseable_json() {
 r=_json-demo.bin.extracted/squashfs-root
 mkdir -p "$r/bin" "$r/etc"
 touch "$r/bin/busybox" "$r/etc/inittab"
+touch "$r/etc/sys-kernel-debug.mount" "$r/etc/systemd-journald-kernel.socket"
+touch "_json-demo.bin.extracted/notes"
 exit 0
 "#,
     );
@@ -2603,6 +2605,9 @@ exit 0
     assert!(report["file_count"].as_u64().is_some_and(|count| count > 0));
     assert!(report["rootfs"]["path"].as_str().is_some());
     assert_eq!(report["rootfs"]["filesystem"], "squashfs");
+    assert_eq!(report["rootfs"]["file_count"], 4);
+    assert_eq!(report["file_count"], 5);
+    assert_eq!(report["kernel_paths"], serde_json::json!([]));
     // binwalk recovered a rootfs, so the skip decision is reported too.
     assert!(report["engines"]
         .as_array()
@@ -2613,6 +2618,14 @@ exit 0
             && engine["detail"] == "binwalk already recovered a rootfs"));
 
     let project_dir = only_project_dir(workspace.path());
+
+    // Simulate a cached manifest written by the older substring heuristic.
+    let path_to_manifest = project_dir.join("work/extraction-manifest.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path_to_manifest).unwrap()).unwrap();
+    let root = std::path::Path::new(report["rootfs"]["path"].as_str().unwrap());
+    old["kernel_paths"] = serde_json::json!([root.join("etc/sys-kernel-debug.mount")]);
+    fs::write(&path_to_manifest, serde_json::to_vec(&old).unwrap()).unwrap();
 
     // A cached re-run reports the same shape rather than a bare status line.
     let cached = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -2629,6 +2642,7 @@ exit 0
         serde_json::from_slice(&cached.stdout).expect("cached extract JSON parses");
     assert_eq!(cached_report["status"], "already-extracted");
     assert_eq!(cached_report["engine"], "binwalk");
+    assert_eq!(cached_report["kernel_paths"], serde_json::json!([]));
 
     let analyze = Command::new(env!("CARGO_BIN_EXE_fat"))
         .args([
@@ -2645,9 +2659,12 @@ exit 0
     assert_eq!(analysis["schema"], "fat.analyze.v1");
     assert!(analysis["findings"].as_u64().is_some());
     let signals = analysis["signals"].as_array().expect("signals");
-    assert!(signals
-        .iter()
-        .any(|signal| signal["signal"] == "init:busybox" && signal["provenance"] == "tree-name"));
+    assert!(
+        signals
+            .iter()
+            .any(|signal| signal["signal"] == "busybox:present"
+                && signal["provenance"] == "tree-name")
+    );
 
     let preflight = Command::new(env!("CARGO_BIN_EXE_fat"))
         .args([
@@ -2662,11 +2679,29 @@ exit 0
     let readiness: serde_json::Value =
         serde_json::from_slice(&preflight.stdout).expect("preflight JSON parses");
     assert_eq!(readiness["schema"], "fat.preflight.v1");
-    assert!(readiness["family"]["family_id"].as_str().is_some());
-    assert!(!readiness["backends"]
-        .as_array()
-        .expect("backends")
-        .is_empty());
+    assert_eq!(readiness["signal_evidence"], analysis["signals"]);
+    // The fixture has a SquashFS tree and a BusyBox filename, with no CPU or role.
+    assert_eq!(readiness["family"]["family_id"], "unknown");
+    assert_eq!(readiness["backends"], serde_json::json!([]));
+
+    // Boot discovery reads the same legacy manifest independently. The unit
+    // must not turn an empty kernel list into a hybrid boot recommendation.
+    let plain = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .arg("preflight")
+        .arg(&project_dir)
+        .env("PATH", &path)
+        .env("FAT_COLOR", "never")
+        .output()
+        .expect("fat preflight runs");
+    assert!(plain.status.success(), "{plain:?}");
+    let stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        stdout.contains("boot mode support: inspect-only"),
+        "{stdout}"
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path_to_manifest).unwrap()).unwrap();
+    assert_eq!(persisted, old);
 
     // Default output is unchanged by the flag existing.
     let text = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -2718,6 +2753,68 @@ fn native_extract_recurses_through_containers_and_records_lineage() {
 }
 
 #[test]
+fn partial_recovery_groups_overlapping_attempts_and_preserves_their_offsets() {
+    use firmware_formats::{push_jffs2_node, FixtureEndian::Little};
+    let workspace = tempdir().unwrap();
+    let firmware = workspace.path().join("partial.bin");
+    let mut image = firmware_formats::cramfs_fixture(Little).image;
+    let start = image.len();
+    // Both clean markers reach the same unsupported XREF node.
+    push_jffs2_node(&mut image, Little, 0x2003, 12);
+    push_jffs2_node(&mut image, Little, 0x2003, 12);
+    push_jffs2_node(&mut image, Little, 0xe009, 28);
+    push_jffs2_node(&mut image, Little, 0xe008, 76);
+    push_jffs2_node(&mut image, Little, 0xe002, 68);
+    *image.last_mut().unwrap() ^= 1; // Corrupt the inode CRC, leaving the header intact.
+    fs::write(&firmware, image).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fat"));
+    cmd.current_dir(workspace.path())
+        .arg("extract")
+        .arg(&firmware)
+        .args(["--extractor", "native"]);
+    for (color, columns) in [("never", "48"), ("never", "80"), ("always", "80")] {
+        let output = cmd
+            .env("FAT_COLOR", color)
+            .env("COLUMNS", columns)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.matches("node type 0xe009").count(), 1, "{text}");
+        assert!(
+            text.contains("3 × unsupported JFFS2 node type 0xe009"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 × unsupported JFFS2 node type 0xe008"),
+            "{text}"
+        );
+        assert!(text.contains("1 × invalid JFFS2 inode node CRC"), "{text}");
+        if color == "never" {
+            for line in text
+                .lines()
+                .filter(|line| line.contains(" × ") || line.starts_with("artifact records:"))
+            {
+                assert!(line.chars().count() <= columns.parse().unwrap(), "{line}");
+            }
+        }
+    }
+    let output = cmd.arg("--json").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["recovery_status"], "partial");
+    let artifacts = report["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 6);
+    for (artifact, offset) in artifacts[1..5].iter().zip([0, 12, 24, 52]) {
+        assert_eq!(artifact["offset"], start + offset);
+        assert_eq!(artifact["status"], "unsupported");
+    }
+    assert_eq!(artifacts[5]["offset"], start + 128);
+    assert_eq!(artifacts[5]["status"], "failed");
+}
+
+#[test]
 fn native_selection_does_not_run_external_rootfs_fallback() {
     let workspace = tempdir().unwrap();
     let tools = tempdir().unwrap();
@@ -2753,4 +2850,87 @@ fn native_selection_does_not_run_external_rootfs_fallback() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["recovery_status"], "files_only");
     assert!(json["rootfs"].is_null());
+}
+
+#[test]
+fn unknown_elf_machines_do_not_prove_a_second_architecture() {
+    let workspace = tempdir().unwrap();
+    let image = workspace.path().join("sample.bin");
+    let mut firmware =
+        firmware_formats::cramfs_fixture(firmware_formats::FixtureEndian::Little).image;
+    // An unrelated string in the outer image must never override ELF evidence.
+    firmware.extend_from_slice(b"\0arch/riscv/\0");
+    fs::write(&image, firmware).unwrap();
+    let run = |command: &str, path: &std::path::Path, options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .current_dir(workspace.path())
+            .arg(command)
+            .arg(path)
+            .args(options)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let extracted = run("extract", &image, &["--extractor", "native"]);
+    let project = only_project_dir(workspace.path());
+    let root = std::path::Path::new(extracted["rootfs"]["path"].as_str().unwrap());
+    let header = |machine: u16, is_64: bool| {
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16] = 3; // ET_DYN
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[20] = 1;
+        if is_64 {
+            elf[4] = 2;
+            elf[52] = 64;
+        } else {
+            elf[40] = 52;
+        }
+        elf
+    };
+    let arm = ("armel", header(40, false));
+    let arm64 = ("arm64", header(183, true));
+    let other = ("unknown", header(0xfffe, false));
+    let samples = root.join("samples");
+    for (files, expected) in [
+        (vec![arm], "arch:armel"),
+        (vec![arm, other], "arch:unknown"),
+        (vec![other], "arch:unknown"),
+        (vec![arm, arm64], "arch:mixed"),
+        (vec![arm, arm64, other], "arch:mixed"),
+    ] {
+        fs::create_dir(&samples).unwrap();
+        let mut counts = serde_json::Map::new();
+        for (name, bytes) in files {
+            fs::write(samples.join(name), bytes).unwrap();
+            counts.insert(name.into(), 1.into());
+        }
+        let analysis = run("analyze", &project, &[]);
+        assert_eq!(
+            analysis["elf_architectures"],
+            serde_json::Value::Object(counts)
+        );
+        let summary = fs::read_to_string(project.join("analysis/summary.txt")).unwrap();
+        assert!(
+            summary.contains(&format!("{expected} (measured)")),
+            "{summary}"
+        );
+        assert_eq!(
+            summary.contains("incomplete architecture identification"),
+            analysis["elf_architectures"].get("unknown").is_some()
+        );
+        let preflight = run("preflight", &project, &[]);
+        assert_eq!(preflight["signal_evidence"], analysis["signals"]);
+        let archs: Vec<_> = preflight["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .filter(|s| s.starts_with("arch:"))
+            .collect();
+        assert_eq!(archs, [expected]);
+        fs::remove_dir_all(&samples).unwrap();
+    }
 }

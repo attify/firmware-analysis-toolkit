@@ -10,13 +10,85 @@
   stay in the text and JSON report; `--profile` loads other shell-target
   profiles and `--family` narrows the report.
 
+- `fat simulate temperature` checks an I²C sensor on a virtual STM32F4 in Renode.
+  `fat simulate joint` replays a MuJoCo hinge through the QEMU receiver with
+  optional ROS 2 delivery or offline rosbag2 verification.
+
+- `fat sensor-demo` checks a bundled Cortex-M3 UART receiver in QEMU with a digit trace and a masked interrupt control.
+
+- `observe net` and `debug suggest` include recorded run status, network
+  source and available timestamps in JSON and saved reports.
+
 - Native ESP-IDF partition-table discovery in `identify`, `inspect headers`, and
   `inspect layout`, including custom table locations, optional MD5 validation,
   legacy tables, and separate file offsets and flash addresses.
 
-- `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, text/CSV/JSON output, and two-file symbol diffs.
+- `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, and two-file symbol diffs. The default table shows the 25 largest symbols and hides zero-size, absolute, and undefined entries. Use `--all` to see every match or `--limit N` to set the row count. CSV, JSONL, and JSON include every match by default. Totals count shared bytes once per section and exclude absolute and undefined entries. Text diffs list only changed, added, and removed symbols.
+
+### Changed
+
+- `observe net` and `debug suggest` show UTC times and keep IDs in JSON.
+  Network reports label recorded readiness in text and include each matched
+  endpoint's `recorded_state` in JSON.
+- `inspect bmc` groups matching environment values and puts the FIT
+  configuration and components together. `rehost profiles list` labels
+  profile names, boot modes and machines.
+- `identify` shows structured firmware as a file layout with offsets, sizes,
+  and nested objects. `--details` lists the layout before byte measurements.
 
 ### Fixed
+
+- `fat taint` confirms Reaching Definitions flows on angr 10, reporting
+  `confirmed-rd` instead of `co-occurrence-only`; primary-source findings return
+  to High severity and command-execution flows can reach Critical.
+- `preflight` leaves the device family unknown and skips family-specific backend
+  recommendations when signals are insufficient or conflicting. Reports show
+  architecture and filesystem inputs with their sources.
+- QEMU selection rejects incompatible ARM64 and MIPS fallbacks. Stock QEMU no longer receives legacy wrapper flags, and Docker Native is unavailable for emulation.
+- `analyze` supplies the full inventory of ELF executables and shared objects
+  to plugins and reports the number of records provided.
+- Runtime confidence includes pack goals and distinguishes partial validation.
+  Guest file checks are marked degraded until a runtime collector is available.
+- Finite service launches without a runtime handoff finish with no active
+  endpoints. Stopping a run preserves goal progress.
+- `analyze` measures userspace architecture and counts executables and shared
+  libraries from ELF headers. It distinguishes a configured init path from
+  BusyBox presence. `preflight` reports the architecture signal's source.
+- Kernel selection prefers a verified, compatible managed bundle over an
+  external profile with a stronger family or tier match. Explicit demotions
+  still take priority.
+- `analyze` reserves `arch:mixed` for two or more identified architectures.
+  Unrecognized ELF headers stay visible in the counts and prevent a single
+  architecture guess from incomplete evidence.
+- `bootloader inspect` and `preflight` report `inspect-only` for projects
+  with only raw bootloader hints. Project preflight JSON includes the boot
+  mode and reason.
+- `extract` separates root filesystem totals from all output, reports partial
+  artifact counts and excludes systemd units from kernel candidates.
+- Saved service and network snapshots no longer count as live listener
+  evidence during readiness validation.
+- Native JFFS2 extraction skips device metadata without discarding valid
+  regular files. The extraction summary groups repeated failure reasons.
+- `observe ps` names the selected backend and run status when guest process
+  snapshots are unsupported, and explains the limits of recorded endpoints.
+- `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
+  matched files and wraps long rows. `observe net` and `debug suggest` identify
+  saved endpoints and their recorded run status.
+- `inspect envelope` and `detect-encryption` identify ZIP archives from matching
+  headers and report DEFLATE and encryption flags separately from entropy.
+  Sparse repeats in a high-entropy blob no longer imply plaintext.
+
+- Missing external kernels now report the selected image, separate installation options and digest requirement.
+
+- `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
+  runs across up to 64 KiB of erased padding. Each run ends at its last
+  accepted node. A run does not establish a partition boundary.
+- `data verify` reports the active data version, FAT version and required
+  compatibility range when they disagree, and preserves file integrity errors.
+- `identify` keeps compression members that cross filesystem boundaries visible.
+  Use `--details` to see nested members and headers whose spans are unresolved.
+- `emulate --stop` selects a single active run, verifies native process
+  ownership before signaling, and reports exit separately from saved endpoints.
 
 - `identify`, `inspect headers`, and `inspect layout` report one region per JFFS2
   filesystem instead of one per CRC-valid node, which produced thousands of

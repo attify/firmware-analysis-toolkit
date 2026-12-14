@@ -184,3 +184,18 @@ fn failed_launch_remains_failed_without_becoming_degraded_completed() {
     );
     assert_eq!(failed.diagnostics().len(), 1);
 }
+
+#[test]
+fn stopping_an_unvalidated_run_does_not_award_its_goal() {
+    let run = EmulationPlan::new("stop-only", "qemu-direct", vec![])
+        .unwrap()
+        .launch()
+        .into_active_run()
+        .running_at("unix-ms:10");
+    let previous = run.session_record().progress;
+    let stopped = run.stopped_at("unix-ms:20");
+    assert_eq!(stopped.session_record().progress, previous);
+    assert_eq!(stopped.run_record().goal_progress_delta.to, previous);
+    assert_ne!(previous, GoalProgress::Achieved);
+    assert_eq!(stopped.run_record().status, RunStatus::Completed);
+}

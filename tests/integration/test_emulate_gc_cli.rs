@@ -212,16 +212,10 @@ fn stale_stamp() -> String {
     format!("unix-ms:{millis}")
 }
 
-#[test]
-fn gc_stops_an_idle_session_through_the_real_stop_path() {
-    // `qemu-direct` is the backend a native-host launch actually records. The
-    // sweep used to match on backend names that never included it and reported
-    // "does not support gc stop"; it now goes through the same stop the CLI
-    // performs, so the runtime is really torn down.
-    let dir = tempdir().expect("tempdir");
-    let firmware = dir.path().join("fw.bin");
+fn native_project(dir: &Path) -> std::path::PathBuf {
+    let firmware = dir.join("fw.bin");
     fs::write(&firmware, vec![0u8; 4096]).expect("write firmware");
-    let projects = dir.path().join("projects");
+    let projects = dir.join("projects");
     let created = Command::new(env!("CARGO_BIN_EXE_fat"))
         .arg("new")
         .arg(&firmware)
@@ -235,8 +229,79 @@ fn gc_stops_an_idle_session_through_the_real_stop_path() {
         String::from_utf8_lossy(&created.stderr)
     );
     // The stop path reads project metadata, so the sweep needs a real project.
-    let project = projects.join("fw");
+    projects.join("fw")
+}
 
+#[cfg(unix)]
+#[test]
+fn stop_refuses_ambiguous_missing_and_stale_process_identities() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempdir().expect("tempdir");
+    let project = native_project(dir.path());
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let store = fat_core::runtime_store::RuntimeStore::open(&project).unwrap();
+    for session in ["sess-legacy", "sess-reused"] {
+        write_session(&project, session, &now_stamp());
+        write_run_with_backend(&project, session, "run-live", &pid, "qemu-direct");
+    }
+    let mut reused = store.read_run("sess-reused", "run-live").unwrap();
+    reused.supervisor_identity = Some(format!("{pid}:previous-process"));
+    store.write_run(&reused).unwrap();
+    let stop = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args(["emulate", "--stop", "--project"])
+            .arg(&project)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ambiguous = stop(&[]);
+    let legacy = stop(&["--session-id", "sess-legacy"]);
+    let stale = stop(&["--session-id", "sess-reused"]);
+    let missing = reused.with_supervisor_pid(None);
+    store.write_run(&missing).unwrap();
+    let no_pid = stop(&["--session-id", "sess-reused"]);
+    let still_running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(still_running, "an unrelated process group was signaled");
+    for (result, reason) in [
+        (ambiguous, "--session-id"),
+        (legacy, "missing launch identity"),
+        (stale, "stale PID"),
+        (no_pid, "no process ID was recorded"),
+    ] {
+        assert!(!result.status.success(), "{result:?}");
+        for stream in [&result.stdout, &result.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains("sess-reused"));
+            assert!(!text.contains("sess-legacy"));
+        }
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        read_run_status(&project, "sess-reused", "run-live"),
+        "running"
+    );
+}
+
+#[test]
+fn gc_stops_an_idle_session_through_the_real_stop_path() {
+    // `qemu-direct` is the backend a native-host launch actually records. The
+    // sweep used to match on backend names that never included it and reported
+    // "does not support gc stop"; it now goes through the same stop the CLI
+    // performs, so the runtime is really torn down.
+    let dir = tempdir().expect("tempdir");
+    let project = native_project(dir.path());
     let pid = spawn_reaped_group_leader();
     write_session(&project, "sess-idle", &stale_stamp());
     write_run_with_backend(
@@ -246,6 +311,10 @@ fn gc_stops_an_idle_session_through_the_real_stop_path() {
         &pid.to_string(),
         "qemu-direct",
     );
+    let store = fat_core::runtime_store::RuntimeStore::open(&project).unwrap();
+    let mut run = store.read_run("sess-idle", "run-idle").unwrap();
+    run.supervisor_identity = fat_backend::native_host::supervisor_identity(pid);
+    store.write_run(&run).unwrap();
     fs::create_dir_all(project.join("profiles")).expect("profiles dir");
     fs::write(
         project.join("profiles/emulation.toml"),
@@ -257,7 +326,16 @@ fn gc_stops_an_idle_session_through_the_real_stop_path() {
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(stdout.contains("gc: stopped"), "got:\n{stdout}");
-    assert!(stdout.contains("sess-idle"), "got:\n{stdout}");
+    assert!(stdout.contains("qemu-direct"), "got:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("process: {pid} exited")),
+        "{stdout}"
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("sess-idle"));
+        assert!(!text.contains("run-idle"));
+    }
     assert!(
         !stdout.contains("does not support gc stop"),
         "every backend the CLI can stop should be sweepable, got:\n{stdout}"

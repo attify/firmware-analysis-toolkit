@@ -1801,6 +1801,14 @@ fn explicit_qemu_direct_system_first_overrides_launchable_service_selection() {
     );
 }
 
+fn assert_stop_omits_ids(output: &std::process::Output, session_id: &str, run_id: &str) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(session_id));
+        assert!(!text.contains(run_id));
+    }
+}
+
 #[test]
 fn native_host_system_runner_stop_reaps_qemu_process() {
     let projects_dir = tempdir().expect("projects dir");
@@ -1862,20 +1870,60 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
     assert_eq!(run.status, fat_core::runs::RunStatus::Running);
     assert_process_is_running(supervisor_pid);
 
-    let stop_output = Command::new(env!("CARGO_BIN_EXE_fat"))
-        .env("PATH", path_dir.path())
-        .args([
-            "emulate",
-            "--stop",
-            "--project",
-            project_dir.to_str().expect("project path"),
-            "--session-id",
-            session_id,
-        ])
-        .output()
-        .expect("fat emulate stop runs");
-    assert!(stop_output.status.success(), "{stop_output:?}");
+    // A newer completed run must not hide the live process when --stop has
+    // no explicit session. Preserve its stored endpoint history.
+    let mut finished = store.read_session(session_id).expect("live session");
+    finished.session_id = "sess-finished".into();
+    finished.updated_at = "unix-ms:9999999999999".into();
+    finished.status = fat_core::sessions::SessionStatus::Completed;
+    let mut old_run = run.clone().with_supervisor_pid(None);
+    old_run.session_id = finished.session_id.clone();
+    old_run.status = fat_core::runs::RunStatus::Completed;
+    assert!(old_run.supervisor_identity.is_none());
+    store.write_session(&finished).expect("finished session");
+    store.write_run(&old_run).expect("finished run");
 
+    let stop = || {
+        Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("PATH", path_dir.path())
+            .args([
+                "emulate",
+                "--stop",
+                "--project",
+                project_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("fat emulate stop runs")
+    };
+    let stop_output = stop();
+    let stdout = String::from_utf8_lossy(&stop_output.stdout);
+    if process_is_running(supervisor_pid) {
+        // Clean up our own dummy even if a regression selected the wrong session.
+        let _ = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("PATH", path_dir.path())
+            .args([
+                "emulate",
+                "--stop",
+                "--project",
+                project_dir.to_str().unwrap(),
+                "--session-id",
+                session_id,
+            ])
+            .output();
+        panic!("unqualified stop left the dummy running: {stop_output:?}");
+    }
+    assert!(stop_output.status.success(), "{stop_output:?}");
+    assert_stop_omits_ids(&stop_output, session_id, run_id);
+    assert!(stdout.contains("stop: verified"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("process: {supervisor_pid} exited")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("active endpoints"), "{stdout}");
+    assert_eq!(
+        store.read_run(&finished.session_id, run_id).unwrap(),
+        old_run
+    );
     assert_process_eventually_exits(supervisor_pid);
 
     let session = store.read_session(session_id).expect("session");
@@ -1883,6 +1931,7 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
     assert_eq!(session.status, fat_core::sessions::SessionStatus::Completed);
     assert_eq!(stopped_run.status, fat_core::runs::RunStatus::Completed);
     assert_eq!(stopped_run.supervisor_pid, None);
+    assert_eq!(stopped_run.supervisor_identity, None);
     assert!(stopped_run.finished_at.is_some());
     let stop_state = store
         .run_path(session_id, run_id)
@@ -1890,7 +1939,7 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
         .expect("run parent")
         .join("outputs/native-system-stop-state.json");
     assert!(stop_state.is_file(), "{}", stop_state.display());
-    let stop_state_text = std::fs::read_to_string(stop_state).expect("stop state");
+    let stop_state_text = std::fs::read_to_string(&stop_state).expect("stop state");
     assert!(stop_state_text.contains("\"process_running\": false"));
 
     let mut unrelated = Command::new("/bin/sleep")
@@ -1911,12 +1960,18 @@ fn native_host_system_runner_stop_reaps_qemu_process() {
         .output()
         .expect("second stop runs");
     assert!(second_stop.status.success(), "{second_stop:?}");
+    assert_eq!(
+        std::fs::read_to_string(stop_state).unwrap(),
+        stop_state_text
+    );
     assert!(
         process_is_running(unrelated_pid),
         "idempotent stop must not signal an unrelated process"
     );
     unrelated.kill().expect("terminate unrelated process");
     unrelated.wait().expect("reap unrelated process");
+    assert_stop_omits_ids(&second_stop, session_id, run_id);
+    assert!(String::from_utf8_lossy(&second_stop.stdout).contains("no active native process"));
 }
 
 #[test]
@@ -2038,6 +2093,7 @@ fn native_host_system_runner_status_refreshes_after_qemu_exit() {
     let exited = store.read_run(session_id, run_id).expect("exited run");
     assert_eq!(exited.status, fat_core::runs::RunStatus::Failed);
     assert_eq!(exited.supervisor_pid, None);
+    assert_eq!(exited.supervisor_identity, None);
     assert_eq!(
         exited.health_state,
         fat_core::runs::HealthState::Unreachable
@@ -2064,6 +2120,13 @@ fn native_host_system_runner_status_refreshes_after_qemu_exit() {
         .expect("stale native stop runs");
     assert!(stop_output.status.success(), "{stop_output:?}");
     assert!(owned_socket_paths.iter().all(|path| !path.exists()));
+    assert_stop_omits_ids(&stop_output, session_id, run_id);
+    assert!(
+        String::from_utf8_lossy(&stop_output.stdout).contains(&format!(
+            "cleaned up {} native sockets",
+            owned_socket_paths.len()
+        ))
+    );
     assert_eq!(
         store
             .read_run(session_id, run_id)
@@ -2193,6 +2256,9 @@ validators:
         .join("rehosting/readiness");
     let serial_readiness = read_single_json_record::<ReadinessReport>(&readiness_dir);
     assert_eq!(serial_readiness.validated_goals, vec!["init-handoff"]);
+    for goal in ["init-handoff", "boa-process", "http-reply"] {
+        assert!(serial_readiness.requested_goals.iter().any(|g| g == goal));
+    }
 
     let run = store.read_run(session_id, run_id).expect("run");
     let session = store.read_session(session_id).expect("session");
@@ -2789,10 +2855,21 @@ fn fat_emulate_auto_falls_back_to_reference_after_service_and_system_fail() {
 
     let confidence_reports =
         read_json_records::<ConfidenceReport>(&run_root.join("rehosting").join("confidence"));
+    assert!(readiness
+        .requested_goals
+        .iter()
+        .any(|goal| !readiness.validated_goals.contains(goal)));
     assert!(confidence_reports.iter().any(|report| {
         report.logical_substrate == Some(SubstrateKind::Reference)
-            && report.level == ConfidenceLevel::High
+            && report.level == ConfidenceLevel::Medium
+            && report
+                .goals
+                .iter()
+                .any(|goal| goal.state == fat_core::readiness::GoalState::Validated)
     }));
+    assert!(!confidence_reports
+        .iter()
+        .any(|report| report.level == ConfidenceLevel::High));
 
     let stop_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -3036,6 +3113,13 @@ fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
             .join("confidence"),
     );
     assert!(confidence_reports
+        .iter()
+        .any(|report| report.level == ConfidenceLevel::Medium
+            && report
+                .goals
+                .iter()
+                .any(|goal| goal.state == fat_core::readiness::GoalState::Validated)));
+    assert!(!confidence_reports
         .iter()
         .any(|report| report.level == ConfidenceLevel::High));
 
@@ -3914,4 +3998,79 @@ where
                 .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
         })
         .collect()
+}
+
+#[test]
+fn finite_service_without_runtime_handoff_finishes_without_live_endpoints() {
+    for output in ["finished", r#"{"endpoints":[]}"#] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let firmware = root.join("demo.bin");
+        std::fs::write(&firmware, b"fixture").unwrap();
+        let fat = || Command::new(env!("CARGO_BIN_EXE_fat"));
+        let new = fat()
+            .arg("new")
+            .arg(&firmware)
+            .arg("--projects-dir")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(new.status.success(), "{new:?}");
+        let project = root.join("demo");
+        std::fs::write(
+            project.join("analysis/signals.txt"),
+            "arch:armel\nfs:squashfs\nservice:/usr/sbin/sample\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.join("extracted/usr/sbin")).unwrap();
+        make_executable(project.join("extracted/usr/sbin/sample"));
+        make_executable_with_contents(
+            root.join("qemu-arm"),
+            &format!("#!/bin/sh\necho '{output}'\n"),
+        );
+        let emulate = |args: &[&str]| {
+            fat()
+                .env("PATH", root)
+                .args(["emulate", "--project"])
+                .arg(&project)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let launch = emulate(&[
+            "--backend",
+            "qemu-direct",
+            "--substrate-policy",
+            "service-first",
+            "--port",
+            "31415",
+        ]);
+        assert!(launch.status.success(), "{launch:?}");
+        let fields = parse_keyed_output(&String::from_utf8_lossy(&launch.stdout));
+        let store = RuntimeStore::open(&project).unwrap();
+        let sid = &fields["session"];
+        let rid = &fields["run"];
+        let run = store.read_run(sid, rid).unwrap();
+        assert_eq!(run.status, fat_core::runs::RunStatus::Completed);
+        assert!(run.active_endpoints.is_empty());
+        assert_ne!(
+            ProjectDb::open(&project)
+                .unwrap()
+                .get("demo")
+                .unwrap()
+                .unwrap()
+                .status,
+            ProjectStatus::Emulating
+        );
+        assert_ne!(
+            run.goal_progress_delta.to,
+            fat_core::sessions::GoalProgress::Achieved
+        );
+        let status = emulate(&["--status"]);
+        assert!(status.status.success(), "{status:?}");
+        assert!(String::from_utf8_lossy(&status.stdout).contains("run-status: completed"));
+        let artifacts = store.read_run_artifacts(sid, rid).unwrap();
+        assert!(!artifacts.iter().any(|a| a.subkind == "http-probe-state"));
+        assert!(artifacts.iter().any(|a| a.subkind == "launch-stdout"));
+    }
 }

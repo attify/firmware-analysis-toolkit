@@ -15,7 +15,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"firmware-bytes").expect("firmware file");
     make_executable(
-        path_dir.path().join("qemu-system-arm"),
+        path_dir.path().join("fat-qemu-direct"),
         "#!/bin/sh\nprintf 'phase1-launch-ok\\n'\nexit 0\n",
     );
     let ssh_args_log = path_dir.path().join("ssh-args.log");
@@ -130,7 +130,25 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     );
     assert_eq!(readiness.session_id, session_id.as_str());
     assert_eq!(readiness.target_id, target_id);
-    assert!(!readiness.surfaces.is_empty());
+    // The launcher stub only declares a forward. It never starts a service.
+    assert!(readiness
+        .requested_goals
+        .iter()
+        .any(|goal| goal == "listener-bind"));
+    assert!(!readiness
+        .validated_goals
+        .iter()
+        .any(|goal| goal == "listener-bind"));
+    let forward = readiness
+        .surfaces
+        .iter()
+        .find(|surface| surface.name == "port-8080")
+        .expect("recorded forward");
+    assert_eq!(
+        forward.readiness,
+        fat_core::rehosting::SurfaceReadiness::Ready
+    );
+    assert!(forward.validation_note.is_none());
 
     let status_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -188,9 +206,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(debug_stdout.contains("surface shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(debug_stdout.contains("surface debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(debug_stdout.contains("surface monitor [monitor] state=ready: tcp://127.0.0.1:10024"));
-    assert!(
-        debug_stdout.contains("surface port-8080 [forwarded-port] state=validated: 127.0.0.1:8080")
-    );
+    assert!(debug_stdout.contains("surface port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
     assert!(debug_stdout.contains("capability: observe-supported"));
     assert!(debug_stdout.contains("capability: diagnostics-supported"));
 
@@ -211,6 +227,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(suggest_stdout.contains("fat observe net --project"));
 
     let observe_net_output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "100")
         .env("PATH", path_dir.path())
         .args([
             "observe",
@@ -226,12 +243,16 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
         "{observe_net_output:?}"
     );
     let observe_net_stdout = String::from_utf8_lossy(&observe_net_output.stdout);
+    // Check provenance on every row, then compare the states and addresses
+    // using the same labels as the corresponding debug surface assertions.
+    assert_eq!(observe_net_stdout.matches(" recorded-state=").count(), 4);
+    let observe_net_stdout = observe_net_stdout.replace(" recorded-state=", " state=");
     assert!(observe_net_stdout.contains("network endpoint count: 4"));
     assert!(observe_net_stdout.contains("network shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(observe_net_stdout
         .contains("network debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(observe_net_stdout
-        .contains("network port-8080 [forwarded-port] state=validated: 127.0.0.1:8080"));
+        .contains("network port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
 
     let debug_shell_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -343,4 +364,304 @@ where
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     serde_json::from_slice(&bytes)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+#[test]
+fn session_display_shows_recorded_state_and_utc_without_changing_saved_values() {
+    use fat_core::rehosting::{RuntimeSurfaceRecord, SurfaceReadiness};
+    use fat_core::runs::{RuntimeEndpoint, RuntimeEndpointKind};
+
+    let root = tempdir().unwrap();
+    let (project, store, mut run) = recorded_run(root.path(), "qemu-direct");
+    run.finished_at = Some("unix-ms:1792662531450".into());
+    run.last_health_check_at = Some("unix-ms:2000".into());
+    for port in [8080, 8081] {
+        run.active_endpoints.push(RuntimeEndpoint::new(
+            RuntimeEndpointKind::Service,
+            "recorded",
+            "192.0.2.10",
+            port,
+        ));
+    }
+    store.write_run(&run).unwrap();
+    let surface = RuntimeSurfaceRecord::new(
+        "demo",
+        "target",
+        &run.session_id,
+        &run.run_id,
+        "recorded",
+        "service",
+        "saved",
+        SurfaceReadiness::Validated,
+    )
+    .with_host("192.0.2.10")
+    .with_port(8080);
+    store
+        .write_readiness_report(&ReadinessReport::new(
+            "demo",
+            "target",
+            &run.session_id,
+            &run.run_id,
+            vec![],
+            vec![surface],
+        ))
+        .unwrap();
+
+    let [network, suggestions] = session_reports(&project, &store, &run);
+    assert_eq!(network["endpoints"][0]["recorded_state"], "validated");
+    assert!(network["endpoints"][1].get("recorded_state").is_none());
+    for (command, report) in [
+        (["observe", "net"], network),
+        (["debug", "suggest"], suggestions),
+    ] {
+        assert_eq!(report["session_id"], run.session_id);
+        assert_eq!(report["run_id"], run.run_id);
+        assert_eq!(
+            report["session_context"]["finished_at"],
+            "unix-ms:1792662531450"
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("COLUMNS", "48")
+            .env("PATH", &project)
+            .args(command)
+            .arg("--project")
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("2026-10-22 09:48:51.450 UTC"), "{text}");
+        assert!(text.contains("1970-01-01 00:00:02 UTC"), "{text}");
+        assert!(
+            !text.contains("unix-ms:")
+                && !text.contains(&run.run_id)
+                && !text
+                    .lines()
+                    .any(|line| line.starts_with("session: ") || line.starts_with("run: ")),
+            "{text}"
+        );
+        if command[0] == "observe" {
+            assert_eq!(
+                text.matches("recorded-state=validated").count(),
+                1,
+                "{text}"
+            );
+            assert!(text.lines().all(|l| l.chars().count() <= 48), "{text}");
+        } else {
+            assert!(
+                text.lines()
+                    .filter(|line| !line.starts_with("  command: "))
+                    .all(|line| line.chars().count() <= 48),
+                "{text}"
+            );
+            for suggestion in report["suggestions"].as_array().unwrap() {
+                if let Some(command) = suggestion["command"].as_str() {
+                    assert!(text.lines().any(|l| l.ends_with(command)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn session_json_distinguishes_saved_endpoints_from_the_last_health_check() {
+    use fat_core::runs::{RuntimeEndpoint, RuntimeEndpointKind};
+
+    let root = tempdir().unwrap();
+    let (project, store, mut run) = recorded_run(root.path(), "qemu-direct");
+    run.active_endpoints.push(RuntimeEndpoint::new(
+        RuntimeEndpointKind::Service,
+        "recorded",
+        "192.0.2.10",
+        8080,
+    ));
+    run.started_at = Some("unix-ms:1000".into());
+    run.last_health_check_at = Some("unix-ms:2000".into());
+    run.finished_at = Some("unix-ms:3000".into());
+    store.write_run(&run).unwrap();
+
+    let reports = session_reports(&project, &store, &run);
+    // No matching readiness report. Keep the old endpoint shape readable.
+    assert!(reports[0]["endpoints"][0].get("recorded_state").is_none());
+    for report in reports {
+        assert_eq!(
+            report["session_context"],
+            serde_json::json!({
+                "run_status": "completed",
+                "started_at": "unix-ms:1000",
+                "finished_at": "unix-ms:3000",
+                "last_health_check_at": "unix-ms:2000",
+                "network_source": "saved-endpoints",
+                "network_observed_at": null,
+            })
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_json_records_one_helper_observation_per_report_with_no_run_times() {
+    let root = tempdir().unwrap();
+    let (project, store, run) = recorded_run(root.path(), "emux");
+    store.write_run(&run).unwrap();
+    make_executable(
+        project.join("docker"),
+        r#"#!/bin/sh
+case "$*" in
+    --version) echo Docker ;;
+    *emuxnetstat*) echo helper >> calls; echo 'tcp 0 0 0.0.0.0:22222 0.0.0.0:* LISTEN' ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+
+    let reports = session_reports(&project, &store, &run);
+    assert_eq!(reports[0]["endpoints"][0]["port"], 22222);
+    for report in reports {
+        let context = &report["session_context"];
+        assert_eq!(context["network_source"], "emux-helper");
+        assert!(context["network_observed_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("unix-ms:"));
+        for key in ["started_at", "finished_at", "last_health_check_at"] {
+            assert!(context.get(key).unwrap().is_null());
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join("calls")).unwrap(),
+        "helper\nhelper\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_json_does_not_date_a_failed_helper_as_an_observation() {
+    let root = tempdir().unwrap();
+    let (project, store, run) = recorded_run(root.path(), "emux");
+    store.write_run(&run).unwrap();
+    make_executable(project.join("docker"), "#!/bin/sh\nexit 1\n");
+
+    for report in session_reports(&project, &store, &run) {
+        let context = &report["session_context"];
+        assert_eq!(context["network_source"], "emux-helper");
+        assert_eq!(
+            context.get("network_observed_at"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+}
+
+fn recorded_run(
+    root: &std::path::Path,
+    backend: &str,
+) -> (PathBuf, RuntimeStore, fat_core::runs::RunRecord) {
+    use fat_core::database::ProjectDb;
+    use fat_core::project::{Project, ProjectStatus};
+    use fat_core::runs::{RunOrigin, RunRecord, RunStatus, SubstrateKind};
+    use fat_core::sessions::{SessionOrigin, SessionRecord, SessionStatus};
+
+    let project = root.join("demo");
+    std::fs::create_dir(&project).unwrap();
+    ProjectDb::open(&project)
+        .unwrap()
+        .save(&Project {
+            name: "demo".into(),
+            firmware_name: "demo.bin".into(),
+            status: ProjectStatus::Analyzed,
+            fingerprint: None,
+        })
+        .unwrap();
+    let store = RuntimeStore::open(&project).unwrap();
+    let session = SessionRecord::new(
+        "demo",
+        "target",
+        "test",
+        "native-host",
+        SessionOrigin::Manual,
+        "unix-ms:1",
+    )
+    .with_status(SessionStatus::Completed);
+    let run = RunRecord::new(
+        &session.session_id,
+        "recipe",
+        backend,
+        SubstrateKind::NativeHost,
+        1,
+        RunOrigin::Manual,
+    )
+    .with_status(RunStatus::Completed);
+    store
+        .write_session(&session.with_run_ids(vec![run.run_id.clone()]))
+        .unwrap();
+    (project, store, run)
+}
+
+fn session_reports(
+    project: &std::path::Path,
+    store: &RuntimeStore,
+    run: &fat_core::runs::RunRecord,
+) -> [serde_json::Value; 2] {
+    let outputs = store
+        .run_path(&run.session_id, &run.run_id)
+        .parent()
+        .unwrap()
+        .join("outputs");
+    [
+        (["observe", "net"], "network-snapshot.json"),
+        (["debug", "suggest"], "debug-suggestion-report.json"),
+    ]
+    .map(|(command, file)| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .env("PATH", project)
+            .env("FAT_EMUX_DIR", project)
+            .args(command)
+            .arg("--project")
+            .arg(project)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let saved = std::fs::read_to_string(outputs.join(file)).unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), saved);
+        if command[0] == "observe" {
+            serde_json::from_str::<fat_core::debug::ObservedNetworkSnapshot>(&saved).unwrap();
+        } else {
+            serde_json::from_str::<fat_core::debug::DebugSuggestionReport>(&saved).unwrap();
+        }
+        serde_json::from_str(&saved).unwrap()
+    })
+}
+
+#[test]
+fn observe_ps_explains_unsupported_backend_without_writing_a_snapshot() {
+    let root = tempdir().unwrap();
+    let (project, store, run) = recorded_run(root.path(), "qemu-direct");
+    store.write_run(&run).unwrap();
+
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+        command
+            .env("PATH", &project)
+            .args(["observe", "ps", "--project"])
+            .arg(&project);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("observe ps"), "{error}");
+        assert!(error.contains("qemu-direct"), "{error}");
+        assert!(error.contains("completed"), "{error}");
+        assert!(error.contains("guest process"), "{error}");
+        assert!(error.contains("network endpoints"), "{error}");
+    }
+    let snapshot = store
+        .run_path(&run.session_id, &run.run_id)
+        .parent()
+        .unwrap()
+        .join("outputs/process-snapshot.json");
+    assert!(!snapshot.exists());
 }

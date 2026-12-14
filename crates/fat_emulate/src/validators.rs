@@ -22,6 +22,7 @@ pub struct RuntimeValidationSnapshot {
     pub process_names: Vec<String>,
     pub existing_paths: Vec<String>,
     pub listener_ports: Vec<u16>,
+    pub listener_surface_ids: Vec<String>,
     pub http_reply_ports: Vec<u16>,
 }
 
@@ -44,8 +45,41 @@ pub fn goal_confidence_from_readiness(
                 .iter()
                 .any(|goal| goal == &validator.goal)
                 && readiness.surfaces.iter().any(|surface| {
-                    surface.readiness == fat_core::rehosting::SurfaceReadiness::Ready
-                        || surface.readiness == fat_core::rehosting::SurfaceReadiness::Validated
+                    if !matches!(
+                        surface.readiness,
+                        SurfaceReadiness::Ready | SurfaceReadiness::Validated
+                    ) || surface.session_id != readiness.session_id
+                        || surface.run_id != readiness.run_id
+                    {
+                        return false;
+                    }
+                    let kind = surface.kind.as_str();
+                    let service = matches!(kind, "service" | "port-forward");
+                    match validator.validator_kind.as_str() {
+                        "listener" | "http" => {
+                            service && validator.port.is_some() && surface.port == validator.port
+                        }
+                        "surface-ready" => service,
+                        "goal" => match validator.goal.as_str() {
+                            "shell-access" => kind == "shell",
+                            "reference-bootstrap" => {
+                                matches!(kind, "shell" | "monitor" | "debugger")
+                            }
+                            "listener-bind" => service,
+                            "http-validation" => {
+                                service
+                                    && surface.uri.as_deref().map_or(
+                                        surface.port == Some(80),
+                                        |uri| {
+                                            uri.starts_with("http://")
+                                                || uri.starts_with("https://")
+                                        },
+                                    )
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    }
                 })
             {
                 GoalConfidence::new(validator.goal.clone(), GoalState::Ready)
@@ -87,12 +121,7 @@ pub fn apply_runtime_validation(
                 snapshot.process_snapshot_present
                     || (snapshot.reference_runtime_ready && snapshot.shell_surface_ready)
             }
-            "listener-bind" => {
-                snapshot.service_listener_bound
-                    || snapshot.service_surface_ready
-                    || snapshot.service_snapshot_present
-                    || snapshot.network_snapshot_present
-            }
+            "listener-bind" => snapshot.service_listener_bound || snapshot.service_surface_ready,
             "http-validation" => snapshot.http_reply_received,
             "process-chain" => snapshot.process_chain_observed,
             "init-complete" => {
@@ -127,7 +156,8 @@ pub fn apply_runtime_validation(
                     .iter()
                     .any(|goal| goal == "reference-bootstrap"),
                 "service" | "port-forward" => {
-                    validated_goals.iter().any(|goal| goal == "listener-bind")
+                    (validated_goals.iter().any(|goal| goal == "listener-bind")
+                        && snapshot.listener_surface_ids.contains(&surface.surface_id))
                         || (validated_goals.iter().any(|goal| goal == "http-validation")
                             && surface
                                 .uri
@@ -151,10 +181,18 @@ pub fn apply_runtime_validation(
         })
         .collect();
 
+    // Replace the generated suffix when a status refresh adds another goal.
     let summary = if validated_goals.is_empty() {
         readiness.summary.clone()
     } else {
-        Some(match readiness.summary.as_deref() {
+        let base = readiness.summary.as_deref().map(|text| {
+            if text.starts_with("validated goals: ") {
+                ""
+            } else {
+                text.split("; validated goals: ").next().unwrap_or(text)
+            }
+        });
+        Some(match base {
             Some(existing) if !existing.is_empty() => {
                 format!(
                     "{existing}; validated goals: {}",

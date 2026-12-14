@@ -48,6 +48,33 @@ The extraction manifest is `work/extraction-manifest.json`. Its important fields
 
 Gzip members are published under artifact-ID/format directories such as `work/extractions/native/0004-gzip`. The directory name identifies the artifact and compression format, not a kernel role.
 
+## Interpret the counts
+
+In `fat extract --json`, `file_count` covers all regular files under the
+extraction directory. The selected tree has its own `rootfs.file_count` and
+`rootfs.size_bytes`. Partial recovery reports count artifact records. One
+artifact can represent many files.
+
+`fat analyze` reads up to 64 bytes per regular file in the selected tree.
+Its ELF inventory includes executables and shared objects, skips file links
+and reports counts by architecture in `elf_architectures`. Two or more identified
+architectures yield `arch:mixed`. Unrecognized machines retain their own
+`unknown` count. If any are present and fewer than two architectures are
+identified, the signal is `arch:unknown`. An image string cannot override
+these measurements of the recovered userspace. Kernel
+architecture and running processes require separate evidence. The configured
+init path comes from resolving `/sbin/init` inside the tree.
+
+`analysis/signals.txt` stays a list of signals. The companion
+`analysis/signals.json` records their sources. `preflight --json` exposes
+these in `signal_evidence`. It labels command-line inputs `supplied` and
+uses `unknown` when saved evidence is absent or disagrees with the list.
+
+The analysis snapshot supplies the full ELF inventory to plugins, including
+files with unfamiliar names. The text list shows up to ten entries. In JSON,
+`plugin_input_count` counts records supplied to the plugin host. Individual
+plugins may use only some records, so this count does not measure their coverage.
+
 ## Native format support
 
 | Format | Support |
@@ -61,6 +88,16 @@ Gzip members are published under artifact-ID/format directories such as `work/ex
 Unsupported codecs, incomplete files, and exceeded limits remain explicit unresolved outcomes. SquashFS special device entries are counted and omitted; ownership, timestamps, and xattrs are not restored. TAR hard links and sparse entries are unsupported.
 
 JFFS2 discovery joins nodes across erased gaps of at most 64 KiB. It does not infer partition boundaries, ECC/OOB layouts, or missing fragments. Filenames and symlink targets currently require UTF-8.
+
+JFFS2 character and block devices may store a two- or four-byte device number
+even when the inode size is zero. FAT validates the CRCs and counts these
+entries as skipped specials. It never creates device files. Unsupported
+nodes in the same region still leave recovery partial.
+
+If decoding stops, the scanner can try again at the next node. Several
+attempts may reach the same unresolved record. The text report groups
+repeated reasons by frequency. Each attempt keeps its own offset, span and
+outcome in the manifest.
 
 ## Limits
 

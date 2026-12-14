@@ -588,7 +588,7 @@ fn system_qemu_binary(
             "mipsel" => "qemu-system-mipsel".to_string(),
             "mips" => "qemu-system-mips".to_string(),
             "arm" | "armel" | "armhf" => "qemu-system-arm".to_string(),
-            "aarch64" => "qemu-system-aarch64".to_string(),
+            "aarch64" | "arm64" => "qemu-system-aarch64".to_string(),
             _ => system_qemu_binary_from_architecture(architecture),
         };
     }
@@ -601,7 +601,7 @@ fn system_qemu_binary_from_architecture(architecture: Option<&str>) -> String {
         Some("mipsel") => "qemu-system-mipsel".to_string(),
         Some("mips") => "qemu-system-mips".to_string(),
         Some("arm") | Some("armel") | Some("armhf") => "qemu-system-arm".to_string(),
-        Some("aarch64") => "qemu-system-aarch64".to_string(),
+        Some("aarch64" | "arm64") => "qemu-system-aarch64".to_string(),
         _ => "qemu-system-mipsel".to_string(),
     }
 }
@@ -763,6 +763,13 @@ fn system_boot_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_uses_the_aarch64_system_binary() {
+        for arch in ["arm64", "aarch64"] {
+            assert_eq!(system_qemu_binary(None, Some(arch)), "qemu-system-aarch64");
+        }
+    }
 
     fn machine_profile(console: &str) -> KernelMachineProfile {
         KernelMachineProfile {

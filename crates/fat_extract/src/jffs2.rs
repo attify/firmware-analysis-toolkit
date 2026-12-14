@@ -200,10 +200,19 @@ pub(crate) fn extract(
                 {
                     return Err(invalid("JFFS2 inode size exceeds output byte budget"));
                 }
-                if fragment
-                    .offset
-                    .checked_add(fragment.decoded_size)
-                    .is_none_or(|end| end > fragment.size)
+                // Linux jffs2_mknod stores a 16- or 32-bit device number in
+                // a zero-length inode. It is metadata for a skipped special.
+                let device_number = matches!(fragment.mode & 0o170000, 0o020000 | 0o060000)
+                    && fragment.size == 0
+                    && fragment.offset == 0
+                    && fragment.compression == 0
+                    && matches!(fragment.decoded_size, 2 | 4)
+                    && fragment.decoded_size == data.len();
+                if !device_number
+                    && fragment
+                        .offset
+                        .checked_add(fragment.decoded_size)
+                        .is_none_or(|end| end > fragment.size)
                 {
                     return Err(invalid("JFFS2 fragment exceeds inode size"));
                 }
@@ -225,6 +234,10 @@ pub(crate) fn extract(
     for fragments in inodes.values_mut() {
         fragments.sort_by_key(|f| f.version);
         for pair in fragments.windows(2) {
+            // Never reinterpret device metadata as regular file bytes.
+            if pair[0].mode & 0o170000 != pair[1].mode & 0o170000 {
+                return Err(invalid("conflicting JFFS2 inode types"));
+            }
             if pair[0].version == pair[1].version
                 && (
                     pair[0].mode,

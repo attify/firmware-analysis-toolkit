@@ -1165,8 +1165,7 @@ fn is_high_entropy_structured_blob(
     envelope: &envelope_cmd::EnvelopeReport,
     layout: &LayoutReport,
 ) -> bool {
-    envelope.classification == "structured-or-plaintext-like"
-        && envelope.entropy >= 7.5
+    envelope.classification == "high-entropy"
         && envelope.unique_byte_count >= 200
         && has_compression_only_firmware_indicator(layout)
 }
@@ -1259,9 +1258,33 @@ fn synthesize_confidence(
     }
 }
 
+fn format_label(format: &str) -> &str {
+    match format {
+        "fit" => "FIT",
+        "fdt" => "FDT",
+        "jffs2" => "JFFS2",
+        "squashfs" => "SquashFS",
+        "cramfs" => "CramFS",
+        "ubifs" => "UBIFS",
+        "ubi" => "UBI",
+        "trx" => "TRX",
+        "lzma" => "LZMA",
+        "uimage" => "uImage",
+        other => other,
+    }
+}
+
 /// Preserve each structure hit's offset and metadata for the shared report.
-fn structure_hit_parts(hit: &ObjectHit) -> (String, Vec<String>) {
+fn structure_hit_parts(hit: &ObjectHit, compact: bool) -> (String, Vec<String>) {
     if hit.kind == "padding" {
+        if compact {
+            let fill = if hit.format == "zero-padding" {
+                "zero-filled"
+            } else {
+                "erased fill"
+            };
+            return ("Padding".into(), vec![fill.into()]);
+        }
         let inclusive_end = hit.end_offset.and_then(|end| end.checked_sub(1));
         return match (inclusive_end, hit.size) {
             (Some(end), Some(size)) => (
@@ -1282,13 +1305,31 @@ fn structure_hit_parts(hit: &ObjectHit) -> (String, Vec<String>) {
             ),
         };
     }
-    let mut head = format!("{} @ 0x{:08X}", hit.format, hit.offset);
+    let label = format_label(&hit.format);
+    let mut head = if compact {
+        if hit.parent_offset.is_some() {
+            format!("↳ {label}")
+        } else {
+            label.to_string()
+        }
+    } else {
+        format!("{label} @ 0x{:08X}", hit.offset)
+    };
     if let Some(name) = hit.original_name.as_deref().or(hit.name.as_deref()) {
         head.push_str(&format!(" ({name})"));
     }
     let mut metas: Vec<String> = Vec::new();
     if hit.kind == "compression" {
-        if let (Some(compressed), Some(uncompressed)) = (hit.size, hit.uncompressed_size) {
+        if hit.end_offset.is_none() {
+            metas.push("header only, end unknown".to_string());
+        } else if compact {
+            if let Some(size) = hit.uncompressed_size {
+                metas.push(format!(
+                    "Expands to {}",
+                    byte_size_for_view(&render_byte_size(size), false)
+                ));
+            }
+        } else if let (Some(compressed), Some(uncompressed)) = (hit.size, hit.uncompressed_size) {
             metas.push(format!(
                 "{} -> {}",
                 render_byte_size(compressed),
@@ -1320,21 +1361,46 @@ fn structure_hit_parts(hit: &ObjectHit) -> (String, Vec<String>) {
     }
     if hit.kind == "container" {
         if let Some(role) = hit.role.as_deref() {
-            metas.push(role.to_string());
+            metas.push(
+                if hit.format == "fdt" {
+                    "device tree"
+                } else {
+                    role
+                }
+                .to_string(),
+            );
         }
     }
-    if let Some(endianness) = hit.endianness.as_deref() {
-        let mut parts = vec![format!("{endianness} endian")];
-        if let Some(inode_count) = hit.inode_count {
-            parts.push(format!("{inode_count} inodes"));
-        }
-        if let Some(image_size) = hit.image_size {
-            parts.push(render_byte_size(image_size));
-        }
-        metas.push(parts.join(", "));
+    if hit.format == "jffs2" {
+        metas.push("observed node span".to_string());
     }
-    if hit.fills_to_eof {
-        metas.push("fills to EOF".to_string());
+    if compact && hit.kind == "boot-image" {
+        metas.push(hit.role.as_deref().unwrap_or("boot image").to_string());
+    }
+    if !compact {
+        if let Some(endianness) = hit.endianness.as_deref() {
+            metas.push(format!("{endianness} endian"));
+        }
+        if let Some(count) = hit.inode_count {
+            let unit = match (hit.format.as_str(), count) {
+                ("cpio-newc", 1) => "entry",
+                ("cpio-newc", _) => "entries",
+                (_, 1) => "inode",
+                _ => "inodes",
+            };
+            metas.push(format!("{} {unit}", render_grouped_integer(count)));
+        }
+        if matches!(hit.kind.as_str(), "container" | "filesystem") {
+            if let Some(size) = hit.size {
+                metas.push(render_byte_size(size));
+            }
+        }
+        if let Some(parent) = hit.parent_offset {
+            metas.push(format!("inside 0x{parent:08X}"));
+        }
+        if hit.fills_to_eof {
+            metas.push("fills to EOF".to_string());
+        }
     }
     (head, metas)
 }
@@ -1389,6 +1455,8 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
     let mut view =
         crate::report::Report::new(&format!("Identification · {}", render_input_path(filename)));
     let palette = view.palette();
+    let structured = report.likely_class == "structured-firmware-container";
+    let compact = structured && !details;
     let mcu = report.mcu.as_ref().filter(|mcu| {
         report.likely_class == "mcu-firmware-likely"
             && mcu
@@ -1410,14 +1478,23 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
         };
         view.kv("MCU", identity);
     }
-    view.kv(
-        "Likely class",
-        format!(
-            "{} [{}]",
-            report.likely_class,
-            qualitative_label(palette, &report.confidence)
-        ),
-    );
+    let confidence = qualitative_label(palette, &report.confidence);
+    if compact {
+        let size = report
+            .summary
+            .iter()
+            .find_map(|s| s.strip_suffix(" analyzed"))
+            .map(|s| format!(" · {}", byte_size_for_view(s, false)))
+            .unwrap_or_default();
+        view.text(format!(
+            "Structured firmware{size} · {confidence} confidence"
+        ));
+    } else {
+        view.kv(
+            "Likely class",
+            format!("{} [{confidence}]", report.likely_class),
+        );
+    }
     if let Some(role) = mcu.and_then(|mcu| mcu.identification.image_role.as_deref()) {
         view.kv(
             "Image role",
@@ -1437,9 +1514,10 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
         .summary
         .iter()
         .filter_map(|line| concise_summary_line(line))
+        .filter(|line| !compact || !(line.ends_with(" analyzed") || line.starts_with("Validated ")))
         .filter(|line| seen.insert(*line))
         .collect::<Vec<_>>();
-    if !summary.is_empty() || report.envelope.is_some() || mcu.is_some() {
+    if !summary.is_empty() || (!compact && report.envelope.is_some()) || mcu.is_some() {
         view.section(if report.path_kind == "RawBlob" {
             "Image"
         } else {
@@ -1458,7 +1536,19 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
     }
 
     if let Some(envelope) = report.envelope.as_ref() {
-        if mcu.is_none() || details {
+        let fill_explains_repetition = structured
+            && envelope.classification == "repetitive-payload"
+            && envelope.repetition.duplicate_uniform_blocks > envelope.duplicate_block_count / 2;
+        if details && fill_explains_repetition {
+            view.kv(
+                "Uniform fill",
+                format!(
+                    "{} of {} duplicate blocks",
+                    render_grouped_integer(envelope.repetition.duplicate_uniform_blocks as u64),
+                    render_grouped_integer(envelope.duplicate_block_count as u64)
+                ),
+            );
+        } else if (mcu.is_none() && !structured) || details {
             view.kv(
                 "Envelope",
                 report.envelope_label.as_deref().unwrap_or_else(|| {
@@ -1498,9 +1588,6 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
         }
     }
     if details {
-        if let Some(envelope) = report.envelope.as_ref() {
-            render_envelope_details(&mut view, envelope);
-        }
         if let Some(mcu) = mcu {
             render_mcu_identification(&mut view, &mcu.identification);
         }
@@ -1508,59 +1595,100 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
 
     if let Some(structure) = report.structure.as_ref() {
         crate::esp_partition_report::append_tables(&mut view, &structure.esp_partitions.tables);
+        let largest = structure
+            .filesystem_headers
+            .iter()
+            .filter_map(|h| h.size)
+            .max();
         let rows = structure
             .regions
             .iter()
             .filter(|hit| {
-                if hit.kind != "compression" || hit.role.as_deref() == Some("likely kernel payload")
+                if details
+                    || hit.kind != "compression"
+                    || hit.role.as_deref() == Some("likely kernel payload")
                 {
                     return true;
                 }
-                // A member starting inside a filesystem is filesystem content
-                // even when its own span is unresolved, so the layout model
-                // cannot mark it nested. Keep the filesystem row, not both.
-                !structure.regions.iter().any(|parent| {
-                    parent.kind == "filesystem"
+                // Suppress an unresolved start in the overview only. A
+                // measured member crossing the boundary is not nested.
+                !structure.filesystem_headers.iter().any(|parent| {
+                    parent.span_is_exact
                         && parent.offset <= hit.offset
-                        && parent.end_offset.is_some_and(|end| hit.offset < end)
+                        && parent.end_offset.is_some_and(|end| {
+                            hit.offset < end && hit.end_offset.is_none_or(|stop| stop <= end)
+                        })
                 })
             })
             .map(|hit| {
-                let (head, mut metadata) = structure_hit_parts(hit);
-                metadata.retain(|value| value != "span unknown");
-                vec![
-                    address_text(palette, &head),
-                    if metadata.is_empty() {
-                        String::new()
-                    } else {
-                        address_text(palette, &metadata.join("; "))
-                    },
-                ]
+                let (head, mut metadata) = structure_hit_parts(hit, compact);
+                if details && hit.kind == "compression" && hit.end_offset.is_none() {
+                    if let Some(fs) = structure.filesystem_headers.iter().find(|fs| {
+                        fs.offset <= hit.offset && fs.end_offset.is_some_and(|end| hit.offset < end)
+                    }) {
+                        metadata.push(format!("starts in {}", format_label(&fs.format)));
+                    }
+                }
+                let mut row = Vec::new();
+                if compact {
+                    row.push(palette.info(format!("0x{:08X}", hit.offset)));
+                }
+                row.push(address_text(palette, &head));
+                if compact {
+                    let size = hit
+                        .size
+                        .map(render_byte_size)
+                        .unwrap_or_else(|| "—".to_string());
+                    row.push(format!("{:>9}", byte_size_for_view(&size, false)));
+                    if hit.kind == "filesystem"
+                        && hit.size.is_some()
+                        && hit.size == largest
+                        && structure.filesystem_headers.len() > 1
+                    {
+                        metadata.push("largest filesystem".to_string());
+                    }
+                    if metadata.is_empty() && hit.kind == "filesystem" {
+                        metadata.push("filesystem".to_string());
+                    }
+                    if let Some(parent) = hit
+                        .parent_offset
+                        .and_then(|offset| structure.regions.iter().find(|h| h.offset == offset))
+                    {
+                        let parent_label = format_label(&parent.format);
+                        if hit.format == "fdt" {
+                            metadata = vec![format!("device tree inside {parent_label}")];
+                        } else {
+                            metadata.push(format!("inside {parent_label}"));
+                        }
+                    }
+                }
+                row.push(address_text(palette, &metadata.join(", ")));
+                row
             })
             .collect::<Vec<_>>();
-        if !rows.is_empty()
-            || structure.dominant_boot_image.is_some()
-            || structure.dominant_rootfs.is_some()
-        {
-            view.section("Structure");
-            if !rows.is_empty() {
-                if rows.iter().all(|row| row[1].is_empty()) {
-                    view.table(
-                        &["Object"],
-                        &rows
-                            .iter()
-                            .map(|row| vec![row[0].clone()])
-                            .collect::<Vec<_>>(),
-                    );
-                } else {
-                    view.table(&["Object", "Details"], &rows);
+        if !rows.is_empty() {
+            view.section("File layout");
+            if compact {
+                view.table(&["Offset", "Format", "Size", "Description"], &rows);
+            } else if rows.iter().all(|row| row[1].is_empty()) {
+                let objects = rows
+                    .into_iter()
+                    .map(|mut row| {
+                        row.truncate(1);
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                view.table(&["Object"], &objects);
+            } else {
+                view.table(&["Object", "Details"], &rows);
+            }
+            if !compact {
+                if let Some(dominant) = structure.dominant_boot_image.as_deref() {
+                    view.kv("Dominant boot image", address_text(palette, dominant));
                 }
-            }
-            if let Some(dominant) = structure.dominant_boot_image.as_deref() {
-                view.kv("Dominant boot image", address_text(palette, dominant));
-            }
-            if let Some(dominant) = structure.dominant_rootfs.as_deref() {
-                view.kv("Dominant rootfs", address_text(palette, dominant));
+                if let Some(dominant) = structure.dominant_rootfs.as_deref() {
+                    view.kv("Rootfs candidate", address_text(palette, dominant));
+                }
             }
         }
         if let Some(partitioning) = structure.partitioning.as_ref() {
@@ -1603,6 +1731,12 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
         }
     }
 
+    if details {
+        if let Some(envelope) = report.envelope.as_ref() {
+            view.section("Image measurements");
+            render_envelope_details(&mut view, envelope);
+        }
+    }
     println!("{}", view.finish());
 }
 
@@ -1689,13 +1823,10 @@ fn render_envelope_details(
     if let Some(prefix) = envelope.reference_prefix_len.filter(|length| *length > 0) {
         view.kv("Shared reference prefix", render_byte_size(prefix as u64));
     }
-    if let Some(header) = envelope
-        .likely_plaintext_header_len
-        .filter(|length| *length > 0)
-    {
+    if let Some(sample) = envelope.lower_entropy_prefix_len {
         view.kv(
-            "Plaintext header [likely]",
-            palette.info(format!("0x{header:X} bytes")),
+            "Lower-entropy prefix sample",
+            palette.info(format!("{sample} bytes")),
         );
     }
 }

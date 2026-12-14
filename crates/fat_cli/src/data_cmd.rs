@@ -446,19 +446,20 @@ fn sha256_file(path: &Path) -> DynResult<String> {
 
 fn verify(explicit_root: Option<PathBuf>, json: bool) -> DynResult<()> {
     let resolver = active_data_resolver(explicit_root);
-    let resolved = resolver.resolve_required(DATA_MANIFEST_FILE)?;
-    let manifest = DataManifest::load(&resolved.root)?;
-    let report = manifest.verify_tree(&resolved.root, env!("CARGO_PKG_VERSION"))?;
-    let data_root = resolver
-        .roots()
-        .iter()
-        .find(|root| root.origin == resolved.origin && resolved.root.starts_with(&root.path))
-        .map(|root| root.path.display().to_string())
-        .unwrap_or_else(|| resolved.root.display().to_string());
+    let (root, data_version, report) = match resolver.verify_data() {
+        Ok(verified) => verified,
+        Err(error) if error.is_fat_version_mismatch() => {
+            return Err(format!(
+                "{error}. Run `fat data install --release` for the same data directory."
+            )
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let result = InstallResult {
         status: "verified",
-        data_root,
-        data_version: manifest.data_version,
+        data_root: root.path.display().to_string(),
+        data_version,
         verified_files: report.verified_files,
         missing_optional_files: report.missing_optional_files,
     };

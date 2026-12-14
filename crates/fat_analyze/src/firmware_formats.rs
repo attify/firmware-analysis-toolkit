@@ -12,8 +12,7 @@ const CRAMFS_SIGNATURE: &[u8; 16] = b"Compressed ROMFS";
 const CRAMFS_SUPERBLOCK_SIZE: usize = 64;
 const CRAMFS_BLOCK_SIZE: u32 = 4_096;
 const JFFS2_MAGIC: u16 = 0x1985;
-// Matches the JFFS2 reconstruction rule in fat_extract: nodes belong to one
-// filesystem when erased padding between them stays within one 64 KiB block.
+// Match fat_extract's run heuristic. A run does not establish a partition boundary.
 const MAX_ERASED_JFFS2_GAP: usize = 64 * 1024;
 const UBI_EC_MAGIC: [u8; 4] = *b"UBI#";
 const UBI_EC_HEADER_SIZE: usize = 64;
@@ -225,7 +224,7 @@ fn parse_compression_members(bytes: &[u8], offsets: &[usize]) -> Vec<Compression
 fn parse_filesystem_headers(bytes: &[u8], offsets: &[usize]) -> Vec<FilesystemHeader> {
     let mut filesystems = Vec::new();
     let mut validated_ubi_end = 0usize;
-    let mut validated_jffs2_end = 0usize;
+    let mut walked_jffs2_end = 0usize;
     for &offset in offsets {
         if let Some(header) = parse_ext_header(bytes, offset) {
             filesystems.push(header);
@@ -240,21 +239,16 @@ fn parse_filesystem_headers(bytes: &[u8], offsets: &[usize]) -> Vec<FilesystemHe
             filesystems.push(header);
             continue;
         }
-        // Every JFFS2 node starts with the same magic, so a node inside an
-        // already validated run also parses as a shorter run. Skip those
-        // starts before walking the chain again; separate runs stay distinct.
-        if offset < validated_jffs2_end {
-            continue;
-        }
-        if let Some(header) = parse_jffs2_header(slice, offset as u64) {
-            validated_jffs2_end = header
-                .image_size
-                .and_then(|size| usize::try_from(size).ok())
-                .and_then(|size| offset.checked_add(size))
-                .unwrap_or(offset)
-                .max(validated_jffs2_end);
-            filesystems.push(header);
-            continue;
+        // A later node in a run is not another JFFS2 start. Keep testing
+        // other formats, including archives stored inside an inode.
+        if offset >= walked_jffs2_end
+            && let Some(run) = parse_jffs2_run(slice, offset)
+        {
+            walked_jffs2_end = run.end;
+            if let Some(header) = run.header {
+                filesystems.push(header);
+                continue;
+            }
         }
         if slice.starts_with(&UBI_EC_MAGIC) && offset < validated_ubi_end {
             continue;
@@ -573,7 +567,12 @@ fn parse_cramfs_header(bytes: &[u8], offset: u64) -> Option<FilesystemHeader> {
     })
 }
 
-fn parse_jffs2_header(bytes: &[u8], offset: u64) -> Option<FilesystemHeader> {
+struct Jffs2Run {
+    end: usize,
+    header: Option<FilesystemHeader>,
+}
+
+fn parse_jffs2_run(bytes: &[u8], offset: usize) -> Option<Jffs2Run> {
     if bytes.len() < 24 {
         return None;
     }
@@ -586,8 +585,11 @@ fn parse_jffs2_header(bytes: &[u8], offset: u64) -> Option<FilesystemHeader> {
     };
 
     let mut cursor = 0usize;
+    // Only a subsequent valid header can include a gap in the run.
+    let mut extent = 0usize;
     let mut node_count = 0u32;
     let mut semantic_nodes = 0u32;
+    let mut clean_markers_only = true;
     while bytes.len().saturating_sub(cursor) >= 12 {
         if bytes[cursor] == 0xff {
             let erased = bytes[cursor..]
@@ -623,32 +625,45 @@ fn parse_jffs2_header(bytes: &[u8], offset: u64) -> Option<FilesystemHeader> {
             break;
         }
         let stored_crc = read_u32(bytes, cursor + 8, little)?;
-        if linux_crc32(0, bytes.get(cursor..cursor + 8)?) != stored_crc {
+        // As in fat_extract, an obsolete node retains the CRC computed
+        // before NODE_ACCURATE was cleared. It is not active evidence.
+        let mut common: [u8; 8] = bytes[cursor..cursor + 8].try_into().ok()?;
+        common[if little { 3 } else { 2 }] |= 0x20;
+        if linux_crc32(0, &common) != stored_crc {
             break;
         }
         node_count = node_count.checked_add(1)?;
+        clean_markers_only &= node_type == 0x2003 && total_len == 12;
         if matches!(node_type, 0xe001 | 0xe002) {
             semantic_nodes = semantic_nodes.checked_add(1)?;
         }
-        cursor = align_up_four(node_end)?;
+        extent = node_end;
+        cursor = cursor.checked_add(align_up_four(total_len)?)?;
         if cursor > bytes.len() {
             break;
         }
     }
 
-    if node_count < 2 || semantic_nodes == 0 || cursor == 0 {
+    if node_count < 2 || (semantic_nodes == 0 && !clean_markers_only) {
         return None;
     }
-    Some(FilesystemHeader {
+    // Empty erase blocks can contain a clean marker each. Remember their
+    // checked span so we never walk every suffix of an empty partition.
+    // A marker-only run provides no evidence of files or directories.
+    let header = (semantic_nodes > 0).then(|| FilesystemHeader {
         format: "jffs2".to_string(),
-        offset,
+        offset: offset as u64,
         endianness: Some(if little { "little" } else { "big" }.to_string()),
         version: None,
         compression: None,
         inode_count: None,
         block_size: None,
-        image_size: Some(cursor as u64),
+        image_size: Some(extent as u64),
         created_unix: None,
+    });
+    Some(Jffs2Run {
+        end: offset.checked_add(extent)?,
+        header,
     })
 }
 
@@ -1522,6 +1537,19 @@ fn read_u64(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u64> {
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
+
+    #[test]
+    fn empty_jffs2_blocks_are_walked_once_without_claiming_a_filesystem() {
+        let marker = [0x85, 0x19, 0x03, 0x20, 12, 0, 0, 0, 0xb1, 0xb0, 0x1e, 0xe4];
+        let mut bytes = vec![0xff; 4 * 65_536];
+        for block in bytes.chunks_exact_mut(65_536) {
+            block[..marker.len()].copy_from_slice(&marker);
+        }
+        let run = parse_jffs2_run(&bytes, 128).expect("checked clean markers");
+        assert_eq!(run.end, 128 + 3 * 65_536 + marker.len());
+        assert!(run.header.is_none());
+        assert!(scan(&bytes).filesystem_headers.is_empty());
+    }
 
     #[test]
     fn candidate_collection_uses_one_automaton_pass() {

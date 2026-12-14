@@ -266,7 +266,7 @@ fn fat_inspect_envelope_json_exposes_schema_version() {
 }
 
 #[test]
-fn fat_inspect_envelope_detects_shared_plaintext_header_with_opaque_payload() {
+fn fat_inspect_envelope_labels_entropy_sample_without_guessing_a_header() {
     let dir = tempdir().expect("tempdir");
     let blob = dir.path().join("wrapped.bin");
 
@@ -293,9 +293,10 @@ fn fat_inspect_envelope_detects_shared_plaintext_header_with_opaque_payload() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("plaintext header"));
     for needle in [
         "Opaque wrapper likely",
-        "Likely plaintext header span: 0x20",
+        "Lower-entropy prefix sample: 32 bytes",
     ] {
         assert!(
             stdout.contains(needle),
@@ -350,4 +351,105 @@ fn fat_inspect_envelope_json_is_evidence_only() {
         report.get("evidence").is_some(),
         "missing evidence: {report}"
     );
+}
+
+fn deflated_zip(size: usize) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "payload",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    writer.write_all(&pseudo_random_bytes(size)).unwrap();
+    // A repeated comment produces sparse duplicates even on incompressible data.
+    writer.set_comment("x".repeat(96)).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn zip_metadata_takes_precedence_over_high_entropy_and_sparse_repeats() {
+    let dir = tempdir().unwrap();
+    let blob = dir.path().join("archive.bin");
+    for size in [8192, 131072] {
+        std::fs::write(&blob, deflated_zip(size)).unwrap();
+        let run = |args: &[&str], json: bool| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+            command
+                .args(args)
+                .arg("--file")
+                .arg(&blob)
+                .env("FAT_COLOR", "never");
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let text = run(&["inspect", "envelope"], false);
+        let json = run(&["inspect", "envelope"], true);
+        let report: Value = serde_json::from_str(&json).unwrap();
+        assert!(report["entropy"].as_f64().unwrap() > 7.5);
+        let duplicates = report["duplicate_block_count"].as_u64().unwrap();
+        assert!(duplicates > 1 && duplicates < report["total_block_count"].as_u64().unwrap() / 4);
+        assert_eq!(report["classification"], "zip-archive", "{text}");
+        assert_eq!(report["zip"]["entries"], 1);
+        assert_eq!(report["zip"]["deflated_entries"], 1);
+        assert_eq!(report["zip"]["encrypted_entries"], 0);
+        assert!(report["likely_plaintext_header_len"].is_null());
+        assert!(text.contains("Classification: ZIP archive"), "{text}");
+        assert!(text.contains("DEFLATE"), "{text}");
+        assert!(text.contains("encryption flag"), "{text}");
+        assert!(text.contains("Duplicate-block accounting"), "{text}");
+        assert_eq!(run(&["detect-encryption"], false), text);
+        assert_eq!(run(&["detect-encryption"], true), json);
+    }
+}
+
+#[test]
+fn zip_inspection_checks_header_agreement_without_decoding_members() {
+    let dir = tempdir().unwrap();
+    let blob = dir.path().join("archive.zip");
+    let inspect = |bytes: &[u8]| -> Value {
+        std::fs::write(&blob, bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args(["inspect", "envelope", "--json", "--file"])
+            .arg(&blob)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let mut bytes = deflated_zip(256);
+    let directory = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    for invalid in [&bytes[..4], &bytes[..directory], &bytes[..bytes.len() - 1]] {
+        assert!(inspect(invalid).get("zip").is_none());
+    }
+    // A local signature and a trailing, empty directory describe no members.
+    let mut fake = b"PK\x03\x04".to_vec();
+    fake.extend_from_slice(&[0; 26]);
+    fake.extend_from_slice(b"PK\x05\x06");
+    fake.extend_from_slice(&[0; 12]);
+    fake.extend_from_slice(&30u32.to_le_bytes());
+    fake.extend_from_slice(&[0; 2]);
+    assert!(inspect(&fake).get("zip").is_none());
+
+    let mut unknown = pseudo_random_bytes(8192);
+    unknown[..4].copy_from_slice(b"PK\x03\x04");
+    unknown.extend_from_slice(&[0; 96]);
+    let report = inspect(&unknown);
+    assert!(report.get("zip").is_none());
+    assert_eq!(report["classification"], "high-entropy");
+
+    // First change only the local header, then set both flags. The payload
+    // is unchanged, so only the declared flag is a supportable observation.
+    bytes[6] |= 1;
+    assert!(inspect(&bytes).get("zip").is_none());
+    bytes[directory + 8] |= 1;
+    let report = inspect(&bytes);
+    assert_eq!(report["zip"]["encrypted_entries"], 1);
 }

@@ -64,9 +64,13 @@ Presentation flags do not change analysis or JSON.
 Descriptions state concrete observations and applicability conditions directly.
 Avoid generic proof disclaimers such as "presence is not established"; use precise labels and fields to distinguish static accesses, constants, and profile matches.
 
+## Recorded session reports
+
+Use readable times and omit the session and run ID line from the text summaries of `observe net` and `debug suggest`. Printed and saved JSON retain the original timestamps and IDs. An endpoint's optional `recorded_state` describes the matching readiness record for that run. Never use it as current listener evidence.
+
 ## ELF symbol inspection
 
-`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules.
+`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules. Totals are the union of symbol ranges per section, so aliases count once; the default table is capped at 25 rows and hides symbols that occupy no image bytes, while CSV, JSONL, and `--json` stay complete unless `--limit` is given.
 
 ## Decompilation
 
@@ -92,10 +96,22 @@ Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 
 `fat_analyze::boot_env` owns bounded, CRC-validated raw environment discovery. Region sizes include their headers; preserve offsets, CRC byte order, and redundant flags without selecting an active environment. `fat_analyze::bmc` assembles layout, FIT, environment and located marker evidence. `fat_cli::bmc_cmd` renders text, JSON and SARIF from the same model; presentation flags never change analysis.
 
+`bootloader inspect` and project `preflight` share `ProjectBootMode`. Keep the plain, panel and JSON views aligned. Signal-only preflight omits `boot_mode`.
+
 Raw bootloader text analysis stores assignments in `BootloaderSnapshot.raw_env_hints`; these are unvalidated strings, not boot-policy findings or emulation inputs. Keep imported/legacy `env_variables` separate from those hints and from `BootEnvScan` CRC-validated regions. Older snapshots must remain readable.
+
+## Emulation launch contracts
+
+Keep the legacy `fat-qemu-direct` wrapper protocol separate from stock QEMU system arguments. User-mode candidate selection must preserve architecture and byte order. A backend registry entry alone does not establish CLI launch support.
 
 ## BMC emulation
 
 `fat_core::bmc_boot` owns the explicit, hash-pinned flash/vendor-kernel contract. `fat_emulate::bmc_runner` owns native launch arguments; `fat_cli::bmc_emulate` stages private inputs and performs bounded loopback Redfish observations. Reuse FAT native process ownership and lifecycle. FIT boot assets use the validated FDT reader and require SHA-256 integrity checks; never conflate this with signature verification. Record boot-chain bypass, exact asset hashes and each DTB adaptation. Never seed these modes from raw environment hints. Keep NIC subnets distinct and forwarding on loopback. Current BMC validators are the canonical Redfish ServiceRoot probe; reject unsupported validators. Current service readiness must be refreshed and kept separate from process state and historical observations. Vendor images and validation filesystems stay outside Git.
 
 `fat_cli::bmc_session` owns the disposable-account Redfish experiment. Require distinct principals, a usable ReadOnly session, denied cross-account mutation with unchanged state, and an administrator positive control. Restore the target and verify token revocation; an unknown session handle or cleanup failure must prevent success. Credentials/tokens stay out of arguments and reports. `fat_cli::bmc_process` owns Unix userspace debugging through an owned temporary loopback SSH forward. Bound helper process groups and transcripts, compare guest PID start time and executable identity, and report resume/forward cleanup separately. Firmware account provisioning, SSH shell changes and gdbserver installation remain explicit lab setup, outside automatic FAT boot adaptations.
+
+## Sensor demonstration
+
+`fat_cli::sensor_demo` builds only the bundled MPS2 AN385 example. Keep the board selection explicit, the UART replay bounded and the masked interrupt control failing. Report the image digest and observations separately from static MCU evidence. The optional passive hinge example uses physics timestamps and sends no actuator commands.
+
+`fat_cli::simulate` stages fixed sources from `crates/fat_cli/assets/simulation`. Keep the optional Python packages local to their scenarios. The Renode test sends only a request byte over UART and measures I²C separately. The joint test uses `sensor-demo` and verifies ROS delivery after the firmware check. Keep live ROS local and require a new directory for bag output. Compare the attached and disconnected cases with identical firmware. Run `python3 -B -m unittest discover -s crates/fat_cli/assets/simulation` and opt in to live tests with `FAT_TEST_RENODE=1` and `FAT_TEST_ROS2=1`.

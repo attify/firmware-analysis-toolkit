@@ -160,3 +160,25 @@ fn fat_edge_ai_scan_json_scans_arbitrary_rootfs_with_format_filter() {
         "opt/ai/persondet.bin"
     );
 }
+
+#[test]
+fn simulation_usage_rejects_bad_traces_and_ambiguous_delivery() {
+    for (args, hint) in [
+        (vec!["temperature", "--samples", "4x"], "ASCII digits"),
+        (vec!["joint", "--fault", "sign"], "--ros2"),
+        (
+            vec!["joint", "--rosbag", "output", "--ros2"],
+            "cannot be used with",
+        ),
+        (vec!["joint", "--ros2", "--fault", "other"], "invalid value"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .arg("simulate")
+            .args(args)
+            .output()
+            .expect("run simulation");
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(hint), "{error}");
+    }
+}

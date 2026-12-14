@@ -23,7 +23,7 @@ use fat_extract::extractors::{
     ExtractionOutcome, ExtractionRequest, Extractor, ExtractorRegistry, ExtractorSelection,
     StrategyContext, Sufficiency,
 };
-use fat_extract::manifest::{EngineReport, EngineStatus, ExtractionManifest};
+use fat_extract::manifest::{is_systemd_unit, EngineReport, EngineStatus, ExtractionManifest};
 use fat_extract::rootfs::{find_all_trees, find_rootfs};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -96,6 +96,7 @@ mod raw_mips_pic;
 mod rehost_cmd;
 mod rehosting_trace_cmd;
 mod report;
+mod rootfs_inventory;
 mod run_cmd;
 mod runtime_augment;
 mod runtime_plane_cmd;
@@ -103,7 +104,9 @@ mod schema_versions;
 mod sdk_trace_cmd;
 mod search_cmd;
 mod semantic_profile;
+mod sensor_demo;
 mod signature_fit_cmd;
+mod simulate;
 mod sink_discovery_cmd;
 mod source_map_cmd;
 mod startup_map_cmd;
@@ -1041,6 +1044,26 @@ enum Command {
         source_map: Option<PathBuf>,
         /// Output as JSON.
         #[arg(long)]
+        json: bool,
+    },
+    /// Replay sensor digits on the bundled Cortex-M3 UART example in QEMU.
+    SensorDemo {
+        /// One ASCII digit per sample, up to 256 samples.
+        #[arg(long, default_value = "2458")]
+        samples: String,
+        /// Negative control. Mask the UART interrupt and expect a failing check.
+        #[arg(long)]
+        mask_receiver: bool,
+        /// Emit a JSON trace.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a bundled sensor simulation without a project or physical device.
+    Simulate {
+        #[command(subcommand)]
+        scenario: simulate::Scenario,
+        /// Print the complete trace as JSON.
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Emulate firmware in a QEMU-based environment.
@@ -2179,6 +2202,13 @@ enum InspectCommand {
         json: bool,
     },
     /// List ELF symbols with their sizes in hex and decimal, and total the matched bytes.
+    ///
+    /// By default the table shows the largest symbols first, capped at 25 rows,
+    /// with a per-section byte summary for truncated multi-section listings.
+    /// Tables hide zero-size, absolute and undefined symbols unless --all,
+    /// --name or --names-file is used. CSV, JSONL and --json include every
+    /// matching symbol by default. Absolute and undefined symbols contribute
+    /// zero bytes to the total even when shown.
     Symbols {
         /// ELF file to inspect; repeat with --diff to compare two files.
         #[arg(long = "file")]
@@ -2208,6 +2238,7 @@ enum InspectCommand {
         /// Only include this ELF symbol type: object, func, or any.
         symbol_type: Option<String>,
         #[arg(long)]
+        /// Restrict to writable sections (.data, .bss).
         writable: bool,
         #[arg(long = "in-ram")]
         /// Restrict to writable RAM regions.
@@ -2215,31 +2246,48 @@ enum InspectCommand {
         #[arg(long = "in-flash")]
         /// Restrict to flash-backed read-only and executable regions.
         in_flash: bool,
-        #[arg(long, default_value = "address")]
-        sort: String,
         #[arg(long)]
+        /// Sort key: size (largest first, the default), address, or name.
+        sort: Option<String>,
+        #[arg(long)]
+        /// Reverse the sort order.
         reverse: bool,
         #[arg(long = "requested-order")]
+        /// Keep --name/--names-file order (the default when --sort is not given).
         requested_order: bool,
         #[arg(long = "no-requested-order")]
+        /// Sort --name/--names-file results instead of keeping their order.
         no_requested_order: bool,
+        #[arg(long)]
+        /// Show at most N rows. Use 0 to remove the cap without changing filters
+        /// or totals. Tables default to 25 unless --all or exact names are given.
+        limit: Option<usize>,
+        #[arg(long)]
+        /// Include zero-size, absolute, and undefined symbols, and show every row.
+        all: bool,
         #[arg(long, default_value = "table")]
+        /// Output format: table, markdown, csv, or jsonl.
         format: String,
         #[arg(long = "no-color")]
+        /// Disable ANSI color in table output.
         no_color: bool,
         #[arg(long, default_value_t = 0)]
         /// Include up to N leading file bytes per symbol as hex; 0 disables (max 64).
         preview: usize,
         #[arg(long)]
+        /// Demangle C++ names with c++filt; selection still matches raw names.
         demangle: bool,
         #[arg(long)]
         /// Prefer .dynsym over .symtab when both symbol tables exist.
         dynsym: bool,
         #[arg(long = "fail-on-missing")]
+        /// Exit with an error when a requested --name is not found.
         fail_on_missing: bool,
         #[arg(long)]
+        /// Compare symbol sizes between two --file arguments.
         diff: bool,
         #[arg(long)]
+        /// Emit the full selection report as JSON.
         json: bool,
         #[arg(long)]
         /// Terminal width used for table output.
@@ -2963,6 +3011,12 @@ fn run() -> DynResult<()> {
             source_map.as_deref(),
             json,
         ),
+        Some(Command::Simulate { scenario, json }) => simulate::run(scenario, json),
+        Some(Command::SensorDemo {
+            samples,
+            mask_receiver,
+            json,
+        }) => sensor_demo::run(samples, mask_receiver, json),
         Some(Command::Emulate {
             project_arg,
             project,
@@ -3155,6 +3209,8 @@ fn run() -> DynResult<()> {
                 reverse,
                 requested_order,
                 no_requested_order,
+                limit,
+                all,
                 format,
                 no_color,
                 preview,
@@ -3177,10 +3233,12 @@ fn run() -> DynResult<()> {
                 writable,
                 in_ram,
                 in_flash,
-                sort: &sort,
+                sort: sort.as_deref(),
                 reverse,
                 requested_order,
                 no_requested_order,
+                limit,
+                all,
                 format: &format,
                 no_color,
                 preview,
@@ -4007,8 +4065,10 @@ fn cmd_extract(
                     container_probe.envelope.classification,
                     container_probe.envelope.ecb_assessment
                 ));
-                if let Some(header_len) = container_probe.envelope.likely_plaintext_header_len {
-                    message.push_str(&format!("; likely_plaintext_header_len: 0x{header_len:X}"));
+                if let Some(sample_len) = container_probe.envelope.lower_entropy_prefix_len {
+                    message.push_str(&format!(
+                        "; lower-entropy prefix sample: {sample_len} bytes"
+                    ));
                 }
             }
             return Err(message.into());
@@ -4136,10 +4196,12 @@ fn extract_json(
     manifest_path: Option<&Path>,
 ) -> serde_json::Value {
     let rootfs = manifest.rootfs_path.as_deref().map(|rootfs| {
+        let (files, size_bytes) = tree_stats(rootfs);
         serde_json::json!({
             "path": rootfs.display().to_string(),
             "relative_path": display_relative(rootfs, project_dir),
-            "size_bytes": tree_size_bytes(rootfs),
+            "size_bytes": size_bytes,
+            "file_count": files,
             "filesystem": rootfs_filesystem_kind(rootfs),
             "top_level": top_level_entries(rootfs),
         })
@@ -4554,11 +4616,28 @@ fn print_extraction_artifacts(manifest: &ExtractionManifest, project_dir: &Path)
         println!("recovery: {status}");
     }
     match manifest.rootfs_path.as_deref() {
-        Some(rootfs) => println!("rootfs: {}", describe_tree(rootfs, project_dir)),
+        Some(rootfs) => {
+            println!("rootfs: {}", describe_tree(rootfs));
+            println!("rootfs path: {}", display_relative(rootfs, project_dir));
+        }
         None => println!("rootfs: not found"),
     }
 
-    println!("kernel_paths: {}", manifest.kernel_paths.len());
+    if let Some((counts, reasons)) = partial_recovery_summary(manifest) {
+        let summary = format!("artifact records: {counts}");
+        if summary.len() <= crate::report::terminal_width() {
+            println!("{summary}");
+        } else {
+            println!("artifact records:");
+            for count in counts.split(", ") {
+                println!("  {count}");
+            }
+        }
+        for reason in reasons {
+            println!("{reason}");
+        }
+    }
+    println!("kernel candidates: {}", manifest.kernel_paths.len());
     for line in capped_list(
         manifest
             .kernel_paths
@@ -4568,7 +4647,7 @@ fn print_extraction_artifacts(manifest: &ExtractionManifest, project_dir: &Path)
         println!("  {line}");
     }
 
-    println!("files: {}", manifest.file_count);
+    println!("all output files: {}", manifest.file_count);
 
     if let Some(rootfs) = manifest.rootfs_path.as_deref() {
         let entries = top_level_entries(rootfs);
@@ -4675,16 +4754,23 @@ fn extract_panel_lines(
     }
 
     match manifest.rootfs_path.as_deref() {
-        Some(rootfs) => lines.push(format!(
-            "{} rootfs: {}",
-            palette.dot_ok(),
-            describe_tree(rootfs, project_dir)
-        )),
+        Some(rootfs) => {
+            lines.push(format!(
+                "{} rootfs: {}",
+                palette.dot_ok(),
+                describe_tree(rootfs)
+            ));
+            lines.push(palette.kv("rootfs path", display_relative(rootfs, project_dir)));
+        }
         None => lines.push(format!("{} rootfs: not found", palette.dot_bad())),
     }
-    lines.push(palette.kv("files", manifest.file_count.to_string()));
+    if let Some((counts, reasons)) = partial_recovery_summary(manifest) {
+        lines.push(palette.kv("artifact records", counts));
+        lines.extend(reasons);
+    }
+    lines.push(palette.kv("all output files", manifest.file_count.to_string()));
     if !manifest.kernel_paths.is_empty() {
-        lines.push(palette.kv("kernels", manifest.kernel_paths.len().to_string()));
+        lines.push(palette.kv("kernel candidates", manifest.kernel_paths.len().to_string()));
         for kernel in capped_list(
             manifest
                 .kernel_paths
@@ -4712,27 +4798,24 @@ fn extract_panel_lines(
 
 /// `- entry` lines, with everything past the cap collapsed into a count so a
 /// 400-binary rootfs does not bury the rest of the summary.
-fn capped_list<I>(entries: I) -> Vec<String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let entries: Vec<String> = entries.into_iter().collect();
-    let shown = entries.len().min(SUMMARY_LIST_CAP);
-    let mut lines: Vec<String> = entries[..shown]
-        .iter()
+fn capped_list(entries: impl ExactSizeIterator<Item = String>) -> Vec<String> {
+    let total = entries.len();
+    let mut lines: Vec<_> = entries
+        .take(SUMMARY_LIST_CAP)
         .map(|entry| format!("- {entry}"))
         .collect();
-    if entries.len() > shown {
-        lines.push(format!("... and {} more", entries.len() - shown));
+    if total > SUMMARY_LIST_CAP {
+        lines.push(format!("... and {} more", total - SUMMARY_LIST_CAP));
     }
     lines
 }
 
-fn describe_tree(path: &Path, project_dir: &Path) -> String {
-    let size = format_size(tree_size_bytes(path));
+fn describe_tree(path: &Path) -> String {
+    let (files, bytes) = tree_stats(path);
+    let size = format_size(bytes);
     match rootfs_filesystem_kind(path) {
-        Some(kind) => format!("{} ({size}, {kind})", display_relative(path, project_dir)),
-        None => format!("{} ({size})", display_relative(path, project_dir)),
+        Some(kind) => format!("{files} regular files ({size}, {kind})"),
+        None => format!("{files} regular files ({size})"),
     }
 }
 
@@ -4768,32 +4851,81 @@ fn display_relative(path: &Path, project_dir: &Path) -> String {
         .to_string()
 }
 
-/// Stable, skimmable sizes. Binary units, conventional labels.
+/// Sizes use IEC units consistent with the powers of 1024 below.
 pub(crate) fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
     match bytes {
-        bytes if bytes >= GB => format!("{:.1} GB", bytes as f64 / GB as f64),
-        bytes if bytes >= MB => format!("{:.1} MB", bytes as f64 / MB as f64),
-        bytes if bytes >= KB => format!("{:.1} KB", bytes as f64 / KB as f64),
+        bytes if bytes >= GB => format!("{:.1} GiB", bytes as f64 / GB as f64),
+        bytes if bytes >= MB => format!("{:.1} MiB", bytes as f64 / MB as f64),
+        bytes if bytes >= KB => format!("{:.1} KiB", bytes as f64 / KB as f64),
         bytes => format!("{bytes} B"),
     }
 }
 
-fn tree_size_bytes(root: &Path) -> u64 {
+fn tree_stats(root: &Path) -> (usize, u64) {
     WalkDir::new(root)
+        .follow_root_links(false)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| entry.metadata().ok())
-        .map(|metadata| metadata.len())
-        .sum()
+        .fold((0, 0), |(n, bytes), metadata| {
+            (n + 1, bytes + metadata.len())
+        })
 }
 
-/// Name the filesystem only when the extractor's own directory naming says what
-/// it was. Nothing here inspects content, so an unnamed tree reports no kind
-/// rather than a guess.
+fn partial_recovery_summary(manifest: &ExtractionManifest) -> Option<(String, Vec<String>)> {
+    use fat_extract::pipeline::ArtifactStatus;
+    if manifest.recovery_status.as_deref() != Some("partial") || manifest.artifacts.is_empty() {
+        return None;
+    }
+    let mut counts = [0usize; 4];
+    let mut reasons = std::collections::BTreeMap::new();
+    for artifact in &manifest.artifacts {
+        counts[match artifact.status {
+            ArtifactStatus::Recovered => 0,
+            ArtifactStatus::Failed => 1,
+            ArtifactStatus::Limited => 2,
+            ArtifactStatus::Unsupported => 3,
+        }] += 1;
+        if artifact.status != ArtifactStatus::Recovered {
+            if let Some(reason) = artifact.detail.as_deref().filter(|s| !s.is_empty()) {
+                *reasons.entry(reason).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let totals = ["recovered", "failed", "limited", "unsupported"]
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|(label, n)| format!("{n} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Overlapping attempts can reach the same node. Count their diagnostics,
+    // without deduplicating the individual records in the manifest.
+    let mut reasons: Vec<_> = reasons.into_iter().collect();
+    reasons.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let mut lines = Vec::new();
+    let width = crate::report::terminal_width().saturating_sub(2);
+    for (reason, count) in reasons.iter().take(SUMMARY_LIST_CAP) {
+        let text = format!("{count} × {}", reason.replace(char::is_control, " "));
+        for line in crate::terminal_text::wrap(&text, width, false) {
+            lines.push(format!("  {line}"));
+        }
+    }
+    if reasons.len() > SUMMARY_LIST_CAP {
+        lines.push(format!(
+            "  ... and {} more reasons",
+            reasons.len() - SUMMARY_LIST_CAP
+        ));
+    }
+    Some((totals, lines))
+}
+
+/// The extractor's directory name is a hint. Leave unnamed trees unclassified.
 fn rootfs_filesystem_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     [
@@ -4935,7 +5067,6 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     db.save(&project)?;
 
     let manifest = load_manifest(&project_dir)?;
-    let extraction_root = project_dir.join("work").join("extractions");
     let firmware_path = project_firmware_path(&project_dir, &project);
 
     spinner.set_message("collecting bootloader evidence");
@@ -4944,24 +5075,33 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         analyze_bootloader_text(&bootloader_text),
         analyze_bootloader_firmware(&firmware_path)?,
     );
-    spinner.set_message("deriving signals");
-    let derived_signals = derive_signals(&manifest, &firmware_path, &bootloader_snapshot)?;
-    // signals.txt stays a bare signal list: it is what preflight, family
-    // classification and backend ranking read. Provenance rides along in the
-    // summary instead of changing that contract.
+    spinner.set_message("reading userspace ELF headers");
+    let inventory = manifest
+        .rootfs_path
+        .as_deref()
+        .map(rootfs_inventory::Inventory::scan)
+        .unwrap_or_default();
+    let derived_signals =
+        derive_signals(&manifest, &firmware_path, &bootloader_snapshot, &inventory)?;
+    // Keep the plain list for legacy consumers, with a matching typed sidecar.
     let signals: Vec<String> = derived_signals
         .iter()
         .map(|signal| signal.signal.clone())
         .collect();
-    spinner.set_message("discovering binaries");
-    let binaries = discover_binaries(&extraction_root, detect_architecture(&signals));
+    // The inventory has already checked the ELF header and file type. Neither
+    // a basename nor the display limit determines which records are supplied.
     let snapshot = AnalysisSnapshot {
-        binaries,
+        binaries: inventory.binaries.clone(),
         findings: Vec::new(),
     };
+    let plugin_input_count = snapshot.binaries.len();
 
     fs::create_dir_all(project_dir.join("analysis"))?;
     fs::write(project_signals_path(&project_dir), signals.join("\n"))?;
+    fs::write(
+        project_signals_path(&project_dir).with_extension("json"),
+        serde_json::to_vec_pretty(&derived_signals)?,
+    )?;
     fs::write(
         project_dir.join("analysis").join("bootloader.json"),
         serde_json::to_vec_pretty(&bootloader_snapshot)?,
@@ -4972,28 +5112,28 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     )?;
     // One rendering feeds both stdout and summary.txt, so the persisted record
     // cannot drift from what the run reported.
-    let mut summary_lines = vec![
-        format!("project: {}", project.name),
-        format!(
-            "signals: {}",
-            derived_signals
-                .iter()
-                .map(DerivedSignal::rendered)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        format!("binaries: {}", snapshot.binaries.len()),
-    ];
+    let mut summary_lines = vec![format!("project: {}", project.name), "signals:".into()];
     summary_lines.extend(
-        capped_list(
-            snapshot
-                .binaries
-                .iter()
-                .map(|binary| describe_binary(binary, &project_dir)),
-        )
+        derived_signals
+            .iter()
+            .map(|s| format!("  {}", s.rendered())),
+    );
+    if let Some(init) = &inventory.init {
+        summary_lines.push(format!("configured init: /sbin/init → {}", init.display()));
+    }
+    summary_lines.push(inventory.summary());
+    summary_lines.extend(
+        capped_list(inventory.binaries.iter().map(|binary| {
+            describe_binary(
+                binary,
+                manifest.rootfs_path.as_deref().unwrap_or(&project_dir),
+            )
+        }))
         .into_iter()
         .map(|line| format!("  {line}")),
     );
+
+    summary_lines.push(plugin_input_summary(plugin_input_count));
 
     // Findings are only known once the analyzer engine has run below, and the
     // summary is registered as a target artifact before dispatch, so the file is
@@ -5049,7 +5189,7 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         &project_dir,
         &target.target_id,
         fat_plugin_api::AnalysisTrigger::AnalysisRequested,
-        Some(snapshot.clone()),
+        Some(snapshot),
     )?;
     let findings_count = analysis.findings.len();
     summary_lines.push(format!("findings: {findings_count}"));
@@ -5066,7 +5206,8 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
             &project,
             &project_dir,
             &derived_signals,
-            &snapshot,
+            &inventory,
+            plugin_input_count,
             findings_count,
         ));
     }
@@ -5075,9 +5216,10 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         let lines = analyze_panel_lines(
             &palette,
             &derived_signals,
-            &snapshot,
+            &inventory,
+            plugin_input_count,
             &analysis,
-            &project_dir,
+            manifest.rootfs_path.as_deref().unwrap_or(&project_dir),
         );
         println!(
             "{}",
@@ -5092,23 +5234,22 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     Ok(())
 }
 
+fn plugin_input_summary(count: usize) -> String {
+    format!(
+        "plugin input: {count} ELF {}",
+        if count == 1 { "record" } else { "records" }
+    )
+}
+
 fn analyze_json(
     project: &Project,
     project_dir: &Path,
     signals: &[DerivedSignal],
-    snapshot: &AnalysisSnapshot,
+    inventory: &rootfs_inventory::Inventory,
+    plugin_input_count: usize,
     findings: usize,
 ) -> serde_json::Value {
-    let signals: Vec<serde_json::Value> = signals
-        .iter()
-        .map(|signal| {
-            serde_json::json!({
-                "signal": signal.signal,
-                "provenance": signal.provenance.label(),
-            })
-        })
-        .collect();
-    let binaries: Vec<serde_json::Value> = snapshot
+    let binaries: Vec<serde_json::Value> = inventory
         .binaries
         .iter()
         .map(|binary| {
@@ -5130,6 +5271,10 @@ fn analyze_json(
             "project_dir": project_dir.display().to_string(),
             "signals": signals,
             "binaries": binaries,
+            "elf_architectures": inventory.counts,
+            "plugin_input_count": plugin_input_count,
+            "unreadable_entries": inventory.unreadable,
+            "configured_init": inventory.init.as_deref().map(|path| path.display().to_string()),
             "findings": findings,
         }),
     )
@@ -5141,7 +5286,8 @@ fn analyze_json(
 fn analyze_panel_lines(
     palette: &crate::style::Palette,
     derived_signals: &[DerivedSignal],
-    snapshot: &AnalysisSnapshot,
+    inventory: &rootfs_inventory::Inventory,
+    plugin_input_count: usize,
     analysis: &fat_plugin_api::AnalysisResult,
     project_dir: &Path,
 ) -> Vec<String> {
@@ -5157,12 +5303,18 @@ fn analyze_panel_lines(
     }
 
     lines.push(String::new());
-    lines.push(palette.heading("Binaries"));
-    if snapshot.binaries.is_empty() {
+    if let Some(init) = &inventory.init {
+        lines.push(palette.kv(
+            "configured init",
+            format!("/sbin/init → {}", init.display()),
+        ));
+    }
+    lines.push(palette.heading(inventory.summary()));
+    if inventory.binaries.is_empty() {
         lines.push(format!("{} {}", palette.dot_muted(), palette.muted("none")));
     } else {
         for line in capped_list(
-            snapshot
+            inventory
                 .binaries
                 .iter()
                 .map(|binary| describe_binary(binary, project_dir)),
@@ -5176,6 +5328,7 @@ fn analyze_panel_lines(
     }
 
     lines.push(String::new());
+    lines.push(plugin_input_summary(plugin_input_count));
     if analysis.findings.is_empty() {
         lines.push(format!(
             "{} {}",
@@ -5264,6 +5417,20 @@ fn current_timestamp_string() -> String {
     format!("unix-ms:{millis}")
 }
 
+// Older projects have no sidecar. Never apply stale provenance to edited signals.
+fn project_signal_evidence(project: &Path, signals: Vec<String>) -> Vec<DerivedSignal> {
+    fs::read(project_signals_path(project).with_extension("json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<DerivedSignal>>(&bytes).ok())
+        .filter(|saved| saved.iter().map(|s| &s.signal).eq(&signals))
+        .unwrap_or_else(|| {
+            signals
+                .into_iter()
+                .map(|s| DerivedSignal::new(s, SignalProvenance::Unknown))
+                .collect()
+        })
+}
+
 fn cmd_preflight(
     project: Option<&Path>,
     signals: Vec<String>,
@@ -5271,30 +5438,51 @@ fn cmd_preflight(
 ) -> DynResult<()> {
     let palette = crate::style::Palette::stdout();
     let panel_mode = format.is_text() && palette.enabled();
-    let mut effective_signals = Vec::new();
+    let mut evidence = Vec::new();
     let has_project = project.is_some();
     let mut project_mode_summary = None;
-
     if let Some(project_dir) = project {
-        effective_signals.extend(load_project_signals(project_dir)?);
-        project_mode_summary = Some(render_project_boot_mode_summary(project_dir)?);
+        let saved = load_project_signals(project_dir)?;
+        evidence = project_signal_evidence(project_dir, saved);
+        project_mode_summary = Some(ProjectBootMode::load(project_dir)?);
     }
-    effective_signals.extend(signals);
-
+    evidence.extend(
+        signals
+            .into_iter()
+            .map(|s| DerivedSignal::new(s, SignalProvenance::Supplied)),
+    );
+    let effective_signals: Vec<_> = evidence.iter().map(|s| s.signal.clone()).collect();
     if !has_project && effective_signals.is_empty() {
         return Err("preflight requires either a project path or at least one --signal".into());
     }
 
     let report = PreflightReport::from_signals(effective_signals.clone());
     if format.is_json() {
-        return print_json(&preflight_json(&report, &effective_signals));
+        return print_json(&preflight_json(
+            &report,
+            &effective_signals,
+            &evidence,
+            project_mode_summary.as_ref(),
+        ));
+    }
+    let mut inputs = Vec::new();
+    for (prefix, label) in [("arch:", "architecture input"), ("fs:", "filesystem input")] {
+        let values = evidence
+            .iter()
+            .filter(|s| s.signal.trim().to_ascii_lowercase().starts_with(prefix))
+            .map(DerivedSignal::rendered)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !values.is_empty() {
+            inputs.push(palette.kv(label, values));
+        }
     }
     if panel_mode {
         println!(
             "{}",
             palette.panel(
                 "fat preflight",
-                &preflight_panel_lines(&palette, &report, project_mode_summary.as_deref()),
+                &preflight_panel_lines(&palette, &report, project_mode_summary.as_ref(), inputs),
             )
         );
         println!(
@@ -5304,13 +5492,22 @@ fn cmd_preflight(
         return Ok(());
     }
     if let Some(summary) = project_mode_summary {
-        print!("{}", colorize_preflight_project_summary(&summary, &palette));
+        println!("{}", palette.kv("boot mode support", &summary.mode));
+        println!("{}", palette.kv("boot mode detail", summary.reason()));
+    }
+    for input in inputs {
+        println!("{input}");
     }
     print!("{}", render_preflight_report(&report, &palette));
     Ok(())
 }
 
-fn preflight_json(report: &PreflightReport, signals: &[String]) -> serde_json::Value {
+fn preflight_json(
+    report: &PreflightReport,
+    signals: &[String],
+    evidence: &[DerivedSignal],
+    boot_mode: Option<&ProjectBootMode>,
+) -> serde_json::Value {
     let backends: Vec<serde_json::Value> = report
         .backends
         .iter()
@@ -5326,17 +5523,25 @@ fn preflight_json(report: &PreflightReport, signals: &[String]) -> serde_json::V
         })
         .collect();
 
-    json_envelope(
+    let mut output = json_envelope(
         "fat.preflight.v1",
         serde_json::json!({
             "signals": signals,
+            "signal_evidence": evidence,
             "family": {
                 "family_id": report.primary_family.family_id,
                 "confidence": report.primary_family.confidence,
             },
             "backends": backends,
         }),
-    )
+    );
+    if let Some(summary) = boot_mode {
+        output["boot_mode"] = serde_json::json!({
+            "mode": summary.mode,
+            "reason": summary.reason(),
+        });
+    }
+    output
 }
 
 /// `fat emulate list` is accepted as an alias for `fat emulate --list`.
@@ -5746,7 +5951,7 @@ fn kernel_candidates(root: &Path) -> Vec<PathBuf> {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        if name.ends_with(".gz") {
+        if name.ends_with(".gz") || is_systemd_unit(path) {
             continue;
         }
 
@@ -5758,8 +5963,13 @@ fn kernel_candidates(root: &Path) -> Vec<PathBuf> {
                 | "vmlinux"
                 | "vmlinuz"
                 | "zimage"
-        ) || name.contains("kernel")
-            || name.starts_with("vmlinux.")
+                | "kernel"
+                | "kernel.img"
+                | "kernel.uimage"
+                | "bzimage"
+        ) || name.starts_with("vmlinux.")
+            || name.starts_with("vmlinuz-")
+            || name.starts_with("kernel-") && name.ends_with(".bin")
         {
             kernels.push(path.to_path_buf());
         }
@@ -5954,14 +6164,19 @@ fn destination_contains_files(path: &Path) -> bool {
 /// Where a signal came from. Recorded so a reader can tell a measured fact from
 /// a guess: a header FAT parsed itself outranks a name in the extracted tree,
 /// which outranks a string that merely appeared somewhere in the image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 enum SignalProvenance {
-    /// A header FAT parsed, or a tool description of a real binary.
+    /// A parsed file or image header.
     Measured,
     /// A name in the recovered extraction tree.
     TreeName,
     /// A string somewhere in the firmware or kernel image — the weakest source.
     StringsFallback,
+    Supplied,
+    Unknown,
 }
 
 impl SignalProvenance {
@@ -5970,11 +6185,13 @@ impl SignalProvenance {
             Self::Measured => "measured",
             Self::TreeName => "tree-name",
             Self::StringsFallback => "strings-fallback",
+            Self::Supplied => "supplied",
+            Self::Unknown => "unknown",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct DerivedSignal {
     signal: String,
     provenance: SignalProvenance,
@@ -6005,11 +6222,12 @@ fn derive_signals(
     manifest: &ExtractionManifest,
     firmware_path: &Path,
     bootloader_snapshot: &BootloaderSnapshot,
+    inventory: &rootfs_inventory::Inventory,
 ) -> DynResult<Vec<DerivedSignal>> {
     let mut signals: Vec<DerivedSignal> = Vec::new();
 
     if let Some((signal, provenance)) =
-        infer_architecture_signal(manifest, bootloader_snapshot, firmware_path)
+        infer_architecture_signal(manifest, bootloader_snapshot, firmware_path, inventory)
     {
         signals.push(DerivedSignal::new(signal, provenance));
     }
@@ -6020,10 +6238,32 @@ fn derive_signals(
 
     match manifest.rootfs_path.as_deref() {
         Some(rootfs_path) => {
-            for (needle, signal) in [("busybox", "init:busybox"), ("nvram", "nvram:present")] {
-                if tree_contains_name(rootfs_path, needle) {
-                    signals.push(DerivedSignal::new(signal, SignalProvenance::TreeName));
+            if inventory.busybox {
+                signals.push(DerivedSignal::new(
+                    "busybox:present",
+                    SignalProvenance::TreeName,
+                ));
+            }
+            if let Some(name) = inventory
+                .init
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            {
+                let init = match name {
+                    "systemd" => Some("init:systemd"),
+                    "busybox" | "busybox.nosuid" | "busybox.suid" => Some("init:busybox"),
+                    _ => None,
+                };
+                if let Some(init) = init {
+                    signals.push(DerivedSignal::new(init, SignalProvenance::TreeName));
                 }
+            }
+            if tree_contains_name(rootfs_path, "nvram") {
+                signals.push(DerivedSignal::new(
+                    "nvram:present",
+                    SignalProvenance::TreeName,
+                ));
             }
             if ["boa", "goahead", "cgi-bin", "cgi"]
                 .iter()
@@ -6040,7 +6280,7 @@ fn derive_signals(
             // itself and mark the result for what it is.
             let strings = strings_output(firmware_path);
             for (needles, signal) in [
-                (&["busybox"][..], "init:busybox"),
+                (&["busybox"][..], "busybox:present"),
                 (&["boa", "goahead", "cgi"][..], "web:cgi"),
                 (&["nvram"][..], "nvram:present"),
             ] {
@@ -6068,18 +6308,26 @@ fn derive_signals(
     Ok(signals)
 }
 
-/// Architecture, best evidence first: a real binary the host's `file` can
-/// describe, then a parsed image header, then kernel strings, and only then a
-/// scan of the raw image.
+/// Mixed and unsupported ELF sets have no single target architecture.
+/// In particular, never let a string arbitrate between measured headers.
 fn infer_architecture_signal(
     manifest: &ExtractionManifest,
     bootloader_snapshot: &BootloaderSnapshot,
     firmware_path: &Path,
+    inventory: &rootfs_inventory::Inventory,
 ) -> Option<(String, SignalProvenance)> {
-    let rootfs_signal = manifest
-        .rootfs_path
-        .as_ref()
-        .and_then(|rootfs_path| architecture_signal_from_rootfs_binaries(rootfs_path));
+    // The unknown bucket is evidence of an ELF, but cannot establish
+    // either a second architecture or agreement with the identified one.
+    let mut known = inventory
+        .counts
+        .keys()
+        .copied()
+        .filter(|&arch| arch != "unknown");
+    let rootfs_signal = match (known.next(), known.next()) {
+        (_, Some(_)) => Some("arch:mixed".into()),
+        _ if inventory.counts.contains_key("unknown") => Some("arch:unknown".into()),
+        (only, None) => only.map(|arch| format!("arch:{arch}")),
+    };
     let bootloader_signal = architecture_signal_from_bootloader(bootloader_snapshot);
     if rootfs_signal.is_none() && bootloader_signal.is_none() {
         // Reading the kernel and then the whole image is the expensive path;
@@ -6182,38 +6430,6 @@ fn architecture_signal_from_kernel_paths(kernel_paths: &[PathBuf]) -> Option<Str
         if contains_text(&text, &["mips32", "arch/mips/"]) {
             return Some("arch:mips".to_string());
         }
-    }
-
-    None
-}
-
-fn architecture_signal_from_rootfs_binaries(rootfs_path: &Path) -> Option<String> {
-    for candidate in interesting_binary_paths(rootfs_path) {
-        let description = file_output(&candidate);
-        if let Some(signal) = architecture_signal_from_file_description(&description) {
-            return Some(signal);
-        }
-    }
-
-    None
-}
-
-fn architecture_signal_from_file_description(description: &str) -> Option<String> {
-    if contains_text(description, &["riscv64", "risc-v", "riscv"]) {
-        return Some("arch:riscv64".to_string());
-    }
-    if contains_text(description, &["aarch64", "arm64"]) {
-        return Some("arch:arm64".to_string());
-    }
-    if contains_text(description, &[" arm,", " arm "]) {
-        return Some("arch:armel".to_string());
-    }
-    if contains_text(description, &["mips"]) {
-        let lowered = description.to_ascii_lowercase();
-        if lowered.contains("lsb") || lowered.contains("little-endian") {
-            return Some("arch:mipsel".to_string());
-        }
-        return Some("arch:mips".to_string());
     }
 
     None
@@ -6349,13 +6565,6 @@ fn strings_output(path: &Path) -> String {
     }
 }
 
-fn file_output(path: &Path) -> String {
-    match ProcessCommand::new("file").arg(path).output() {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Err(_) => String::new(),
-    }
-}
-
 fn contains_text(haystack: &str, needles: &[&str]) -> bool {
     let haystack = haystack.to_ascii_lowercase();
     needles
@@ -6395,28 +6604,6 @@ fn bootloader_candidate_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn interesting_binary_paths(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "alphapd" | "busybox" | "boa" | "goahead" | "httpd" | "lighttpd"
-        ) {
-            files.push(entry.path().to_path_buf());
-        }
-    }
-
-    files.sort();
-    files.dedup();
-    files
-}
-
 fn tree_contains_name(root: &Path, needle: &str) -> bool {
     WalkDir::new(root)
         .into_iter()
@@ -6430,71 +6617,13 @@ fn tree_contains_name(root: &Path, needle: &str) -> bool {
         })
 }
 
-fn detect_architecture(signals: &[String]) -> Architecture {
-    if signals.iter().any(|signal| signal == "arch:mipsel") {
-        Architecture::Mipsel
-    } else if signals.iter().any(|signal| signal == "arch:mips") {
-        Architecture::Mips
-    } else if signals.iter().any(|signal| signal == "arch:riscv64") {
-        Architecture::Riscv64
-    } else if signals.iter().any(|signal| signal == "arch:arm64") {
-        Architecture::Arm64
-    } else if signals.iter().any(|signal| signal == "arch:armel") {
-        Architecture::Armel
-    } else {
-        Architecture::Unknown
-    }
-}
-
-fn discover_binaries(root: &Path, architecture: Architecture) -> Vec<BinaryRecord> {
-    let mut binaries = Vec::new();
-    let interesting = ["alphapd", "busybox", "httpd", "boa", "goahead"];
-
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !interesting.iter().any(|candidate| candidate == &name) {
-            continue;
-        }
-
-        binaries.push(BinaryRecord {
-            id: format!("bin-{}", binaries.len() + 1),
-            name: name.clone(),
-            rel_path: entry.path().display().to_string(),
-            architecture,
-            nx: None,
-            pie: None,
-            canary: None,
-        });
-    }
-
-    binaries
-}
-
 fn render_bootloader_snapshot(
     snapshot: &BootloaderSnapshot,
     discovery: &BootArtifactDiscovery,
 ) -> String {
     let mut output = String::new();
-    let compatibility = discovery
-        .bootloader_images
-        .first()
-        .map(|image| evaluate_true_boot_chain(image, discovery.primary.as_ref(), None));
-    let mode = compatibility
-        .as_ref()
-        .map(|result| {
-            if result.compatible {
-                result.mode.as_str()
-            } else {
-                "hybrid-boot-chain"
-            }
-        })
-        .unwrap_or("hybrid-boot-chain");
-
-    let _ = writeln!(&mut output, "mode: {mode}");
+    let support = ProjectBootMode::from_discovery(discovery);
+    let _ = writeln!(&mut output, "mode: {}", support.mode);
     let _ = writeln!(
         &mut output,
         "family: {}",
@@ -6586,125 +6715,73 @@ fn render_bootloader_snapshot(
         }
     }
 
-    if let Some(compatibility) = compatibility {
-        if !compatibility.compatible {
-            let _ = writeln!(&mut output, "why not true-boot-chain:");
-            for reason in &compatibility.reasons {
-                let _ = writeln!(&mut output, "  {reason}");
-            }
-        }
-    } else {
+    if discovery.bootloader_images.is_empty() {
         let _ = writeln!(&mut output, "why not true-boot-chain:");
         let _ = writeln!(
             &mut output,
             "  no extracted bootloader image candidate was discovered"
         );
+    } else if support.mode != "true-boot-chain" {
+        let _ = writeln!(&mut output, "why not true-boot-chain:");
+        for reason in &support.reasons {
+            let _ = writeln!(&mut output, "  {reason}");
+        }
     }
 
     output
 }
 
-fn render_project_boot_mode_summary(project_dir: &Path) -> DynResult<String> {
-    let mut output = String::new();
-    let bootloader_json = project_dir.join("analysis").join("bootloader.json");
-
-    if !bootloader_json.is_file() {
-        let _ = writeln!(&mut output, "boot mode support: inspect-only");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: no bootloader analysis artifact is present for this project"
-        );
-        return Ok(output);
-    }
-
-    let discovery = discover_boot_artifacts(project_dir)?;
-    if let Some(image) = discovery.bootloader_images.first() {
-        let compatibility = evaluate_true_boot_chain(image, discovery.primary.as_ref(), None);
-        if compatibility.compatible {
-            let _ = writeln!(&mut output, "boot mode support: {}", compatibility.mode);
-            let _ = writeln!(
-                &mut output,
-                "boot mode detail: {}",
-                compatibility
-                    .reasons
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("compatible extracted bootloader and boot artifacts were found")
-            );
-            return Ok(output);
-        }
-
-        let _ = writeln!(&mut output, "boot mode support: hybrid-boot-chain");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: {}",
-            compatibility
-                .reasons
-                .first()
-                .map(String::as_str)
-                .unwrap_or("true boot-chain compatibility could not be proven")
-        );
-        return Ok(output);
-    }
-
-    if discovery.primary.is_some() {
-        let _ = writeln!(&mut output, "boot mode support: hybrid-boot-chain");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: {}",
-            discovery
-                .rejection_reasons
-                .first()
-                .map(String::as_str)
-                .unwrap_or(
-                "boot artifacts were found, but no compatible extracted bootloader was discovered"
-            )
-        );
-        return Ok(output);
-    }
-
-    let _ = writeln!(&mut output, "boot mode support: inspect-only");
-    let _ = writeln!(
-        &mut output,
-        "boot mode detail: {}",
-        discovery
-            .rejection_reasons
-            .first()
-            .map(String::as_str)
-            .unwrap_or("no viable boot artifact set was recovered from the project")
-    );
-    Ok(output)
+struct ProjectBootMode {
+    mode: String,
+    reasons: Vec<String>,
 }
 
-fn colorize_preflight_project_summary(summary: &str, palette: &crate::style::Palette) -> String {
-    let mut out = String::new();
-    for line in summary.lines() {
-        if let Some((key, value)) = line.split_once(": ") {
-            let styled_value = if key == "boot mode support" {
-                match value {
-                    "true-boot-chain" => palette.good(value),
-                    "hybrid-boot-chain" => palette.warn(value),
-                    _ => palette.muted(value),
-                }
-            } else {
-                value.to_string()
+impl ProjectBootMode {
+    fn load(project_dir: &Path) -> DynResult<Self> {
+        if !project_dir.join("analysis/bootloader.json").is_file() {
+            return Ok(Self {
+                mode: "inspect-only".into(),
+                reasons: vec!["no bootloader analysis artifact is present for this project".into()],
+            });
+        }
+        Ok(Self::from_discovery(&discover_boot_artifacts(project_dir)?))
+    }
+
+    fn from_discovery(discovery: &BootArtifactDiscovery) -> Self {
+        if let Some(image) = discovery.bootloader_images.first() {
+            let compatibility = evaluate_true_boot_chain(image, discovery.primary.as_ref(), None);
+            return Self {
+                mode: compatibility.mode,
+                reasons: compatibility.reasons,
             };
-            let _ = writeln!(&mut out, "{}: {}", palette.key(key), styled_value);
+        }
+
+        let mode = if discovery.primary.is_some() {
+            "hybrid-boot-chain"
         } else {
-            let _ = writeln!(&mut out, "{line}");
+            "inspect-only"
+        };
+        Self {
+            mode: mode.into(),
+            reasons: discovery.rejection_reasons.clone(),
         }
     }
-    out
+
+    fn reason(&self) -> &str {
+        if let Some(reason) = self.reasons.first() {
+            return reason;
+        }
+        match self.mode.as_str() {
+            "true-boot-chain" => "compatible extracted bootloader and boot artifacts were found",
+            "hybrid-boot-chain" => {
+                "boot artifacts were found, but no compatible extracted bootloader was discovered"
+            }
+            _ => "no viable boot artifact set was recovered from the project",
+        }
+    }
 }
 
 fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Palette) -> String {
-    fn availability_detail(detail: &str) -> &str {
-        detail
-            .strip_prefix("unavailable (")
-            .and_then(|trimmed| trimmed.strip_suffix(')'))
-            .unwrap_or(detail)
-    }
-
     let mut output = String::new();
     let _ = writeln!(&mut output, "{}", palette.heading("Preflight"));
     let _ = writeln!(
@@ -6732,12 +6809,8 @@ fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Pal
             palette.kv(
                 "preferred backend",
                 format!(
-                    "{} [{}] ({:.2}) - {} ({})",
-                    preferred.display_name,
-                    preferred.backend_id,
-                    preferred.score,
-                    availability,
-                    availability_detail(&preferred.availability_detail)
+                    "{} [{}] (score {:.2}) - {}",
+                    preferred.display_name, preferred.backend_id, preferred.score, availability
                 )
             )
         );
@@ -6747,66 +6820,55 @@ fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Pal
             "{}",
             palette.kv(
                 "preferred backend",
-                palette.muted("none (no ranked backends for detected family)")
+                palette.muted(if report.primary_family.family_id == "unknown" {
+                    "none (device family unresolved)"
+                } else {
+                    "none (no ranked backends for detected family)"
+                })
             )
         );
     }
 
-    let available: Vec<_> = report
-        .backends
-        .iter()
-        .filter(|backend| backend.is_available)
-        .collect();
-    if !available.is_empty() {
-        let _ = writeln!(&mut output);
-        let _ = writeln!(&mut output, "{}", palette.heading("available backends:"));
-        for backend in available {
-            let _ = writeln!(
-                &mut output,
-                "{} {} [{}]: {:.2} - {}; {}",
-                palette.bullet("-"),
-                palette.good(&backend.display_name),
-                backend.backend_id,
-                backend.score,
-                backend.reason,
-                availability_detail(&backend.availability_detail)
-            );
+    // Keep the ranking readable even when a host probe returns a long error.
+    // Diagnostics below contain the full reason for every unavailable backend.
+    for (available, heading) in [
+        (true, "available backends:"),
+        (false, "unavailable backends:"),
+    ] {
+        let mut rows = report
+            .backends
+            .iter()
+            .filter(|b| b.is_available == available)
+            .peekable();
+        if rows.peek().is_none() {
+            continue;
         }
-    }
-
-    let unavailable: Vec<_> = report
-        .backends
-        .iter()
-        .filter(|backend| !backend.is_available)
-        .collect();
-    if !unavailable.is_empty() {
-        let _ = writeln!(&mut output);
-        let _ = writeln!(&mut output, "{}", palette.heading("unavailable backends:"));
-        for backend in unavailable {
+        let _ = writeln!(&mut output, "\n{}", palette.heading(heading));
+        for backend in rows {
+            let name = if available {
+                palette.good(&backend.display_name)
+            } else {
+                palette.warn(&backend.display_name)
+            };
             let _ = writeln!(
                 &mut output,
-                "{} {} [{}]: {:.2} - {}; {}",
+                "{} {name} [{}]: score {:.2}",
                 palette.bullet("-"),
-                palette.warn(&backend.display_name),
                 backend.backend_id,
-                backend.score,
-                backend.reason,
-                availability_detail(&backend.availability_detail)
+                backend.score
             );
         }
     }
 
     if !report.host_capabilities.diagnostics.is_empty() {
+        let width = crate::report::terminal_width();
         let _ = writeln!(&mut output);
         let _ = writeln!(&mut output, "{}", palette.heading("host diagnostics:"));
         for diagnostic in &report.host_capabilities.diagnostics {
-            let _ = writeln!(
-                &mut output,
-                "{} {} {}",
-                palette.bullet("-"),
-                palette.warn(&diagnostic.summary),
-                palette.muted(format!("[{}]", diagnostic.diagnostic_id))
-            );
+            let text = format!("{} [{}]", diagnostic.summary, diagnostic.diagnostic_id);
+            for line in crate::terminal_text::prefixed("- ", "  ", &text, width, *palette) {
+                let _ = writeln!(&mut output, "{line}");
+            }
         }
     }
 
@@ -6818,48 +6880,38 @@ fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Pal
 fn preflight_panel_lines(
     palette: &crate::style::Palette,
     report: &PreflightReport,
-    project_mode_summary: Option<&str>,
+    project_mode_summary: Option<&ProjectBootMode>,
+    mut lines: Vec<String>,
 ) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(format!(
-        "{} Device family: {}  {}",
-        palette.dot_ok(),
-        palette.good(&report.primary_family.family_id),
-        palette.bar(report.primary_family.confidence, 10),
-    ));
+    if report.primary_family.family_id == "unknown" {
+        lines.push(format!(
+            "{} Device family: {}",
+            palette.dot_muted(),
+            palette.muted("unknown")
+        ));
+        lines.push(palette.kv(
+            "preferred backend",
+            palette.muted("none (device family unresolved)"),
+        ));
+    } else {
+        lines.push(format!(
+            "{} Device family: {}  confidence {}",
+            palette.dot_ok(),
+            palette.good(&report.primary_family.family_id),
+            palette.bar(report.primary_family.confidence, 10),
+        ));
+    }
 
     if let Some(summary) = project_mode_summary {
-        let mut support = None;
-        let mut detail = None;
-        for line in summary.lines() {
-            if let Some((key, value)) = line.split_once(": ") {
-                if key == "boot mode support" {
-                    support = Some(value.to_string());
-                } else if key == "boot mode detail" {
-                    detail = Some(value.to_string());
-                }
-            }
-        }
-        let dot = match support.as_deref() {
-            Some("true-boot-chain") => palette.dot_ok(),
-            Some("hybrid-boot-chain") => palette.dot_warn(),
-            _ => palette.dot_muted(),
+        let (dot, mode) = match summary.mode.as_str() {
+            "true-boot-chain" => (palette.dot_ok(), palette.good(&summary.mode)),
+            "hybrid-boot-chain" => (palette.dot_warn(), palette.warn(&summary.mode)),
+            _ => (palette.dot_muted(), palette.muted(&summary.mode)),
         };
-        let mut boot_line = format!(
-            "{dot} boot mode: {}",
-            support
-                .as_deref()
-                .map(|mode| match mode {
-                    "true-boot-chain" => palette.good(mode),
-                    "hybrid-boot-chain" => palette.warn(mode),
-                    _ => palette.muted(mode),
-                })
-                .unwrap_or_else(|| palette.muted("unknown"))
-        );
-        if let Some(detail) = detail {
-            boot_line.push_str(&format!("  {}", palette.muted(format!("— {detail}"))));
-        }
-        lines.push(boot_line);
+        lines.push(format!(
+            "{dot} boot mode: {mode}  {}",
+            palette.muted(format!("— {}", summary.reason()))
+        ));
     }
 
     if !report.backends.is_empty() {
@@ -6871,25 +6923,14 @@ fn preflight_panel_lines(
             } else {
                 (palette.dot_bad(), palette.bad(&backend.display_name))
             };
-            let mut detail_parts = vec![backend.reason.clone()];
             let availability = if backend.is_available {
-                String::new()
+                "available"
             } else {
-                format!(
-                    " · {}",
-                    backend
-                        .availability_detail
-                        .strip_prefix("unavailable (")
-                        .and_then(|trimmed| trimmed.strip_suffix(')'))
-                        .unwrap_or(&backend.availability_detail)
-                )
+                "unavailable"
             };
-            detail_parts.push(format!("[{}{availability}]", backend.backend_id));
             lines.push(format!(
-                "{dot} {name}  {}  {}",
-                palette.bar(backend.score, 10),
-                palette.muted(detail_parts.join(" — ")),
-                name = name,
+                "{dot} {name} [{}]  score {:.2}  {availability}",
+                backend.backend_id, backend.score
             ));
         }
     }
@@ -6918,6 +6959,9 @@ fn preflight_next_hint(
 ) -> String {
     if !has_project {
         return palette.next_hint("fat preflight <project>");
+    }
+    if report.primary_family.family_id == "unknown" {
+        return palette.next_hint("review the project signals with fat preflight <project> --json");
     }
     if let Some(backend) = report.backends.iter().find(|backend| backend.is_available) {
         palette.next_hint(&format!(
@@ -6997,13 +7041,59 @@ fn is_risky_bootloader_variable(variable: &BootEnvVariable) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        architecture_signal_from_file_description, detect_architecture, format_size,
-        heartbeat_is_due, normalize_bare_path_args_with_exists, resolve_extract_timeout,
-        rootfs_filesystem_kind, select_architecture_signal, SignalProvenance,
+        format_size, heartbeat_is_due, normalize_bare_path_args_with_exists,
+        resolve_extract_timeout, rootfs_filesystem_kind, select_architecture_signal,
+        SignalProvenance,
     };
-    use fat_core::inventory::Architecture;
     use std::path::Path;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn analyze_json_displays_non_utf8_init_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let project = super::Project::new("demo".into(), "demo.bin".into());
+        let inventory = super::rootfs_inventory::Inventory {
+            init: Some(OsStr::from_bytes(b"/sbin/init-\xff").into()),
+            ..Default::default()
+        };
+        let report = super::analyze_json(&project, Path::new("."), &[], &inventory, 0, 0);
+        assert_eq!(report["configured_init"], "/sbin/init-\u{fffd}");
+    }
+
+    #[test]
+    fn stale_or_missing_evidence_never_labels_edited_signals_measured() {
+        use super::{project_signal_evidence, project_signals_path, DerivedSignal};
+        let project = tempfile::tempdir().unwrap();
+        let path = project_signals_path(project.path()).with_extension("json");
+        let saved = vec![DerivedSignal::new("arch:armel", SignalProvenance::Measured)];
+        let read = |arch: &str| project_signal_evidence(project.path(), vec![arch.into()]);
+        assert_eq!(read("arch:armel")[0].provenance, SignalProvenance::Unknown);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(read("arch:armel"), saved);
+        assert_eq!(read("arch:mips")[0].provenance, SignalProvenance::Unknown);
+        std::fs::write(path, b"truncated").unwrap();
+        assert_eq!(read("arch:armel")[0].provenance, SignalProvenance::Unknown);
+    }
+
+    #[test]
+    fn mixed_userspace_preserves_both_measurements() {
+        let mut inventory = super::rootfs_inventory::Inventory::default();
+        inventory.counts.insert("armel", 20);
+        inventory.counts.insert("mipsel", 1);
+        assert_eq!(
+            super::infer_architecture_signal(
+                &Default::default(),
+                &Default::default(),
+                Path::new("missing"),
+                &inventory
+            ),
+            Some(("arch:mixed".into(), SignalProvenance::Measured))
+        );
+    }
 
     #[test]
     fn heartbeat_stays_quiet_until_the_first_interval_passes() {
@@ -7023,10 +7113,10 @@ mod tests {
     #[test]
     fn sizes_render_in_stable_human_units() {
         assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1024), "1.0 KB");
-        assert_eq!(format_size(1024 * 1024), "1.0 MB");
-        assert_eq!(format_size(50_540_871), "48.2 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+        assert_eq!(format_size(1024), "1.0 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_size(50_540_871), "48.2 MiB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
     }
 
     #[test]
@@ -7064,24 +7154,6 @@ mod tests {
     }
 
     #[test]
-    fn architecture_signal_from_file_description_prefers_mipsel_for_lsb_binaries() {
-        let description = "ELF 32-bit LSB executable, MIPS, MIPS-II version 1 (SYSV), stripped";
-        assert_eq!(
-            architecture_signal_from_file_description(description),
-            Some("arch:mipsel".to_string())
-        );
-    }
-
-    #[test]
-    fn architecture_signal_from_file_description_keeps_big_endian_mips_generic() {
-        let description = "ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), stripped";
-        assert_eq!(
-            architecture_signal_from_file_description(description),
-            Some("arch:mips".to_string())
-        );
-    }
-
-    #[test]
     fn select_architecture_signal_prefers_rootfs_endianness_over_generic_bootloader() {
         assert_eq!(
             select_architecture_signal(
@@ -7095,22 +7167,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_architecture_preserves_mipsel_signal() {
-        assert_eq!(
-            detect_architecture(&["arch:mipsel".to_string()]),
-            Architecture::Mipsel
-        );
-    }
-
-    #[test]
-    fn detect_architecture_preserves_arm64_signal() {
-        assert_eq!(
-            detect_architecture(&["arch:arm64".to_string()]),
-            Architecture::Arm64
-        );
-    }
-
-    #[test]
     fn select_architecture_signal_detects_riscv64() {
         assert_eq!(
             select_architecture_signal(None, None, None, "SiFive riscv64 arch/riscv/"),
@@ -7118,10 +7174,6 @@ mod tests {
                 "arch:riscv64".to_string(),
                 SignalProvenance::StringsFallback
             ))
-        );
-        assert_eq!(
-            detect_architecture(&["arch:riscv64".to_string()]),
-            Architecture::Riscv64
         );
     }
 

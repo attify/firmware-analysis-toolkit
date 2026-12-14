@@ -24,7 +24,8 @@ pub fn enrich(
     preview_bytes: usize,
 ) -> Result<(), String> {
     for row in rows.iter_mut() {
-        row.range = symbol_model::address_range(row.address, row.size);
+        let address = row.byte_address(image.is_arm());
+        row.range = symbol_model::address_range(address, row.size);
         row.size_human = symbol_model::human_size(row.size);
 
         if preview_bytes == 0 {
@@ -52,10 +53,6 @@ pub fn enrich(
             if section.section_type == SHT_NOBITS {
                 row.preview = Some(NOBITS_PREVIEW.into());
             } else {
-                let mut address = row.address;
-                if image.is_arm() && row.symbol_type == "func" && address & 1 != 0 {
-                    address &= !1;
-                }
                 row.preview = file_backed_prefix(&image.bytes, section, address, preview_bytes)
                     .map(|bytes| hex_lower(&bytes));
             }
@@ -438,6 +435,7 @@ mod tests {
         rows[0].symbol_type = "func".into();
         enrich(&image, &mut rows, 4).unwrap();
         assert_eq!(rows[0].address, 0x1001);
+        assert_eq!(rows[0].range, "[0x1000, 0x1004)");
         assert_eq!(rows[0].preview.as_deref(), Some("deadbeef"));
     }
 
