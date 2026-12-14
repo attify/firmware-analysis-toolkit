@@ -48,6 +48,25 @@ The extraction manifest is `work/extraction-manifest.json`. Its important fields
 
 Gzip members are published under artifact-ID/format directories such as `work/extractions/native/0004-gzip`. The directory name identifies the artifact and compression format, not a kernel role.
 
+## Interpret the counts
+
+In `fat extract --json`, `file_count` covers all regular files under the
+extraction directory. The selected tree has its own `rootfs.file_count` and
+`rootfs.size_bytes`. Partial recovery reports count artifact records. One
+artifact can represent many files.
+
+`fat analyze` reads up to 64 bytes per regular file in the selected tree.
+Its ELF inventory includes executables and shared objects, skips file links
+and reports counts by architecture in `elf_architectures`. A mixed set yields
+`arch:mixed`. These measurements describe the recovered userspace. Kernel
+architecture and running processes require separate evidence. The configured
+init path comes from resolving `/sbin/init` inside the tree.
+
+`analysis/signals.txt` stays a list of signals. The companion
+`analysis/signals.json` records their sources. `preflight --json` exposes
+these in `signal_evidence`. It labels command-line inputs `supplied` and
+uses `unknown` when saved evidence is absent or disagrees with the list.
+
 ## Native format support
 
 | Format | Support |

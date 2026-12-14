@@ -103,6 +103,7 @@ pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynR
     if json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
     } else {
+        println!("{}", crate::debug_cmd::session_context(&context.view.run));
         print!(
             "{}",
             render_network_snapshot(&snapshot, readiness_report.as_ref())

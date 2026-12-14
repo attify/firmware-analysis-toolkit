@@ -71,6 +71,29 @@ pub fn run_surfaces(project_dir: &Path, session_id: Option<&str>, json: bool) ->
     Ok(())
 }
 
+/// Stored run state is not a fresh liveness check. EMUX samples its
+/// endpoints separately, so do not call that network result historical.
+pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
+    let mut lines = vec![format!(
+        "Recorded session · last run status: {}",
+        run_status_label(run.status)
+    )];
+    if let Some(end) = &run.finished_at {
+        lines.push(format!("Run finished: {end}"));
+    } else if let Some(start) = &run.started_at {
+        lines.push(format!("Run started: {start}"));
+    }
+    if let Some(check) = &run.last_health_check_at {
+        lines.push(format!("Last health check: {check}"));
+    }
+    if run.backend_driver == "emux" {
+        lines.push("Network source: EMUX helper".into());
+    } else {
+        lines.push("Network source: saved endpoints · current availability unchecked".into());
+    }
+    lines.join("\n")
+}
+
 pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
     let context = load_context(project_dir, session_id)?;
     let services = build_service_snapshot(&context.store, &context.view)?;
@@ -114,6 +137,7 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        println!("{}", session_context(&context.view.run));
         print!("{}", render_suggestion_report(&report));
     }
     Ok(())
@@ -1959,6 +1983,28 @@ fn read_monitor_prompt(stream: &mut impl std::io::Read) -> DynResult<String> {
 #[cfg(all(test, unix))]
 mod bmc_monitor_tests {
     use super::*;
+    #[test]
+    fn saved_session_labels_do_not_claim_a_current_probe() {
+        use fat_core::runs::{RunOrigin, RunRecord, SubstrateKind};
+        let mut run = RunRecord::new(
+            "s",
+            "r",
+            "qemu-direct",
+            SubstrateKind::NativeHost,
+            1,
+            RunOrigin::Manual,
+        );
+        run.status = RunStatus::Completed;
+        run.finished_at = Some("2026-01-01T00:00:00Z".into());
+        let text = session_context(&run);
+        assert!(text.contains("Recorded session · last run status: completed"));
+        assert!(text.contains("Run finished: 2026-01-01T00:00:00Z"));
+        assert!(text.contains("current availability unchecked"));
+        assert!(!text.contains("Last health check"));
+        run.backend_driver = "emux".into();
+        assert!(!session_context(&run).contains("saved endpoints"));
+    }
+
     #[test]
     fn bmc_stopped_surfaces_do_not_reuse_successful_probe() {
         let launched = fat_emulate::EmulationPlan::new("bmc", "qemu-direct", vec![])

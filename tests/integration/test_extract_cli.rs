@@ -1822,7 +1822,7 @@ fn fat_extract_zero_file_error_includes_repetitive_envelope_measurements() {
 }
 
 #[test]
-fn fat_extract_zero_file_error_includes_plaintext_header_measurement() {
+fn fat_extract_zero_file_error_labels_lower_entropy_sample() {
     let workspace = tempdir().expect("workspace");
     let fake_bin_dir = tempdir().expect("fake bin dir");
     let firmware_path = workspace.path().join("header-and-opaque.bin");
@@ -1850,7 +1850,7 @@ fn fat_extract_zero_file_error_includes_plaintext_header_measurement() {
     for evidence in [
         "classification: opaque-wrapper-likely",
         "ecb_assessment: ecb-unlikely",
-        "likely_plaintext_header_len: 0x20",
+        "lower-entropy prefix sample: 32 bytes",
     ] {
         assert!(stderr.contains(evidence), "missing {evidence}:\n{stderr}");
     }
@@ -2572,6 +2572,8 @@ fn fat_extract_and_analyze_emit_parseable_json() {
 r=_json-demo.bin.extracted/squashfs-root
 mkdir -p "$r/bin" "$r/etc"
 touch "$r/bin/busybox" "$r/etc/inittab"
+touch "$r/etc/sys-kernel-debug.mount" "$r/etc/systemd-journald-kernel.socket"
+touch "_json-demo.bin.extracted/notes"
 exit 0
 "#,
     );
@@ -2603,6 +2605,9 @@ exit 0
     assert!(report["file_count"].as_u64().is_some_and(|count| count > 0));
     assert!(report["rootfs"]["path"].as_str().is_some());
     assert_eq!(report["rootfs"]["filesystem"], "squashfs");
+    assert_eq!(report["rootfs"]["file_count"], 4);
+    assert_eq!(report["file_count"], 5);
+    assert_eq!(report["kernel_paths"], serde_json::json!([]));
     // binwalk recovered a rootfs, so the skip decision is reported too.
     assert!(report["engines"]
         .as_array()
@@ -2613,6 +2618,14 @@ exit 0
             && engine["detail"] == "binwalk already recovered a rootfs"));
 
     let project_dir = only_project_dir(workspace.path());
+
+    // Simulate a cached manifest written by the older substring heuristic.
+    let path_to_manifest = project_dir.join("work/extraction-manifest.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path_to_manifest).unwrap()).unwrap();
+    let root = std::path::Path::new(report["rootfs"]["path"].as_str().unwrap());
+    old["kernel_paths"] = serde_json::json!([root.join("etc/sys-kernel-debug.mount")]);
+    fs::write(&path_to_manifest, serde_json::to_vec(&old).unwrap()).unwrap();
 
     // A cached re-run reports the same shape rather than a bare status line.
     let cached = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -2629,6 +2642,7 @@ exit 0
         serde_json::from_slice(&cached.stdout).expect("cached extract JSON parses");
     assert_eq!(cached_report["status"], "already-extracted");
     assert_eq!(cached_report["engine"], "binwalk");
+    assert_eq!(cached_report["kernel_paths"], serde_json::json!([]));
 
     let analyze = Command::new(env!("CARGO_BIN_EXE_fat"))
         .args([
@@ -2645,9 +2659,12 @@ exit 0
     assert_eq!(analysis["schema"], "fat.analyze.v1");
     assert!(analysis["findings"].as_u64().is_some());
     let signals = analysis["signals"].as_array().expect("signals");
-    assert!(signals
-        .iter()
-        .any(|signal| signal["signal"] == "init:busybox" && signal["provenance"] == "tree-name"));
+    assert!(
+        signals
+            .iter()
+            .any(|signal| signal["signal"] == "busybox:present"
+                && signal["provenance"] == "tree-name")
+    );
 
     let preflight = Command::new(env!("CARGO_BIN_EXE_fat"))
         .args([
@@ -2662,11 +2679,31 @@ exit 0
     let readiness: serde_json::Value =
         serde_json::from_slice(&preflight.stdout).expect("preflight JSON parses");
     assert_eq!(readiness["schema"], "fat.preflight.v1");
+    assert_eq!(readiness["signal_evidence"], analysis["signals"]);
     assert!(readiness["family"]["family_id"].as_str().is_some());
     assert!(!readiness["backends"]
         .as_array()
         .expect("backends")
         .is_empty());
+
+    // Boot discovery reads the same legacy manifest independently. The unit
+    // must not turn an empty kernel list into a hybrid boot recommendation.
+    let plain = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .arg("preflight")
+        .arg(&project_dir)
+        .env("PATH", &path)
+        .env("FAT_COLOR", "never")
+        .output()
+        .expect("fat preflight runs");
+    assert!(plain.status.success(), "{plain:?}");
+    let stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        stdout.contains("boot mode support: inspect-only"),
+        "{stdout}"
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path_to_manifest).unwrap()).unwrap();
+    assert_eq!(persisted, old);
 
     // Default output is unchanged by the flag existing.
     let text = Command::new(env!("CARGO_BIN_EXE_fat"))

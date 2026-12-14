@@ -2054,7 +2054,7 @@ Examples:
 
 Tips:
   - Run analyze after extraction finishes and before evaluating emulator backends.
-  - analysis/signals.txt stays a bare signal list; provenance rides in the summary.
+  - analysis/signals.txt lists signals. analysis/signals.json records their sources.
   - The resulting analysis artifacts drive backend ranking and expose runtime selection facts.
 "#;
 
@@ -2693,7 +2693,7 @@ const INSPECT_ENVELOPE_AFTER: &str = r#"Syntax:
 
 What it does:
   Characterizes whether a raw blob behaves like an opaque wrapper by reporting
-  entropy, repeated-block evidence, likely plaintext header span, and optional
+  entropy, repeated-block evidence, lower-entropy prefix sample, and optional
   shared-prefix comparison against a reference image. This is the preferred
   wrapper-side surface when `binwalk` and plaintext carving show nothing. JSON
   output also carries explicit confidence, ECB assessment, rationale, and

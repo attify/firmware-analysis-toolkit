@@ -254,7 +254,7 @@ pub(crate) fn run_tree(
     if json {
         println!("{}", serde_json::to_string_pretty(&json_tree(&views))?);
     } else {
-        render_tree(&views);
+        println!("{}", render_tree(&views));
     }
     Ok(())
 }
@@ -954,7 +954,7 @@ fn render_ls(views: &[FileView]) {
                 .and_then(|name| name.to_str())
                 .unwrap_or(&file.path);
             println!(
-                "  {:<18} {:<4} {:.2}  {}",
+                "  {:<18} {:<4} confidence {:.2}  {}",
                 name,
                 file.kind,
                 file.confidence,
@@ -967,21 +967,17 @@ fn render_ls(views: &[FileView]) {
     }
 }
 
-fn render_tree(views: &[FileView]) {
-    let mut by_dir: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    for view in views {
-        let counts = by_dir.entry(parent_dir(&view.path)).or_default();
-        for label in &view.labels {
-            *counts.entry(label.clone()).or_insert(0) += 1;
-        }
-    }
-    for (dir, counts) in by_dir {
-        println!(
-            "{dir:<16} files={}  {}",
-            count_files_in_dir(views, &dir),
-            render_rollup_counts(&counts)
-        );
-    }
+fn render_tree(views: &[FileView]) -> String {
+    let rows = directory_counts(views)
+        .into_iter()
+        .map(|(dir, mut counts)| {
+            let files = counts.remove("files").unwrap_or_default();
+            vec![dir, files.to_string(), render_rollup_counts(&counts)]
+        })
+        .collect::<Vec<_>>();
+    let mut report = crate::report::Report::new("Directory summary");
+    report.table(&["Directory", "Matched files", "Labels"], &rows);
+    report.finish()
 }
 
 fn render_explain(view: &FileView) {
@@ -1011,7 +1007,7 @@ fn json_ls(views: &[FileView]) -> Value {
     })
 }
 
-fn json_tree(views: &[FileView]) -> Value {
+fn directory_counts(views: &[FileView]) -> BTreeMap<String, BTreeMap<String, usize>> {
     let mut by_dir: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for view in views {
         let counts = by_dir.entry(parent_dir(&view.path)).or_default();
@@ -1023,9 +1019,11 @@ fn json_tree(views: &[FileView]) -> Value {
             *counts.entry(view.kind.to_ascii_lowercase()).or_insert(0) += 1;
         }
     }
-    json!({
-        "directories": by_dir,
-    })
+    by_dir
+}
+
+fn json_tree(views: &[FileView]) -> Value {
+    json!({ "directories": directory_counts(views) })
 }
 
 fn json_file_view(view: &FileView, include_evidence: bool) -> Value {
@@ -1160,13 +1158,6 @@ fn render_rollup_counts(counts: &BTreeMap<String, usize>) -> String {
         .join("  ")
 }
 
-fn count_files_in_dir(views: &[FileView], dir: &str) -> usize {
-    views
-        .iter()
-        .filter(|view| parent_dir(&view.path) == dir)
-        .count()
-}
-
 fn value_id(value: &Value) -> String {
     value_str(value, "id")
 }
@@ -1181,4 +1172,26 @@ fn value_str(value: &Value, field: &str) -> String {
 
 fn props_key(props: Option<&Value>) -> String {
     props.map(|v| v.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_matched_file_can_contribute_multiple_labels() {
+        let files = [FileView {
+            path: "/usr/bin/demo".into(),
+            kind: "ELF".into(),
+            confidence: 0.9,
+            labels: vec!["first".into(), "second".into()],
+            why: vec![],
+            negative: vec![],
+        }];
+        let text = render_tree(&files);
+        assert!(
+            text.contains("Matched files") && text.contains("second=1"),
+            "{text}"
+        );
+        assert_eq!(json_tree(&files)["directories"]["/usr/bin"]["files"], 1);
+    }
 }

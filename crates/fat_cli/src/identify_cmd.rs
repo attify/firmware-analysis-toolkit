@@ -1824,13 +1824,10 @@ fn render_envelope_details(
     if let Some(prefix) = envelope.reference_prefix_len.filter(|length| *length > 0) {
         view.kv("Shared reference prefix", render_byte_size(prefix as u64));
     }
-    if let Some(header) = envelope
-        .likely_plaintext_header_len
-        .filter(|length| *length > 0)
-    {
+    if let Some(sample) = envelope.lower_entropy_prefix_len {
         view.kv(
-            "Plaintext header [likely]",
-            palette.info(format!("0x{header:X} bytes")),
+            "Lower-entropy prefix sample",
+            palette.info(format!("{sample} bytes")),
         );
     }
 }
