@@ -227,13 +227,16 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
         "{observe_net_output:?}"
     );
     let observe_net_stdout = String::from_utf8_lossy(&observe_net_output.stdout);
+    // Check provenance on every row, then compare the states and addresses
+    // using the same labels as the corresponding debug surface assertions.
+    assert_eq!(observe_net_stdout.matches(" recorded-state=").count(), 4);
+    let observe_net_stdout = observe_net_stdout.replace(" recorded-state=", " state=");
     assert!(observe_net_stdout.contains("network endpoint count: 4"));
+    assert!(observe_net_stdout.contains("network shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(observe_net_stdout
-        .contains("network shell [shell] recorded-state=ready: ssh://127.0.0.1:10022"));
+        .contains("network debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(observe_net_stdout
-        .contains("network debugger [debugger] recorded-state=ready: tcp://127.0.0.1:10023"));
-    assert!(observe_net_stdout
-        .contains("network port-8080 [forwarded-port] recorded-state=validated: 127.0.0.1:8080"));
+        .contains("network port-8080 [forwarded-port] state=validated: 127.0.0.1:8080"));
 
     let debug_shell_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
