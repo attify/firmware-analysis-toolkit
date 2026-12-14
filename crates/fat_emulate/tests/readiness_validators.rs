@@ -213,6 +213,80 @@ fn runtime_validation_requires_explicit_process_chain_evidence() {
 }
 
 #[test]
+fn confidence_requires_all_goals_and_status_refresh_is_idempotent() {
+    use fat_core::readiness::ConfidenceLevel;
+    use fat_emulate::readiness_engine::build_runtime_confidence;
+    let recipe = recipe_with_goals(&["shell-access", "http-validation"]);
+    let readiness = ReadinessReport::new(
+        "demo",
+        "target-demo",
+        "session-1",
+        "run-1",
+        vec!["shell-access".into(), "http-validation".into()],
+        vec![],
+    )
+    .with_summary("launched");
+    let confidence =
+        |report| build_runtime_confidence("demo", "target-demo", report, &recipe).level;
+    assert_eq!(confidence(&readiness), ConfidenceLevel::Low);
+    let mut snapshot = RuntimeValidationSnapshot {
+        process_snapshot_present: true,
+        ..Default::default()
+    };
+    let partial = apply_runtime_validation(&recipe, &readiness, &snapshot);
+    assert_eq!(confidence(&partial), ConfidenceLevel::Medium);
+    assert_eq!(
+        apply_runtime_validation(&recipe, &partial, &snapshot).summary,
+        partial.summary
+    );
+    snapshot.http_reply_received = true;
+    let complete = apply_runtime_validation(&recipe, &partial, &snapshot);
+    assert_eq!(confidence(&complete), ConfidenceLevel::High);
+    assert_eq!(
+        complete
+            .summary
+            .unwrap()
+            .matches("validated goals:")
+            .count(),
+        1
+    );
+    assert_eq!(
+        build_runtime_confidence("demo", "target-demo", &readiness, &recipe_with_goals(&[])).level,
+        ConfidenceLevel::Low
+    );
+}
+
+#[test]
+fn typed_goals_only_consider_the_matching_ready_port() {
+    use fat_core::readiness::GoalState;
+    let recipe = recipe_with_goals(&[]).with_validators(vec![
+        RecipeValidator::new("first", "listener").with_port(1234),
+        RecipeValidator::new("other", "listener").with_port(1235),
+    ]);
+    let report = ReadinessReport::new(
+        "demo",
+        "target",
+        "s",
+        "r",
+        vec!["first".into(), "other".into()],
+        vec![RuntimeSurfaceRecord::new(
+            "demo",
+            "target",
+            "s",
+            "r",
+            "primary",
+            "service",
+            "local",
+            SurfaceReadiness::Ready,
+        )
+        .with_port(1234)],
+    );
+    let confidence = goal_confidence_from_readiness(&recipe, &report);
+    assert_eq!(confidence[0].state, GoalState::Ready);
+    assert_eq!(confidence[1].state, GoalState::Blocked);
+}
+
+#[test]
 fn typed_pack_validators_use_their_pattern_name_path_and_port() {
     let recipe = RehostingRecipe::new(
         "target-demo",
@@ -415,11 +489,9 @@ fn goal_confidence_tracks_validated_ready_and_blocked_states_across_all_runtime_
     assert!(goals.iter().any(|goal| goal.goal == "process-chain"
         && goal.state == fat_core::readiness::GoalState::Validated));
     assert!(goals.iter().any(|goal| goal.goal == "http-validation"
-        && goal.state == fat_core::readiness::GoalState::Ready));
-    assert!(goals
-        .iter()
-        .any(|goal| goal.goal == "init-complete"
-            && goal.state == fat_core::readiness::GoalState::Ready));
+        && goal.state == fat_core::readiness::GoalState::Blocked));
+    assert!(goals.iter().any(|goal| goal.goal == "init-complete"
+        && goal.state == fat_core::readiness::GoalState::Blocked));
     assert!(goals.iter().any(|goal| goal.goal == "reference-bootstrap"
         && goal.state == fat_core::readiness::GoalState::Ready));
 }

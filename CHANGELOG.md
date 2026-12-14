@@ -37,6 +37,10 @@
 - QEMU selection rejects incompatible ARM64 and MIPS fallbacks. Stock QEMU no longer receives legacy wrapper flags, and Docker Native is unavailable for emulation.
 - `analyze` supplies the full inventory of ELF executables and shared objects
   to plugins and reports the number of records provided.
+- Runtime confidence includes pack goals and distinguishes partial validation.
+  Guest file checks are marked degraded until a runtime collector is available.
+- Finite service launches without a runtime handoff finish with no active
+  endpoints. Stopping a run preserves goal progress.
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.
