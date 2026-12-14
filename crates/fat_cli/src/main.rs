@@ -105,6 +105,7 @@ mod search_cmd;
 mod semantic_profile;
 mod sensor_demo;
 mod signature_fit_cmd;
+mod simulate;
 mod sink_discovery_cmd;
 mod source_map_cmd;
 mod startup_map_cmd;
@@ -1046,6 +1047,14 @@ enum Command {
         mask_receiver: bool,
         /// Emit a JSON trace.
         #[arg(long)]
+        json: bool,
+    },
+    /// Run a bundled sensor simulation without a project or physical device.
+    Simulate {
+        #[command(subcommand)]
+        scenario: simulate::Scenario,
+        /// Print the complete trace as JSON.
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Emulate firmware in a QEMU-based environment.
@@ -2992,6 +3001,7 @@ fn run() -> DynResult<()> {
             source_map.as_deref(),
             json,
         ),
+        Some(Command::Simulate { scenario, json }) => simulate::run(scenario, json),
         Some(Command::SensorDemo {
             samples,
             mask_receiver,

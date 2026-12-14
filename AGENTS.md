@@ -112,3 +112,5 @@ Keep the legacy `fat-qemu-direct` wrapper protocol separate from stock QEMU syst
 ## Sensor demonstration
 
 `fat_cli::sensor_demo` builds only the bundled MPS2 AN385 example. Keep the board selection explicit, the UART replay bounded and the masked interrupt control failing. Report the image digest and observations separately from static MCU evidence. The optional passive hinge example uses physics timestamps and sends no actuator commands.
+
+`fat_cli::simulate` stages fixed sources from `crates/fat_cli/assets/simulation`. Keep the optional Python packages local to their scenarios. The Renode test sends only a request byte over UART and measures I²C separately. The joint test uses `sensor-demo` and verifies ROS delivery after the firmware check. Keep live ROS local and require a new directory for bag output. Compare the attached and disconnected cases with identical firmware. Run `python3 -B -m unittest discover -s crates/fat_cli/assets/simulation` and opt in to live tests with `FAT_TEST_RENODE=1` and `FAT_TEST_ROS2=1`.

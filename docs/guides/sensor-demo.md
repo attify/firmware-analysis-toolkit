@@ -19,7 +19,9 @@ FAT sends one ASCII digit over UART0 and waits for one line before sending anoth
 
 ## Replay a joint sensor
 
-From the source checkout with Python 3.11 and MuJoCo available, run the following commands.
+With Python 3.10 or later and MuJoCo available, run `fat simulate joint --json`. See [temperature and joint simulations](simulation.md) to check the same trace through ROS 2 or run a stateful sensor on a second board.
+
+The original source example remains available.
 
 ```bash
 cargo build --locked --bin fat

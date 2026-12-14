@@ -4,6 +4,10 @@
 
 ### Added
 
+- `fat simulate temperature` checks an I²C sensor on a virtual STM32F4 in Renode.
+  `fat simulate joint` replays a MuJoCo hinge through the QEMU receiver with
+  optional ROS 2 delivery or offline rosbag2 verification.
+
 - `fat sensor-demo` checks a bundled Cortex-M3 UART receiver in QEMU with a digit trace and a masked interrupt control.
 
 - `observe net` and `debug suggest` include recorded run status, network

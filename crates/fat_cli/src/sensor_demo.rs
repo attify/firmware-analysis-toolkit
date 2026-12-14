@@ -145,10 +145,15 @@ fn replay(dir: &Path, samples: String) -> DynResult<Vec<Sample>> {
     Ok(result.map_err(|e| format!("sensor replay incomplete: {e}"))??)
 }
 
-pub fn run(samples: String, masked: bool, json: bool) -> DynResult<()> {
+pub(super) fn validate_samples(samples: &str) -> DynResult<()> {
     if !(1..=256).contains(&samples.len()) || !samples.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("supply 1 to 256 ASCII digits with --samples".into());
     }
+    Ok(())
+}
+
+pub fn run(samples: String, masked: bool, json: bool) -> DynResult<()> {
+    validate_samples(&samples)?;
     let dir = tempfile::tempdir()?;
     build(dir.path(), masked)?;
     let bytes = std::fs::read(dir.path().join("receiver.bin"))?;
