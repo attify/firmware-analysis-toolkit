@@ -26,7 +26,7 @@ without a shell.
 
 Validate a prepared evidence tree before execution:
 
-```console
+```bash
 fat experiment external validate \
   --file external-campaign.json \
   --root /path/to/campaign \
@@ -35,7 +35,7 @@ fat experiment external validate \
 
 Run one case inside an existing FAT project:
 
-```console
+```bash
 fat experiment external run \
   --project /path/to/fat-project \
   --file external-campaign.json \

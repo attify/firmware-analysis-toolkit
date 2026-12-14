@@ -17,7 +17,7 @@ Closes #
 - [ ] `cargo test --workspace`
 - [ ] `cargo test -p firmware-analysis-toolkit --test test_kernel_profile_consistency`
 - [ ] `python3 scripts/build-runtime-data-bundle.py --check`
-- [ ] Documentation links and rendered Markdown checked (if documentation changed)
+- [ ] `mdbook build` and `python3 scripts/check-doc-links.py` (if documentation changed)
 
 ## Notes
 

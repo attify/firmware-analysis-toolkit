@@ -25,7 +25,7 @@ The main extension points are:
 - family traits in `fat_family`, scored from observed firmware signals; and
 - the evidence IR in `fat_query`, shared by static, runtime, and source adapters.
 
-For build, test, and contribution workflow, see [DEVELOPMENT.md](../DEVELOPMENT.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
+For build, test, and contribution workflow, see [Development](https://attify.github.io/firmware-analysis-toolkit/DEVELOPMENT.html) and [Contributing](https://attify.github.io/firmware-analysis-toolkit/CONTRIBUTING.html).
 
 ## Extraction
 

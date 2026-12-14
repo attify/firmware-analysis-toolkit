@@ -1,0 +1,58 @@
+# JSON schemas
+
+Structured output carries a `schema_version` (or an equivalent manifest version). Treat these identifiers as the compatibility contract: a breaking change to documented JSON is a major-version change under the [release policy](../RELEASING.md).
+
+## Identification, structure, and update analysis
+
+| Surface | Schema |
+| --- | --- |
+| `identify --json` | `identify-report/v1` |
+| `inspect update --json` | `inspect-update-report/v1` |
+| `inspect envelope --json` | `envelope-analysis/v1` |
+| Trust-path analysis | `trust-path-analysis/v1` |
+| `inspect bmc --json` | `bmc-inspection/v1` |
+| ESP-IDF partition evidence | Embedded in the identify/header models; rejected candidates remain in diagnostics |
+
+## Filesystem and artifact analysis
+
+| Surface | Schema |
+| --- | --- |
+| `search --json` | `search-report/v2` |
+| `startup-map --json` | `startup-map/v1` |
+| `crypto --json` | `crypto-artifact-analysis/v1` |
+| `crypto-census --json` | `crypto-reuse-cluster/v1` |
+| `crypto-extract --json` | `crypto-key-artifact-export/v1` |
+| `edge-ai scan --json` | `edge-ai-scan/v1` |
+| `inspect symbols --json` | `elf-symbols/v2` |
+| `inspect symbols --diff --json` | `elf-symbol-diff/v1` |
+
+## MCU analysis
+
+| Surface | Schema |
+| --- | --- |
+| `inspect mcu --json` | `mcu-inspection/v1` |
+| `inspect peripheral-map --json` | `mcu-peripheral-surface/v1` |
+| `inspect isr-state --json` | `mcu-isr-state/v1` |
+| `inspect svd-rank --json` | `svd-rank/v1` |
+
+## Runtime, debugging, and experiments
+
+| Surface | Schema |
+| --- | --- |
+| `debug redfish-session --json` | `bmc-session/v1` |
+| `debug process --json` | `bmc-process/v1` |
+| `experiment ... --json` | `experiment-command/v1` |
+| `experiment external ... --json` | `external-campaign-command/v1` |
+| External campaign manifest | `external-campaign/v1` |
+| `decompile --json` | `fat-decompile-raw/v1` |
+| `signature-fit --json` | `signature-fit/v2` |
+| Signature-fit artifact export | `signature-fit-artifacts/v2` |
+| `bootloader handoff --json` | `bootloader-handoff/v1` |
+| `kernel ... --json` | `kernel-command/v1` |
+
+## Reading the version field
+
+- A schema version identifies the shape of one report, not the FAT release. The executable version and runtime-data version are separate.
+- Presentation flags (`--details`, `--width`, color) do not change the JSON model.
+- Diagnostics are part of the model. Rejected candidates and unresolved branches are intentionally retained rather than suppressed.
+- Runtime-data manifests use their own `data_version` and per-file SHA-256 pins. See [Runtime data](../runtime.md).

@@ -1,7 +1,7 @@
 # FAT — Firmware Analysis Toolkit
 
 [![FAT release](https://img.shields.io/github/v/release/attify/firmware-analysis-toolkit?filter=v*&sort=semver&label=FAT)](https://github.com/attify/firmware-analysis-toolkit/releases/latest)
-[Download the latest release](https://github.com/attify/firmware-analysis-toolkit/releases/latest) · [Changelog](CHANGELOG.md) · [Installation](INSTALL.md)
+[Download the latest release](https://github.com/attify/firmware-analysis-toolkit/releases/latest) · [Documentation](https://attify.github.io/firmware-analysis-toolkit/) · [Changelog](CHANGELOG.md) · [Installation](INSTALL.md)
 
 **Firmware Analysis Toolkit** is a security research toolkit for investigating firmware security for IoT, Physical AI, Mobile Devices & Robotics. It is primarily built for the ["Offensive IoT Exploitation"](https://www.attify.com/training) training conducted by [Attify](https://attify.com).
 
@@ -184,6 +184,7 @@ fat verify --help
 
 | Document | What is in it? |
 | --- | --- |
+| [Documentation site](https://attify.github.io/firmware-analysis-toolkit/) | Searchable mdBook: quick start, task workflows, concepts, and reference |
 | [INSTALL.md](INSTALL.md) | External tools and optional component setup |
 | [docs/commands.md](docs/commands.md) | Full command reference, grouped by task |
 | [docs/bmc-emulation.md](docs/bmc-emulation.md) | BMC boot profiles, Redfish readiness, debug endpoints, and new-image support |

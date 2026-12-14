@@ -1,0 +1,29 @@
+[book]
+title = "FAT — Firmware Analysis Toolkit"
+authors = ["Attify"]
+description = "Firmware identification, extraction, binary and filesystem analysis, taint tracing, and emulation."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/attify/firmware-analysis-toolkit"
+site-url = "/firmware-analysis-toolkit/"
+additional-css = ["theme/custom.css"]
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 2
+boost-paragraph = 1

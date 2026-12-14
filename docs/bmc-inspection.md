@@ -2,9 +2,9 @@
 
 `fat inspect bmc` inspects a raw flash image without executing firmware or contacting a controller. It combines FAT's native layout analysis with FIT authentication metadata, located platform strings, and CRC-validated U-Boot environments.
 
-BMC inspection and native JFFS2 recovery were added after `v2.0.1`. If you have that release installed, build `master` using the [source-build instructions](../README.md#quick-start).
+BMC inspection and native JFFS2 recovery were added after `v2.0.1`. If you have that release installed, build `master` using the [source-build instructions](https://attify.github.io/firmware-analysis-toolkit/quickstart.html).
 
-```sh
+```bash
 fat inspect bmc --file flash.mtd
 fat inspect bmc --file flash.mtd --details
 fat inspect bmc --file flash.mtd --json > inspection.json
@@ -32,7 +32,7 @@ Automatic discovery checks 4 KiB-aligned offsets within the first 64 MiB for tot
 
 For a known region, provide its offset and **total stored size**, including the header. Decimal and hexadecimal values are accepted; explicit regions may be unaligned and up to 1 MiB.
 
-```sh
+```bash
 fat inspect bmc --file flash.mtd --env-offset 0x60000 --env-size 0x20000 --details
 ```
 
@@ -60,7 +60,7 @@ SARIF 2.1.0 includes stable rule IDs, rule descriptions, the input SHA256, and b
 
 Inspection reads the raw image; it does not extract its filesystems. Create a project on case-sensitive storage and run native extraction separately:
 
-```sh
+```bash
 fat new ./flash.mtd --name bmc --projects-dir /path/to/case-sensitive/projects
 fat extract /path/to/case-sensitive/projects/bmc --extractor native --json > extraction.json
 ```

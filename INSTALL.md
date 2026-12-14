@@ -1,6 +1,6 @@
 # Installation details
 
-The minimal quick start (clone, build, install) lives in the [README](README.md). This page is the full installation reference: installer options, external tools, and optional components.
+The minimal quick start (clone, build, install) lives in the [FAT documentation](https://attify.github.io/firmware-analysis-toolkit/quickstart.html). This page is the full installation reference: installer options, external tools, and optional components.
 
 ## Release downloads
 
@@ -79,7 +79,7 @@ The source installer below installs both the executable and its runtime data.
 
 FAT 2 is a Rust CLI with a new installation and project workflow.
 Install it in a separate directory, run `fat doctor`, and create a project with `fat new ./firmware.bin`.
-Use the `fat` commands in the [quick start](README.md#quick-start); the FAT 1.x `setup.sh`, `fat.py`, and `fat.config` instructions apply to the older release.
+Use the `fat` commands in the [quick start](https://attify.github.io/firmware-analysis-toolkit/quickstart.html); the FAT 1.x `setup.sh`, `fat.py`, and `fat.config` instructions apply to the older release.
 Keep existing FAT 1.x workspaces until you have recreated the projects you need in FAT 2.
 
 ## Arch Linux and Omarchy
