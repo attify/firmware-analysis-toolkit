@@ -86,6 +86,16 @@ Unsupported codecs, incomplete files, and exceeded limits remain explicit unreso
 
 JFFS2 discovery joins nodes across erased gaps of at most 64 KiB. It does not infer partition boundaries, ECC/OOB layouts, or missing fragments. Filenames and symlink targets currently require UTF-8.
 
+JFFS2 character and block devices may store a two- or four-byte device number
+even when the inode size is zero. FAT validates the CRCs and counts these
+entries as skipped specials. It never creates device files. Unsupported
+nodes in the same region still leave recovery partial.
+
+If decoding stops, the scanner can try again at the next node. Several
+attempts may reach the same unresolved record. The text report groups
+repeated reasons by frequency. Each attempt keeps its own offset, span and
+outcome in the manifest.
+
 ## Limits
 
 Default native limits are:

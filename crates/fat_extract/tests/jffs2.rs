@@ -171,6 +171,52 @@ fn versions_truncations_and_deleted_dirents_are_applied_in_both_byte_orders() {
 }
 
 #[test]
+fn device_numbers_do_not_interrupt_regular_file_reconstruction() {
+    for e in [Endian::Little, Endian::Big] {
+        let mut image = dirent(1, 2, 1, b"value", e);
+        image.extend(inode(2, 1, 0o100644, 6, 0, b"abc", e));
+        image.extend(dirent(1, 3, 2, b"char", e));
+        image.extend(inode(3, 1, 0o020000, 0, 0, &[1, 2], e));
+        image.extend(dirent(1, 4, 3, b"block", e));
+        image.extend(inode(4, 1, 0o060600, 0, 0, &[1, 2, 3, 4], e));
+        image.extend(inode(2, 2, 0o100644, 6, 3, b"def", e));
+
+        let (_temp, report) = run(&image, PipelineOptions::default());
+        assert_eq!(report.artifacts.len(), 1, "{:?}", report.artifacts);
+        assert!(!report.has_unresolved());
+        let artifact = &report.artifacts[0];
+        assert_eq!(artifact.stats.skipped_special, 2);
+        assert_eq!(artifact.stats.files, 1);
+        let root = artifact.output.as_ref().unwrap();
+        assert_eq!(std::fs::read(root.join("value")).unwrap(), b"abcdef");
+        assert!(!root.join("char").exists());
+        assert!(!root.join("block").exists());
+    }
+}
+
+#[test]
+fn device_metadata_does_not_bypass_crc_or_regular_file_bounds() {
+    let e = Endian::Little;
+    let mut corrupt = inode(2, 1, 0o020000, 0, 0, &[1, 2], e);
+    corrupt[68] ^= 1;
+    let mut changed_type = inode(2, 1, 0o020000, 0, 0, &[1, 2], e);
+    changed_type.extend(inode(2, 2, 0o100644, 0, 0, b"", e));
+    for malformed in [
+        corrupt,
+        changed_type,
+        inode(2, 1, 0o100644, 0, 0, &[1, 2], e),
+        inode(2, 1, 0o060600, 0, 0, &[1, 2, 3], e),
+        inode(2, 1, 0o020000, 0, 1, &[1, 2], e),
+    ] {
+        let mut image = dirent(1, 2, 1, b"value", e);
+        image.extend(malformed);
+        let (_temp, report) = run(&image, PipelineOptions::default());
+        assert_eq!(report.artifacts[0].status, ArtifactStatus::Failed);
+        assert!(report.artifacts[0].output.is_none());
+    }
+}
+
+#[test]
 fn corrupted_data_remains_unresolved_and_is_not_published() {
     let e = Endian::Little;
     let mut image = dirent(1, 2, 1, b"value", e);
