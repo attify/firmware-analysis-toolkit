@@ -57,8 +57,11 @@ artifact can represent many files.
 
 `fat analyze` reads up to 64 bytes per regular file in the selected tree.
 Its ELF inventory includes executables and shared objects, skips file links
-and reports counts by architecture in `elf_architectures`. A mixed set yields
-`arch:mixed`. These measurements describe the recovered userspace. Kernel
+and reports counts by architecture in `elf_architectures`. Two or more identified
+architectures yield `arch:mixed`. Unrecognized machines retain their own
+`unknown` count. If any are present and fewer than two architectures are
+identified, the signal is `arch:unknown`. An image string cannot override
+these measurements of the recovered userspace. Kernel
 architecture and running processes require separate evidence. The configured
 init path comes from resolving `/sbin/init` inside the tree.
 

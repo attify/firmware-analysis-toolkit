@@ -2851,3 +2851,86 @@ fn native_selection_does_not_run_external_rootfs_fallback() {
     assert_eq!(json["recovery_status"], "files_only");
     assert!(json["rootfs"].is_null());
 }
+
+#[test]
+fn unknown_elf_machines_do_not_prove_a_second_architecture() {
+    let workspace = tempdir().unwrap();
+    let image = workspace.path().join("sample.bin");
+    let mut firmware =
+        firmware_formats::cramfs_fixture(firmware_formats::FixtureEndian::Little).image;
+    // An unrelated string in the outer image must never override ELF evidence.
+    firmware.extend_from_slice(b"\0arch/riscv/\0");
+    fs::write(&image, firmware).unwrap();
+    let run = |command: &str, path: &std::path::Path, options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .current_dir(workspace.path())
+            .arg(command)
+            .arg(path)
+            .args(options)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let extracted = run("extract", &image, &["--extractor", "native"]);
+    let project = only_project_dir(workspace.path());
+    let root = std::path::Path::new(extracted["rootfs"]["path"].as_str().unwrap());
+    let header = |machine: u16, is_64: bool| {
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16] = 3; // ET_DYN
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[20] = 1;
+        if is_64 {
+            elf[4] = 2;
+            elf[52] = 64;
+        } else {
+            elf[40] = 52;
+        }
+        elf
+    };
+    let arm = ("armel", header(40, false));
+    let arm64 = ("arm64", header(183, true));
+    let other = ("unknown", header(0xfffe, false));
+    let samples = root.join("samples");
+    for (files, expected) in [
+        (vec![arm], "arch:armel"),
+        (vec![arm, other], "arch:unknown"),
+        (vec![other], "arch:unknown"),
+        (vec![arm, arm64], "arch:mixed"),
+        (vec![arm, arm64, other], "arch:mixed"),
+    ] {
+        fs::create_dir(&samples).unwrap();
+        let mut counts = serde_json::Map::new();
+        for (name, bytes) in files {
+            fs::write(samples.join(name), bytes).unwrap();
+            counts.insert(name.into(), 1.into());
+        }
+        let analysis = run("analyze", &project, &[]);
+        assert_eq!(
+            analysis["elf_architectures"],
+            serde_json::Value::Object(counts)
+        );
+        let summary = fs::read_to_string(project.join("analysis/summary.txt")).unwrap();
+        assert!(
+            summary.contains(&format!("{expected} (measured)")),
+            "{summary}"
+        );
+        assert_eq!(
+            summary.contains("incomplete architecture identification"),
+            analysis["elf_architectures"].get("unknown").is_some()
+        );
+        let preflight = run("preflight", &project, &[]);
+        assert_eq!(preflight["signal_evidence"], analysis["signals"]);
+        let archs: Vec<_> = preflight["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .filter(|s| s.starts_with("arch:"))
+            .collect();
+        assert_eq!(archs, [expected]);
+        fs::remove_dir_all(&samples).unwrap();
+    }
+}
