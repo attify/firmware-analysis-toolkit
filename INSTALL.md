@@ -249,6 +249,8 @@ export FAT_PYTHON="$HOME/.local/share/fat-angr-venv/bin/python"
 
 Keep `FAT_PYTHON` set in shells running FAT. On Debian/Ubuntu, install `python3-venv` if environment creation is unavailable. `fat doctor --strict` checks extraction-engine readiness; it does not validate the optional angr environment. The import command above checks that environment without running firmware analysis.
 
+Without `FAT_PYTHON`, FAT probes `.fat-runtime/angr311/bin/python` and `.venv/bin/python` under the working directory, then `python3`, `python3.12`, `python3.11`, and `python3.10` on `PATH`. Detection is relative to the working directory, so a runtime at `<checkout>/.fat-runtime` needs no environment variable when FAT runs from that checkout; `.fat-runtime/` is gitignored.
+
 For angr releases that provide the optional Unicorn extra, install it in the same environment if you need native execution acceleration:
 
 ```bash
