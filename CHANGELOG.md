@@ -4,6 +4,12 @@
 
 ### Added
 
+- `audit shell --rootfs` runs the built-in shell sink profile and the shell
+  taint pass over the same tree, then joins every sink hit with the
+  source-to-sink flows that end on its file, line, and family. Sink-only hits
+  stay in the text and JSON report; `--profile` loads other shell-target
+  profiles and `--family` narrows the report.
+
 - `fat simulate temperature` checks an I²C sensor on a virtual STM32F4 in Renode.
   `fat simulate joint` replays a MuJoCo hinge through the QEMU receiver with
   optional ROS 2 delivery or offline rosbag2 verification.
@@ -83,6 +89,14 @@
   Use `--details` to see nested members and headers whose spans are unresolved.
 - `emulate --stop` selects a single active run, verifies native process
   ownership before signaling, and reports exit separately from saved endpoints.
+
+- `identify`, `inspect headers`, and `inspect layout` report one region per JFFS2
+  filesystem instead of one per CRC-valid node, which produced thousands of
+  overlapping structure rows for real flash images. Runs joined by erased
+  padding or CRC-valid unsupported nodes are reported as a single region, and
+  container roles and filesystem measurements appear in the details column.
+  Compression members that start inside a filesystem no longer add a second
+  overview row when their own span is unresolved.
 
 ## [2.1.0]
 

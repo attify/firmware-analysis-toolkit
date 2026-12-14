@@ -1341,6 +1341,44 @@ pub fn apply(root: &mut Command) {
             }
         }
     }
+    if let Some(cmd) = root.find_subcommand_mut("audit") {
+        configure(
+            cmd,
+            Some("Run one-shot security audits over firmware artifacts"),
+            None,
+            true,
+        );
+        if let Some(sub) = cmd.find_subcommand_mut("shell") {
+            configure(
+                sub,
+                Some("Sweep shell scripts with sink profiles and attach source-to-sink provenance"),
+                Some(AUDIT_SHELL_AFTER),
+                false,
+            );
+            annotate_args(
+                sub,
+                &[
+                    (
+                        "rootfs",
+                        "Rootfs directory whose shell scripts should be audited",
+                    ),
+                    (
+                        "profile",
+                        "Shell-target sink profile YAML files or built-in names. Omit this to use shell-command-exec",
+                    ),
+                    (
+                        "family",
+                        "Restrict results to one sink family name from the loaded profiles",
+                    ),
+                    (
+                        "summary",
+                        "Print one line per finding with its provenance state",
+                    ),
+                    ("json", "Emit machine-readable JSON instead of text"),
+                ],
+            );
+        }
+    }
     if let Some(cmd) = root.find_subcommand_mut("taint") {
         configure(
             cmd,
@@ -1721,6 +1759,7 @@ const ROOT_COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Security analysis",
         &[
+            "audit",
             "taint",
             "taint-query",
             "taint-cross",
@@ -2883,6 +2922,27 @@ Tips:
   - Shell taint is deliberately unsound: shell is too dynamic to prove reachability.
     Every shell finding is a Candidate at WEAK strength, and only flows with a named
     source are reported. For sink hits with no provenance, use fat sink-discovery --rootfs.
+"#;
+
+const AUDIT_SHELL_AFTER: &str = r#"Syntax:
+  fat audit shell --rootfs <dir> [--profile <yaml|builtin-name> ...] [--family <name>] [--summary] [--json]
+
+What it does:
+  Runs the shell-target sink profile over every *.sh or shebang script under
+  --rootfs, then joins each hit with the shell source-to-sink flows that end on
+  the same file, line, and family. Hits without a flow stay in the report as
+  sink-only findings. The source model is the embedded shell-base profile, so
+  no device-specific writable mount is assumed.
+
+Examples:
+  fat audit shell --rootfs ./extracted-rootfs --summary
+  fat audit shell --rootfs ./extracted-rootfs --json
+  fat audit shell --rootfs ./extracted-rootfs --profile shell-command-exec
+
+Tips:
+  - Use --summary for triage; the full report prints each flow under its sink.
+  - Use --family to inspect one rule at a time.
+  - For target-specific sources, run fat taint --lang shell --source-profile separately.
 "#;
 
 const SINK_DISCOVERY_AFTER: &str = r#"Syntax:

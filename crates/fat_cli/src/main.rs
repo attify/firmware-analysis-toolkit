@@ -39,6 +39,7 @@ use walkdir::WalkDir;
 
 mod adapter_routing;
 mod android_cmd;
+mod audit_cmd;
 mod benchmark_cmd;
 mod bmc_cmd;
 mod bmc_emulate;
@@ -840,6 +841,14 @@ enum Command {
     Data {
         #[command(subcommand)]
         command: data_cmd::DataCommand,
+    },
+    #[command(
+        name = "audit",
+        about = "Run one-shot security audits over firmware artifacts."
+    )]
+    Audit {
+        #[command(subcommand)]
+        subject: audit_cmd::AuditCommand,
     },
     #[command(
         name = "sink-discovery",
@@ -2515,6 +2524,7 @@ fn run() -> DynResult<()> {
         Some(Command::Experiment { command }) => experiment_cmd::run(command),
         Some(Command::Kernel { command }) => kernel_cmd::run(command),
         Some(Command::Data { command }) => data_cmd::run(command),
+        Some(Command::Audit { subject }) => audit_cmd::run(subject),
         Some(Command::SinkDiscovery(args)) => sink_discovery_cmd::run(args),
         Some(Command::Doctor { strict, json }) => doctor_cmd::run(strict, json),
         Some(Command::Debug { subject }) => match subject {

@@ -48,6 +48,22 @@ Use `--source-profile` to declare target-specific sources. A `path-prefix` sourc
 
 Shell taint is deliberately unsound: shell is too dynamic to prove reachability. Every finding is a `Candidate` at `WEAK` strength, and only flows with a named source are reported. For sink hits without provenance, use `fat sink-discovery --rootfs`.
 
+## One-shot shell audit
+
+```bash
+fat audit shell --rootfs ./extracted-rootfs --summary
+fat audit shell --rootfs ./extracted-rootfs --json
+fat audit shell --rootfs ./extracted-rootfs --profile shell-command-exec
+```
+
+`audit shell` runs the shell sink profile and the shell taint pass over the same
+tree, then joins each sink hit with the flows that end on its file, line, and
+family. A `sed -i` hit with a named source prints the chain under the hit; a hit
+with no source stays in the report as `sink-only`. `--family` narrows one rule
+at a time. The audit always uses the embedded `shell-base` source profile, so it
+assumes no device-specific writable mount; that remains a
+`fat taint --source-profile` overlay.
+
 ## Interpret findings
 
 - `model_provenance` and `state_model_provenance` tell you exactly which models produced a result.
