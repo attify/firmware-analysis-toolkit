@@ -23,6 +23,8 @@
 
 ### Fixed
 
+- `data verify` reports the active data version, FAT version and required
+  compatibility range when they disagree, and preserves file integrity errors.
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.

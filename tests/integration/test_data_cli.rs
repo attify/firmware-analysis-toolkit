@@ -291,6 +291,78 @@ fn stale_executable_relative_active_record_is_broken_without_managed_fallback() 
 }
 
 #[test]
+fn data_verify_reports_incompatible_active_data_and_how_to_replace_it() {
+    let root = tempfile::tempdir().unwrap();
+    write_managed_data_tree(root.path(), "2.0.1", b"id: managed/router\n");
+    let path = root.path().join("versions/2.0.1/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["compatible_fat"] = json!("=0.0.1");
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    // Stale files alongside active.json must not hide an incompatible activation.
+    write_data_tree(
+        root.path(),
+        env!("CARGO_PKG_VERSION"),
+        b"id: stale/router\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["data", "verify"])
+        .env("FAT_DATA_DIR", root.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "2.0.1",
+        env!("CARGO_PKG_VERSION"),
+        "compatible_fat",
+        "=0.0.1",
+        "fat data install --release",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(!error.contains("was not found"), "{error}");
+}
+
+#[test]
+fn data_verify_keeps_corruption_and_missing_manifests_distinct() {
+    let root = tempfile::tempdir().unwrap();
+    let verify = || {
+        let output = run(&[
+            "data",
+            "verify",
+            "--data-dir",
+            root.path().to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let error = verify();
+    assert!(error.contains("'manifest.json' was not found"), "{error}");
+
+    write_managed_data_tree(root.path(), "2.0.1", b"id: managed/router\n");
+    let version = root.path().join("versions/2.0.1");
+    fs::write(
+        version.join("profiles/rehosting/acme/router.yaml"),
+        b"changed",
+    )
+    .unwrap();
+    let error = verify();
+    assert!(error.contains("SHA-256 mismatch"), "{error}");
+    assert!(!error.contains("fat data install --release"), "{error}");
+
+    fs::remove_file(version.join("manifest.json")).unwrap();
+    let error = verify();
+    assert!(
+        error.contains("failed to read FAT data manifest"),
+        "{error}"
+    );
+    assert!(error.contains("2.0.1"), "{error}");
+}
+
+#[test]
 fn data_verify_uses_the_authoritative_environment_tree() {
     let configured = tempfile::tempdir().unwrap();
     let isolated_home = tempfile::tempdir().unwrap();

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::data_manifest::DataManifest;
+use crate::data_manifest::{
+    DataManifest, DataManifestError, DataVerificationReport, DATA_MANIFEST_FILE,
+};
 
 pub const FAT_DATA_DIR_ENV: &str = "FAT_DATA_DIR";
 
@@ -151,20 +153,9 @@ impl DataResolver {
     ) -> Result<ResolvedDataPath, DataResolutionError> {
         let relative_path = relative_path.as_ref();
         for (index, root) in self.roots.iter().enumerate() {
-            let active_path = root.path.join("active.json");
-            let candidate_roots = match std::fs::symlink_metadata(&active_path) {
-                Ok(_) => match active_version_root(&root.path) {
-                    Some(active_root) => vec![active_root],
-                    None => {
-                        return Err(DataResolutionError {
-                            relative_path: relative_path.to_path_buf(),
-                            searched: self.roots[..=index].to_vec(),
-                        });
-                    }
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    vec![root.path.clone()]
-                }
+            let candidate_root = match active_version(&root.path) {
+                Ok(Some(active)) => active.path,
+                Ok(None) => root.path.clone(),
                 Err(_) => {
                     return Err(DataResolutionError {
                         relative_path: relative_path.to_path_buf(),
@@ -172,21 +163,43 @@ impl DataResolver {
                     });
                 }
             };
-            for candidate_root in candidate_roots {
-                let candidate = candidate_root.join(relative_path);
-                if candidate.exists() {
-                    return Ok(ResolvedDataPath {
-                        path: candidate,
-                        root: candidate_root,
-                        origin: root.origin,
-                    });
-                }
+            let candidate = candidate_root.join(relative_path);
+            if candidate.exists() {
+                return Ok(ResolvedDataPath {
+                    path: candidate,
+                    root: candidate_root,
+                    origin: root.origin,
+                });
             }
         }
         Err(DataResolutionError {
             relative_path: relative_path.to_path_buf(),
             searched: self.roots.clone(),
         })
+    }
+
+    /// Verify the authoritative installation without discarding an active
+    /// manifest's validation error or hashing its files a second time.
+    pub fn verify_data(
+        &self,
+    ) -> Result<(&DataRoot, String, DataVerificationReport), DataManifestError> {
+        for root in &self.roots {
+            if let Some(active) = active_version(&root.path)? {
+                return Ok((root, active.version, active.report));
+            }
+            if root.path.join(DATA_MANIFEST_FILE).exists() {
+                let manifest = DataManifest::load(&root.path)?;
+                let report = manifest.verify_tree(&root.path, env!("CARGO_PKG_VERSION"))?;
+                return Ok((root, manifest.data_version, report));
+            }
+        }
+        Err(DataManifestError::new(
+            DataResolutionError {
+                relative_path: DATA_MANIFEST_FILE.into(),
+                searched: self.roots.clone(),
+            }
+            .to_string(),
+        ))
     }
 }
 
@@ -196,30 +209,57 @@ struct ActiveDataRecord {
     relative_path: PathBuf,
 }
 
-fn active_version_root(root: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(root.join("active.json")).ok()?;
-    let active: ActiveDataRecord = serde_json::from_str(&text).ok()?;
-    if active.relative_path.is_absolute()
+struct ActiveVersion {
+    path: PathBuf,
+    version: String,
+    report: DataVerificationReport,
+}
+
+fn active_version(root: &Path) -> Result<Option<ActiveVersion>, DataManifestError> {
+    let path = root.join("active.json");
+    // Only an absent record allows direct files or lower-priority roots.
+    if let Err(error) = std::fs::symlink_metadata(&path) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(DataManifestError::new(format!(
+            "failed to inspect {}: {error}",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        DataManifestError::new(format!("failed to read {}: {error}", path.display()))
+    })?;
+    let active: ActiveDataRecord = serde_json::from_str(&text)
+        .map_err(|error| DataManifestError::new(format!("invalid {}: {error}", path.display())))?;
+    if active.relative_path.as_os_str().is_empty()
+        || active.relative_path.is_absolute()
         || active
             .relative_path
             .components()
             .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        return None;
+        return Err(DataManifestError::new(format!(
+            "invalid relative_path in {}",
+            path.display()
+        )));
     }
     let candidate = root.join(active.relative_path);
-    if !candidate.is_dir() {
-        return None;
+    let manifest = DataManifest::load(&candidate)?;
+    if manifest.data_version != active.data_version {
+        return Err(DataManifestError::new(format!(
+            "active FAT data version {} differs from manifest version {} in {}",
+            active.data_version,
+            manifest.data_version,
+            candidate.display()
+        )));
     }
-    let manifest = DataManifest::load(&candidate).ok()?;
-    if manifest.data_version != active.data_version
-        || manifest
-            .verify_tree(&candidate, env!("CARGO_PKG_VERSION"))
-            .is_err()
-    {
-        return None;
-    }
-    Some(candidate)
+    let report = manifest.verify_tree(&candidate, env!("CARGO_PKG_VERSION"))?;
+    Ok(Some(ActiveVersion {
+        path: candidate,
+        version: manifest.data_version,
+        report,
+    }))
 }
 
 #[cfg(debug_assertions)]
