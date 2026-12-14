@@ -65,6 +65,8 @@
   headers and report DEFLATE and encryption flags separately from entropy.
   Sparse repeats in a high-entropy blob no longer imply plaintext.
 
+- Missing external kernels now report the selected image, separate installation options and digest requirement.
+
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
   accepted node. A run does not establish a partition boundary.
