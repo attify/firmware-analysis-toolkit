@@ -361,7 +361,7 @@ fn kernel_profile_rank(
     profile: &KernelProfile,
     family_id: &str,
     demoted_profile_ids: &[String],
-) -> (u8, u8, u8) {
+) -> (bool, bool, u8, u8) {
     let demoted = demoted_profile_ids
         .iter()
         .any(|profile_id| profile_id == &profile.profile_id);
@@ -372,6 +372,7 @@ fn kernel_profile_rank(
     } else {
         1
     };
-    let demotion_rank = if demoted { 1 } else { 0 };
-    (demotion_rank, family_rank, profile.tier)
+    // Managed profiles reach ranking only after profile_available verifies the bundle.
+    let external = profile.managed_bundle_id.is_none();
+    (demoted, external, family_rank, profile.tier)
 }
