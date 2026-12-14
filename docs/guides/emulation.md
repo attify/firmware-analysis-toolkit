@@ -6,10 +6,17 @@ Emulation executes untrusted vendor code. Review [Security](../SECURITY.md) firs
 
 ```bash
 fat preflight .fat-projects/firmware
-fat preflight --signal arch:mips --signal web:cgi --json
+fat preflight --signal arch:mips --signal video:onvif --json
 ```
 
 `preflight` ranks emulator backends and reports host readiness from project signals or manual `--signal` values. It does not start firmware.
+
+An ARM userspace and SquashFS can occur on many device types. With only those signals,
+`preflight` reports `unknown` and leaves the backend ranking empty. A CPU-specific
+family requires consistent architecture evidence and a signal for the device role,
+such as ONVIF for a MIPS camera. A tie between eligible families also returns
+`unknown`. The report retains architecture and filesystem inputs with their sources.
+Use `--json` to see all signals and their provenance.
 
 ## Start, inspect, stop
 

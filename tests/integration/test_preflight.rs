@@ -193,6 +193,92 @@ fn test_preflight_cli_reports_true_boot_chain_support_for_coherent_project() {
 }
 
 #[test]
+fn test_preflight_preserves_inputs_without_guessing_a_device_or_backend() {
+    for signals in [
+        vec!["fs:squashfs"],
+        vec!["fs:squashfs", "arch:mixed"],
+        vec!["fs:squashfs", "arch:armel"],
+        vec!["arch:mips", "video:onvif", "arch:armel"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+        command.arg("preflight").env("FAT_COLOR", "never");
+        for signal in &signals {
+            command.args(["--signal", signal]);
+        }
+
+        let plain = command.output().expect("preflight runs");
+        assert!(plain.status.success(), "{plain:?}");
+        let text = String::from_utf8_lossy(&plain.stdout);
+        assert!(text.contains("primary family: unknown"), "{text}");
+        assert!(text.contains("preferred backend: none"), "{text}");
+        for signal in &signals {
+            if signal.starts_with("arch:") || signal.starts_with("fs:") {
+                assert!(text.contains(&format!("{signal} (supplied)")), "{text}");
+            }
+        }
+
+        let json = command.arg("--json").output().expect("preflight JSON runs");
+        assert!(json.status.success(), "{json:?}");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(report["family"]["family_id"], "unknown");
+        assert_eq!(report["family"]["confidence"], 0.0);
+        assert_eq!(report["backends"], serde_json::json!([]));
+        assert_eq!(report["signals"], serde_json::json!(signals));
+        for (index, signal) in signals.iter().enumerate() {
+            assert_eq!(report["signal_evidence"][index]["signal"], *signal);
+            assert_eq!(report["signal_evidence"][index]["provenance"], "supplied");
+        }
+    }
+}
+
+#[test]
+fn test_preflight_json_keeps_supported_camera_ranking() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args([
+            "preflight",
+            "--signal",
+            "arch:mipsel",
+            "--signal",
+            "video:onvif",
+            "--json",
+        ])
+        .output()
+        .expect("preflight JSON runs");
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["family"]["family_id"], "linux-camera-mips");
+    assert!(report["family"]["confidence"].as_f64().unwrap() > 0.0);
+    assert_eq!(report["backends"][0]["backend_id"], "emux");
+}
+
+#[test]
+fn unresolved_project_panel_shows_inputs_without_suggesting_backend_repairs() {
+    let project = tempdir().unwrap();
+    let analysis = project.path().join("analysis");
+    std::fs::create_dir(&analysis).unwrap();
+    std::fs::write(analysis.join("signals.txt"), "arch:armel\nfs:squashfs\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("FAT_COLOR", "always")
+        .arg("preflight")
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let panel = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "arch:armel",
+        "fs:squashfs",
+        "none (device family unresolved)",
+        "fat preflight <project> --json",
+    ] {
+        assert!(panel.contains(expected), "{panel}");
+    }
+    assert!(!panel.contains("install or repair"), "{panel}");
+    assert!(!panel.contains("fat emulate"), "{panel}");
+}
+
+#[test]
 fn test_preflight_cli_allows_empty_project_signals() {
     let dir = tempdir().expect("tempdir");
     let project_dir = dir.path().join("empty-project");
@@ -458,8 +544,11 @@ fn test_preflight_cli_rejects_podman_without_explicit_rootful_opt_in() {
     let project_dir = dir.path().join("demo-project");
     let analysis_dir = project_dir.join("analysis");
     std::fs::create_dir_all(&analysis_dir).expect("analysis dir");
-    std::fs::write(analysis_dir.join("signals.txt"), "arch:mips\nfs:squashfs\n")
-        .expect("signals file");
+    std::fs::write(
+        analysis_dir.join("signals.txt"),
+        "arch:mips\nfs:squashfs\nweb:cgi\nnvram:present\n",
+    )
+    .expect("signals file");
 
     let emux_dir = dir.path().join("emux");
     write_emux_recipe(&emux_dir);
@@ -493,8 +582,11 @@ fn test_preflight_cli_accepts_explicit_rootful_podman_adapter() {
     let project_dir = dir.path().join("demo-project");
     let analysis_dir = project_dir.join("analysis");
     std::fs::create_dir_all(&analysis_dir).expect("analysis dir");
-    std::fs::write(analysis_dir.join("signals.txt"), "arch:mips\nfs:squashfs\n")
-        .expect("signals file");
+    std::fs::write(
+        analysis_dir.join("signals.txt"),
+        "arch:mips\nfs:squashfs\nweb:cgi\nnvram:present\n",
+    )
+    .expect("signals file");
 
     let emux_dir = dir.path().join("emux");
     write_emux_recipe(&emux_dir);

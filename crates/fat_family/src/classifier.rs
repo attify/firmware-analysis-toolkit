@@ -134,7 +134,73 @@ pub fn classify_for_test(signals: Vec<&str>) -> FamilyGuess {
     classify(signals)
 }
 
+/// Score compatibility hints for the existing runtime planner.
 pub fn classify<I, S>(signals: I) -> FamilyGuess
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    select_family(signals, Purpose::Compatibility)
+}
+
+/// A device label needs role evidence and a consistent CPU when it names one.
+/// Only eligible families compete, so a high generic score cannot hide a match.
+pub fn classify_for_preflight<I, S>(signals: I) -> FamilyGuess
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    select_family(signals, Purpose::Preflight)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Compatibility,
+    Preflight,
+}
+
+fn architecture(signal: &str) -> &str {
+    match signal {
+        "arch:armel" => "arch:arm",
+        "arch:mipsel" => "arch:mips",
+        "arch:aarch64" => "arch:arm64",
+        other => other,
+    }
+}
+
+fn supported(traits: &FamilyTraits, signals: &[String]) -> bool {
+    let has = |expected: &str| signals.iter().any(|s| s == expected);
+    let cpu = |expected: &str| {
+        let mut inputs = signals.iter().filter(|s| s.starts_with("arch:")).peekable();
+        inputs.peek().is_some() && inputs.all(|s| architecture(s) == expected)
+    };
+    let web_ui = has("web:cgi") || has("web:uhttpd");
+    let router = has("nvram:present") && web_ui;
+    let ai_library = || {
+        traits
+            .signals
+            .iter()
+            .any(|(s, _)| s.starts_with("ai_lib:") && has(s))
+    };
+    match traits.family_id {
+        "linux-router-arm" => cpu("arch:arm") && router,
+        "linux-router-mips" => cpu("arch:mips") && router,
+        "linux-camera-mips" => cpu("arch:mips") && has("video:onvif"),
+        "linux-camera-ai-mips" => cpu("arch:mips") && has("ai_format:magik") && has("video:onvif"),
+        "linux-gateway-arm64" => cpu("arch:arm64") && has("service:dhcp") && web_ui,
+        "linux-medical-appliance-arm" => cpu("arch:arm") && has("device:medical"),
+        "linux-java-appliance" => has("vm:java") && (has("service:tomcat") || has("web:jsp")),
+        "mcu-ai-tflite" => {
+            has("ai_format:tflite") && (cpu("arch:xtensa") || has("ai_lib:tflitemicro"))
+        }
+        "linux-camera-ai-tflite" => has("ai_format:tflite") && has("video:onvif"),
+        "linux-edge-ai-onnx" => has("ai_format:onnx") && ai_library(),
+        "qualcomm-edge-ai-dlc" => has("ai_format:dlc") && ai_library(),
+        _ => false,
+    }
+}
+
+fn select_family<I, S>(signals: I, purpose: Purpose) -> FamilyGuess
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -150,8 +216,16 @@ where
     let mut best_evidence = Vec::new();
 
     for traits in FAMILY_TRAITS {
-        let (score, max_score, evidence) = score_family(traits, &normalized_signals);
-        if score > best_score {
+        if purpose == Purpose::Preflight && !supported(traits, &normalized_signals) {
+            continue;
+        }
+        let (score, max_score, evidence) = score_family(traits, &normalized_signals, purpose);
+        if purpose == Purpose::Preflight && (score - best_score).abs() <= f32::EPSILON {
+            // A tied role is unresolved regardless of declaration order.
+            best_family_id = "unknown";
+            best_max_score = 0.0;
+            best_evidence.clear();
+        } else if score > best_score {
             best_family_id = traits.family_id;
             best_score = score;
             best_max_score = max_score;
@@ -172,17 +246,34 @@ where
     }
 }
 
-fn score_family(traits: &FamilyTraits, signals: &[String]) -> (f32, f32, Vec<FamilyEvidence>) {
+fn score_family(
+    traits: &FamilyTraits,
+    signals: &[String],
+    purpose: Purpose,
+) -> (f32, f32, Vec<FamilyEvidence>) {
     let mut score = 0.0_f32;
     let mut evidence = Vec::new();
     let mut max_score = 0.0_f32;
+    let mut counted_cpu = false;
 
     for &(signal, weight) in traits.signals {
+        let matched = if purpose == Purpose::Preflight && signal.starts_with("arch:") {
+            // ARM/ARMEL and MIPS/MIPSEL each describe one CPU for these families.
+            if counted_cpu {
+                continue;
+            }
+            counted_cpu = true;
+            signals
+                .iter()
+                .find(|s| architecture(s) == architecture(signal))
+        } else {
+            signals.iter().find(|s| *s == signal)
+        };
         max_score += weight;
-        if signals.iter().any(|candidate| candidate == signal) {
+        if let Some(observed) = matched {
             score += weight;
             evidence.push(FamilyEvidence {
-                signal: signal.to_string(),
+                signal: observed.clone(),
                 weight,
             });
         }
