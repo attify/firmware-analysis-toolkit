@@ -13,6 +13,15 @@ Structured output carries a `schema_version` (or an equivalent manifest version)
 | `inspect bmc --json` | `bmc-inspection/v1` |
 | ESP-IDF partition evidence | Embedded in the identify/header models; rejected candidates remain in diagnostics |
 
+For `envelope-analysis/v1`, the `zip-archive` classification includes a `zip`
+object with `entries`, `deflated_entries` and `encrypted_entries`. These counts
+come from matching directory and local headers. The last count records ZIP
+encryption flags. FAT does not decompress or verify the payloads in this report.
+
+The ZIP check covers standalone archives with a conventional directory of up
+to 4 MiB and 4,096 entries. Other inputs retain byte-level measurements.
+`high-entropy` means FAT could not classify the contents from those measurements.
+
 ## Filesystem and artifact analysis
 
 | Surface | Schema |

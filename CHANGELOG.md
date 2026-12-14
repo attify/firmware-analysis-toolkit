@@ -49,6 +49,9 @@
 - `inspect envelope` labels its 32-byte entropy sample. `tree --summary` labels
   matched files and wraps long rows. `observe net` and `debug suggest` identify
   saved endpoints and their recorded run status.
+- `inspect envelope` and `detect-encryption` identify ZIP archives from matching
+  headers and report DEFLATE and encryption flags separately from entropy.
+  Sparse repeats in a high-entropy blob no longer imply plaintext.
 
 - `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
   runs across up to 64 KiB of erased padding. Each run ends at its last
