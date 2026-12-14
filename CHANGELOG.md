@@ -10,6 +10,19 @@
 
 - `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, and two-file symbol diffs. The default table shows the 25 largest symbols and hides zero-size, absolute, and undefined entries. Use `--all` to see every match or `--limit N` to set the row count. CSV, JSONL, and JSON include every match by default. Totals count shared bytes once per section and exclude absolute and undefined entries. Text diffs list only changed, added, and removed symbols.
 
+### Changed
+
+- `identify` shows structured firmware as a file layout with offsets, sizes,
+  and nested objects. `--details` lists the layout before byte measurements.
+
+### Fixed
+
+- `identify`, `inspect headers`, and `inspect layout` group JFFS2 nodes into
+  runs across up to 64 KiB of erased padding. Each run ends at its last
+  accepted node. A run does not establish a partition boundary.
+- `identify` keeps compression members that cross filesystem boundaries visible.
+  Use `--details` to see nested members and headers whose spans are unresolved.
+
 ## [2.1.0]
 
 See the [release notes](release-notes/v2.1.0.md) for installation and upgrade instructions.
