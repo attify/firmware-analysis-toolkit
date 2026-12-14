@@ -13,11 +13,22 @@ pub fn fit(signed_configuration: bool) -> Vec<u8> {
     builder.property("value", &[0x42; 32]);
     builder.end();
     builder.end();
+    builder.node("fdt-1");
+    builder.property("data", b"device tree payload");
+    builder.node("hash-1");
+    builder.property("algo", b"sha256\0");
+    builder.property("value", &[0x35; 32]);
+    builder.end();
+    builder.end();
     builder.end();
     builder.node("configurations");
     builder.property("default", b"conf-1\0");
+    builder.node("conf-alt");
+    builder.property("kernel", b"kernel-1\0");
+    builder.end();
     builder.node("conf-1");
     builder.property("kernel", b"kernel-1\0");
+    builder.property("fdt", b"fdt-1\0");
     // Real OpenBMC FITs retain this algorithm declaration without a digest.
     builder.node("hash@1");
     builder.property("algo", b"sha256\0");
@@ -100,4 +111,18 @@ pub fn environment() -> Vec<u8> {
     let crc = crc32fast::hash(&bytes[4..]);
     bytes[..4].copy_from_slice(&crc.to_le_bytes());
     bytes
+}
+
+pub fn environment_copies() -> Vec<u8> {
+    let mut image = Vec::new();
+    for (flag, delay) in [(0x01, 5), (0x00, 2)] {
+        let mut region = vec![0xff; 4096];
+        region[4] = flag;
+        let vars = format!("bootargs=console=serial0\0bootdelay={delay}\0board=demo\0\0");
+        region[5..5 + vars.len()].copy_from_slice(vars.as_bytes());
+        let crc = crc32fast::hash(&region[5..]);
+        region[..4].copy_from_slice(&crc.to_be_bytes());
+        image.extend(region);
+    }
+    image
 }

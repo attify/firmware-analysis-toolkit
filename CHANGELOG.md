@@ -15,6 +15,9 @@
 
 ### Changed
 
+- `inspect bmc` groups matching environment values and puts the FIT
+  configuration and components together. `rehost profiles list` labels
+  profile names, boot modes and machines.
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
 

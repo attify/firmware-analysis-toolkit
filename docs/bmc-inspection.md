@@ -16,7 +16,7 @@ JSON uses `bmc-inspection/v1`. Shared FIT evidence and parser diagnostics also a
 
 ## FIT metadata
 
-The report shows FIT offsets, default configuration, component hashes, image and configuration signature nodes, configuration image references, and any `/signature` key metadata in embedded device trees. The declared default configuration is not an observation of the device's selected boot path.
+When a FIT is present, the text report starts with its offset, declared default configuration and referenced components. The image table lists stored hash algorithms and signature node counts. Use `--details` to compare other configurations and inspect stored digest values. The device can select a different configuration at boot. The report also shows any `/signature` key metadata in embedded device trees.
 
 - `BOOT-FIT-HASH-ONLY`: a completely interpreted FIT contains hashes for all image nodes and has no image or configuration signature nodes. This describes the FIT metadata; it does not describe an outer signed package or a controller's boot policy.
 - `BOOT-FIT-SIGNATURE-METADATA`: signature nodes exist. Their presence does not establish cryptographic validity or enforcement.
@@ -36,7 +36,11 @@ For a known region, provide its offset and **total stored size**, including the 
 fat inspect bmc --file flash.mtd --env-offset 0x60000 --env-size 0x20000 --details
 ```
 
-Recovered variables retain byte offsets, region size, CRC validity and redundant-copy flags. Flags are not used to select the active copy. A supplied region that has no valid environment is reported in JSON diagnostics. Invalid or out-of-bounds arguments fail the command.
+The text report numbers each CRC-valid region and shows its offset, size, header format, redundancy flag when present, and stored CRC with byte order. Region numbers identify locations only. Flags do not select the active copy.
+
+Identical variable names and values share one row. Different values for the same name appear in separate rows. For example, `#2 @ 0x00001005` means the entry starts at byte offset `0x1005` in the image and belongs to region 2. Use `--details` to include every stored variable.
+
+A supplied region that has no valid environment is reported in JSON diagnostics. Invalid or out-of-bounds arguments fail the command.
 
 ### Raw strings versus validated environments
 

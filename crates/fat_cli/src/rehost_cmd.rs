@@ -102,10 +102,29 @@ pub fn run(command: RehostCommand) -> DynResult<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&packs)?);
                 } else {
+                    let width = crate::report::terminal_width();
+                    let mut rows = Vec::new();
                     for pack in packs {
-                        let bmc = pack.runtime.as_ref().unwrap().bmc_boot.as_ref().unwrap();
-                        println!("{}  {}  {}", pack.id, bmc.mode(), bmc.machine);
+                        let bmc = pack
+                            .runtime
+                            .and_then(|runtime| runtime.bmc_boot)
+                            .ok_or_else(|| format!("missing BMC settings for {}", pack.id))?;
+                        let mode = bmc.mode();
+                        // Break at option boundaries before a narrow table splits a model name.
+                        let machine = if width <= 80 {
+                            bmc.machine.replace(',', ",\n")
+                        } else {
+                            bmc.machine
+                        };
+                        rows.push(vec![pack.id, mode.into(), machine]);
                     }
+                    let lines = crate::terminal_table::render(
+                        &["Profile", "Boot mode", "Machine"],
+                        &rows,
+                        width,
+                        Palette::stdout(),
+                    );
+                    println!("{}", lines.join("\n"));
                 }
                 Ok(())
             }
