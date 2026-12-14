@@ -28,15 +28,15 @@
   architecture and filesystem inputs with their sources.
 - `analyze` supplies the full inventory of ELF executables and shared objects
   to plugins and reports the number of records provided.
-- `bootloader inspect` and `preflight` report `inspect-only` for projects
-  with only raw bootloader hints. Project preflight JSON includes the boot
-  mode and reason.
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.
 - `analyze` reserves `arch:mixed` for two or more identified architectures.
   Unrecognized ELF headers stay visible in the counts and prevent a single
   architecture guess from incomplete evidence.
+- `bootloader inspect` and `preflight` report `inspect-only` for projects
+  with only raw bootloader hints. Project preflight JSON includes the boot
+  mode and reason.
 - `extract` separates root filesystem totals from all output, reports partial
   artifact counts and excludes systemd units from kernel candidates.
 - Native JFFS2 extraction skips device metadata without discarding valid
