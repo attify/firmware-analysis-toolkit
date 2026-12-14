@@ -79,7 +79,12 @@ fn render_process_snapshot(snapshot: &fat_core::debug::ObservedProcessSnapshot) 
 
 pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
     let context = load_context(project_dir, session_id)?;
-    let snapshot = build_network_snapshot(&context)?;
+    let (snapshot, observed_at) = build_network_snapshot(&context)?;
+    let contents = crate::debug_cmd::session_report_json(
+        &snapshot,
+        &context.view.run,
+        observed_at.as_deref(),
+    )?;
     let readiness_report = load_latest_readiness_report(
         &context.store,
         &context.view.session.session_id,
@@ -97,11 +102,11 @@ pub fn run_net(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynR
         "observe",
         &snapshot.backend_id,
         snapshot.substrate_kind,
-        &serde_json::to_string_pretty(&snapshot)?,
+        &contents,
     )?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        println!("{contents}");
     } else {
         println!("{}", crate::debug_cmd::session_context(&context.view.run));
         print!(

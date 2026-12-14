@@ -55,6 +55,15 @@ fat observe --help
 
 `debug surfaces` lists current attachable endpoints. `debug shell` attaches to the serial console; it does not supply credentials. `debug monitor` speaks to the QEMU monitor. `debug gdb` connects to the whole-system QEMU stub. `observe` inspects runtime processes, services, networking, shells, maps, and monitors.
 
+`fat observe net --json` and `fat debug suggest --json` include a
+`session_context` object in stdout and the saved report. It records
+`run_status`, `started_at`, `finished_at` and `last_health_check_at`.
+Missing times are `null`. When `network_source` is `saved-endpoints`,
+`network_observed_at` stays `null` because the report reuses the run's endpoints.
+For `emux-helper`, it records when a successful helper query returned,
+using `unix-ms` timestamps. A failed query leaves it `null`.
+The helper lists endpoints without checking their reachability.
+
 BMC-specific userspace debugging is covered in [BMC session and process debugging](../bmc-session-debugging.md).
 
 ## Instrumentation and traces

@@ -71,6 +71,47 @@ pub fn run_surfaces(project_dir: &Path, session_id: Option<&str>, json: bool) ->
     Ok(())
 }
 
+/// Flatten the existing payload so older readers still find their fields at
+/// the top level. Both the artifact and stdout use the same serialization.
+pub(crate) fn session_report_json(
+    report: &impl serde::Serialize,
+    run: &fat_core::runs::RunRecord,
+    network_observed_at: Option<&str>,
+) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct SessionContext<'a> {
+        run_status: RunStatus,
+        started_at: Option<&'a str>,
+        finished_at: Option<&'a str>,
+        last_health_check_at: Option<&'a str>,
+        network_source: &'static str,
+        network_observed_at: Option<&'a str>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct SessionReport<'a, T> {
+        #[serde(flatten)]
+        report: &'a T,
+        session_context: SessionContext<'a>,
+    }
+
+    serde_json::to_string_pretty(&SessionReport {
+        report,
+        session_context: SessionContext {
+            run_status: run.status,
+            started_at: run.started_at.as_deref(),
+            finished_at: run.finished_at.as_deref(),
+            last_health_check_at: run.last_health_check_at.as_deref(),
+            network_source: if run.backend_driver == "emux" {
+                "emux-helper"
+            } else {
+                "saved-endpoints"
+            },
+            network_observed_at,
+        },
+    })
+}
+
 /// Stored run state is not a fresh liveness check. EMUX samples its
 /// endpoints separately, so do not call that network result historical.
 pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
@@ -97,7 +138,7 @@ pub(crate) fn session_context(run: &fat_core::runs::RunRecord) -> String {
 pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> DynResult<()> {
     let context = load_context(project_dir, session_id)?;
     let services = build_service_snapshot(&context.store, &context.view)?;
-    let network = build_network_snapshot(&context)?;
+    let (network, observed_at) = build_network_snapshot(&context)?;
     let readiness_report = load_latest_readiness_report(
         &context.store,
         &context.view.session.session_id,
@@ -119,6 +160,7 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
         retry_backend.as_ref(),
         readiness_report.as_ref(),
     );
+    let contents = session_report_json(&report, &context.view.run, observed_at.as_deref())?;
     write_runtime_json_artifact(
         &context.store,
         &context.project,
@@ -131,11 +173,11 @@ pub fn run_suggest(project_dir: &Path, session_id: Option<&str>, json: bool) -> 
         "debug",
         &report.backend_id,
         context.view.run.substrate_kind,
-        &serde_json::to_string_pretty(&report)?,
+        &contents,
     )?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{contents}");
     } else {
         println!("{}", session_context(&context.view.run));
         print!("{}", render_suggestion_report(&report));
@@ -705,10 +747,17 @@ pub(crate) fn build_service_snapshot(
     })
 }
 
-pub(crate) fn build_network_snapshot(context: &DebugContext) -> DynResult<ObservedNetworkSnapshot> {
+pub(crate) fn build_network_snapshot(
+    context: &DebugContext,
+) -> DynResult<(ObservedNetworkSnapshot, Option<String>)> {
+    let mut observed_at = None;
     let endpoints = if context.view.run.backend_driver == "emux" {
         let emux_dir = emux_dir_from_env().ok_or("missing FAT_EMUX_DIR")?;
         let output = invoke_emux_helper(&emux_dir, "emuxnetstat", &["-tnl"])?;
+        // A helper response has its own time, separate from a run health check.
+        if output.exit_code == Some(0) {
+            observed_at = Some(current_timestamp_string());
+        }
         parse_emux_netstat_output(&output.stdout)
     } else {
         context
@@ -720,13 +769,14 @@ pub(crate) fn build_network_snapshot(context: &DebugContext) -> DynResult<Observ
             .collect()
     };
 
-    Ok(ObservedNetworkSnapshot {
+    let snapshot = ObservedNetworkSnapshot {
         session_id: context.view.session.session_id.clone(),
         run_id: context.view.run.run_id.clone(),
         backend_id: context.view.run.backend_driver.clone(),
         substrate_kind: context.view.run.substrate_kind,
         endpoints,
-    })
+    };
+    Ok((snapshot, observed_at))
 }
 
 pub(crate) fn build_process_snapshot(context: &DebugContext) -> DynResult<ObservedProcessSnapshot> {
