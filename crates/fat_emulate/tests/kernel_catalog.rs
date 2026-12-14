@@ -1,4 +1,5 @@
 use fat_core::data_dir::DataResolver;
+use fat_core::target_model::TargetModel;
 use fat_emulate::kernel_catalog::{
     load_embedded_kernel_catalog, load_kernel_catalog, load_machine_profile_for_host,
     load_required_machine_profile, select_kernel_profile_with_artifacts,
@@ -235,6 +236,40 @@ fn verified_experimental_managed_kernel_requires_explicit_consent() {
         with_consent.artifact_digest.as_deref(),
         Some(bundle.kernel_image.digest.as_str())
     );
+}
+
+#[test]
+fn verified_bundle_precedes_a_family_specific_external_profile_unless_demoted() {
+    let temp = tempfile::tempdir().expect("store");
+    let bundle = install_fixture_bundle(temp.path());
+    let mut external = external_profile();
+    external.family_hint = "router-mips".into();
+    external.tier = 0;
+    let mut managed = managed_profile(&bundle);
+    managed.tier = 1;
+    let catalog = [external, managed];
+    let model = TargetModel::new(
+        "demo",
+        "target-demo",
+        Some("mipsel"),
+        Some("router-mips"),
+        vec![format!("kernel-class:{}", bundle.class.as_str())],
+    );
+
+    let selected =
+        select_kernel_profile_with_artifacts(&catalog, &model, &[], Some(temp.path()), true)
+            .expect("verified managed bundle");
+    assert_eq!(selected.profile_id, "managed-mipsel");
+
+    let fallback = select_kernel_profile_with_artifacts(
+        &catalog,
+        &model,
+        &[selected.profile_id],
+        Some(temp.path()),
+        true,
+    )
+    .expect("external fallback after demotion");
+    assert_eq!(fallback.profile_id, "external-mipsel");
 }
 
 #[test]

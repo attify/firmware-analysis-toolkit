@@ -31,6 +31,9 @@
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.
+- Kernel selection prefers a verified, compatible managed bundle over an
+  external profile with a stronger family or tier match. Explicit demotions
+  still take priority.
 - `analyze` reserves `arch:mixed` for two or more identified architectures.
   Unrecognized ELF headers stay visible in the counts and prevent a single
   architecture guess from incomplete evidence.
