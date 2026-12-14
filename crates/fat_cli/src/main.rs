@@ -5424,7 +5424,7 @@ fn cmd_preflight(
     if let Some(project_dir) = project {
         let saved = load_project_signals(project_dir)?;
         evidence = project_signal_evidence(project_dir, saved);
-        project_mode_summary = Some(render_project_boot_mode_summary(project_dir)?);
+        project_mode_summary = Some(ProjectBootMode::load(project_dir)?);
     }
     evidence.extend(
         signals
@@ -5438,7 +5438,12 @@ fn cmd_preflight(
 
     let report = PreflightReport::from_signals(effective_signals.clone());
     if format.is_json() {
-        return print_json(&preflight_json(&report, &effective_signals, &evidence));
+        return print_json(&preflight_json(
+            &report,
+            &effective_signals,
+            &evidence,
+            project_mode_summary.as_ref(),
+        ));
     }
     let mut inputs = Vec::new();
     for (prefix, label) in [("arch:", "architecture input"), ("fs:", "filesystem input")] {
@@ -5457,7 +5462,7 @@ fn cmd_preflight(
             "{}",
             palette.panel(
                 "fat preflight",
-                &preflight_panel_lines(&palette, &report, project_mode_summary.as_deref(), inputs),
+                &preflight_panel_lines(&palette, &report, project_mode_summary.as_ref(), inputs),
             )
         );
         println!(
@@ -5467,7 +5472,8 @@ fn cmd_preflight(
         return Ok(());
     }
     if let Some(summary) = project_mode_summary {
-        print!("{}", colorize_preflight_project_summary(&summary, &palette));
+        println!("{}", palette.kv("boot mode support", &summary.mode));
+        println!("{}", palette.kv("boot mode detail", summary.reason()));
     }
     for input in inputs {
         println!("{input}");
@@ -5480,6 +5486,7 @@ fn preflight_json(
     report: &PreflightReport,
     signals: &[String],
     evidence: &[DerivedSignal],
+    boot_mode: Option<&ProjectBootMode>,
 ) -> serde_json::Value {
     let backends: Vec<serde_json::Value> = report
         .backends
@@ -5496,7 +5503,7 @@ fn preflight_json(
         })
         .collect();
 
-    json_envelope(
+    let mut output = json_envelope(
         "fat.preflight.v1",
         serde_json::json!({
             "signals": signals,
@@ -5507,7 +5514,14 @@ fn preflight_json(
             },
             "backends": backends,
         }),
-    )
+    );
+    if let Some(summary) = boot_mode {
+        output["boot_mode"] = serde_json::json!({
+            "mode": summary.mode,
+            "reason": summary.reason(),
+        });
+    }
+    output
 }
 
 /// `fat emulate list` is accepted as an alias for `fat emulate --list`.
@@ -6588,22 +6602,8 @@ fn render_bootloader_snapshot(
     discovery: &BootArtifactDiscovery,
 ) -> String {
     let mut output = String::new();
-    let compatibility = discovery
-        .bootloader_images
-        .first()
-        .map(|image| evaluate_true_boot_chain(image, discovery.primary.as_ref(), None));
-    let mode = compatibility
-        .as_ref()
-        .map(|result| {
-            if result.compatible {
-                result.mode.as_str()
-            } else {
-                "hybrid-boot-chain"
-            }
-        })
-        .unwrap_or("hybrid-boot-chain");
-
-    let _ = writeln!(&mut output, "mode: {mode}");
+    let support = ProjectBootMode::from_discovery(discovery);
+    let _ = writeln!(&mut output, "mode: {}", support.mode);
     let _ = writeln!(
         &mut output,
         "family: {}",
@@ -6695,115 +6695,70 @@ fn render_bootloader_snapshot(
         }
     }
 
-    if let Some(compatibility) = compatibility {
-        if !compatibility.compatible {
-            let _ = writeln!(&mut output, "why not true-boot-chain:");
-            for reason in &compatibility.reasons {
-                let _ = writeln!(&mut output, "  {reason}");
-            }
-        }
-    } else {
+    if discovery.bootloader_images.is_empty() {
         let _ = writeln!(&mut output, "why not true-boot-chain:");
         let _ = writeln!(
             &mut output,
             "  no extracted bootloader image candidate was discovered"
         );
+    } else if support.mode != "true-boot-chain" {
+        let _ = writeln!(&mut output, "why not true-boot-chain:");
+        for reason in &support.reasons {
+            let _ = writeln!(&mut output, "  {reason}");
+        }
     }
 
     output
 }
 
-fn render_project_boot_mode_summary(project_dir: &Path) -> DynResult<String> {
-    let mut output = String::new();
-    let bootloader_json = project_dir.join("analysis").join("bootloader.json");
-
-    if !bootloader_json.is_file() {
-        let _ = writeln!(&mut output, "boot mode support: inspect-only");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: no bootloader analysis artifact is present for this project"
-        );
-        return Ok(output);
-    }
-
-    let discovery = discover_boot_artifacts(project_dir)?;
-    if let Some(image) = discovery.bootloader_images.first() {
-        let compatibility = evaluate_true_boot_chain(image, discovery.primary.as_ref(), None);
-        if compatibility.compatible {
-            let _ = writeln!(&mut output, "boot mode support: {}", compatibility.mode);
-            let _ = writeln!(
-                &mut output,
-                "boot mode detail: {}",
-                compatibility
-                    .reasons
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("compatible extracted bootloader and boot artifacts were found")
-            );
-            return Ok(output);
-        }
-
-        let _ = writeln!(&mut output, "boot mode support: hybrid-boot-chain");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: {}",
-            compatibility
-                .reasons
-                .first()
-                .map(String::as_str)
-                .unwrap_or("true boot-chain compatibility could not be proven")
-        );
-        return Ok(output);
-    }
-
-    if discovery.primary.is_some() {
-        let _ = writeln!(&mut output, "boot mode support: hybrid-boot-chain");
-        let _ = writeln!(
-            &mut output,
-            "boot mode detail: {}",
-            discovery
-                .rejection_reasons
-                .first()
-                .map(String::as_str)
-                .unwrap_or(
-                "boot artifacts were found, but no compatible extracted bootloader was discovered"
-            )
-        );
-        return Ok(output);
-    }
-
-    let _ = writeln!(&mut output, "boot mode support: inspect-only");
-    let _ = writeln!(
-        &mut output,
-        "boot mode detail: {}",
-        discovery
-            .rejection_reasons
-            .first()
-            .map(String::as_str)
-            .unwrap_or("no viable boot artifact set was recovered from the project")
-    );
-    Ok(output)
+struct ProjectBootMode {
+    mode: String,
+    reasons: Vec<String>,
 }
 
-fn colorize_preflight_project_summary(summary: &str, palette: &crate::style::Palette) -> String {
-    let mut out = String::new();
-    for line in summary.lines() {
-        if let Some((key, value)) = line.split_once(": ") {
-            let styled_value = if key == "boot mode support" {
-                match value {
-                    "true-boot-chain" => palette.good(value),
-                    "hybrid-boot-chain" => palette.warn(value),
-                    _ => palette.muted(value),
-                }
-            } else {
-                value.to_string()
+impl ProjectBootMode {
+    fn load(project_dir: &Path) -> DynResult<Self> {
+        if !project_dir.join("analysis/bootloader.json").is_file() {
+            return Ok(Self {
+                mode: "inspect-only".into(),
+                reasons: vec!["no bootloader analysis artifact is present for this project".into()],
+            });
+        }
+        Ok(Self::from_discovery(&discover_boot_artifacts(project_dir)?))
+    }
+
+    fn from_discovery(discovery: &BootArtifactDiscovery) -> Self {
+        if let Some(image) = discovery.bootloader_images.first() {
+            let compatibility = evaluate_true_boot_chain(image, discovery.primary.as_ref(), None);
+            return Self {
+                mode: compatibility.mode,
+                reasons: compatibility.reasons,
             };
-            let _ = writeln!(&mut out, "{}: {}", palette.key(key), styled_value);
+        }
+
+        let mode = if discovery.primary.is_some() {
+            "hybrid-boot-chain"
         } else {
-            let _ = writeln!(&mut out, "{line}");
+            "inspect-only"
+        };
+        Self {
+            mode: mode.into(),
+            reasons: discovery.rejection_reasons.clone(),
         }
     }
-    out
+
+    fn reason(&self) -> &str {
+        if let Some(reason) = self.reasons.first() {
+            return reason;
+        }
+        match self.mode.as_str() {
+            "true-boot-chain" => "compatible extracted bootloader and boot artifacts were found",
+            "hybrid-boot-chain" => {
+                "boot artifacts were found, but no compatible extracted bootloader was discovered"
+            }
+            _ => "no viable boot artifact set was recovered from the project",
+        }
+    }
 }
 
 fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Palette) -> String {
@@ -6905,7 +6860,7 @@ fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Pal
 fn preflight_panel_lines(
     palette: &crate::style::Palette,
     report: &PreflightReport,
-    project_mode_summary: Option<&str>,
+    project_mode_summary: Option<&ProjectBootMode>,
     mut lines: Vec<String>,
 ) -> Vec<String> {
     if report.primary_family.family_id == "unknown" {
@@ -6928,37 +6883,15 @@ fn preflight_panel_lines(
     }
 
     if let Some(summary) = project_mode_summary {
-        let mut support = None;
-        let mut detail = None;
-        for line in summary.lines() {
-            if let Some((key, value)) = line.split_once(": ") {
-                if key == "boot mode support" {
-                    support = Some(value.to_string());
-                } else if key == "boot mode detail" {
-                    detail = Some(value.to_string());
-                }
-            }
-        }
-        let dot = match support.as_deref() {
-            Some("true-boot-chain") => palette.dot_ok(),
-            Some("hybrid-boot-chain") => palette.dot_warn(),
-            _ => palette.dot_muted(),
+        let (dot, mode) = match summary.mode.as_str() {
+            "true-boot-chain" => (palette.dot_ok(), palette.good(&summary.mode)),
+            "hybrid-boot-chain" => (palette.dot_warn(), palette.warn(&summary.mode)),
+            _ => (palette.dot_muted(), palette.muted(&summary.mode)),
         };
-        let mut boot_line = format!(
-            "{dot} boot mode: {}",
-            support
-                .as_deref()
-                .map(|mode| match mode {
-                    "true-boot-chain" => palette.good(mode),
-                    "hybrid-boot-chain" => palette.warn(mode),
-                    _ => palette.muted(mode),
-                })
-                .unwrap_or_else(|| palette.muted("unknown"))
-        );
-        if let Some(detail) = detail {
-            boot_line.push_str(&format!("  {}", palette.muted(format!("— {detail}"))));
-        }
-        lines.push(boot_line);
+        lines.push(format!(
+            "{dot} boot mode: {mode}  {}",
+            palette.muted(format!("— {}", summary.reason()))
+        ));
     }
 
     if !report.backends.is_empty() {
