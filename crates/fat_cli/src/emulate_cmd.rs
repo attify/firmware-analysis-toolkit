@@ -3360,7 +3360,7 @@ fn verify_native_system_kernel_identity(
     }
     if profile.support_tier == "external-required" && operator_sha256.is_none() {
         return Err(format!(
-            "operator-supplied kernel {} requires {}=<64-hex-sha256>",
+            "operator-supplied kernel {} requires {}=<64-hex-sha256>. Compute the digest with `shasum -a 256 <kernel>` or `sha256sum <kernel>` and compare it with a trusted digest before use.",
             kernel_path.display(),
             SYSTEM_KERNEL_SHA256_ENV
         ));
@@ -3422,6 +3422,25 @@ fn sha256_file_hex(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn missing_kernel_asset(
+    profile: &fat_emulate::kernel_catalog::KernelProfile,
+    path: &Path,
+) -> String {
+    if profile.support_tier == "external-required" {
+        format!(
+            "external kernel asset is missing at {} (profile {}). Runtime data does not include kernel binaries. \
+             Supply {} in FAT_SYSTEM_KERNEL_DIR and set {SYSTEM_KERNEL_SHA256_ENV}=<64-hex-sha256>. \
+             For managed kernels, see `fat kernel recipes`, `fat kernel install --bundle <path>` and profiles/kernels/README.md.",
+            path.display(), profile.profile_id, profile.image_hint
+        )
+    } else {
+        format!(
+            "kernel asset for profile {} is missing at {}. Check the selected kernel store and bundle against profiles/kernels/README.md.",
+            profile.profile_id, path.display()
+        )
+    }
+}
+
 fn materialize_native_system_boot_assets(
     project_dir: &Path,
     plan: &fat_emulate::EmulationPlan,
@@ -3429,16 +3448,13 @@ fn materialize_native_system_boot_assets(
     probe: &impl CommandProbe,
 ) -> Result<(), DiagnosticRecord> {
     let kernel_profile = blueprint.kernel_profile.as_ref().ok_or_else(|| {
-        native_system_preparation_error(plan, "no vendored kernel profile was selected")
+        native_system_preparation_error(plan, "no compatible kernel profile was selected. Check the target architecture and available profiles in profiles/kernels/README.md")
     })?;
     let kernel_source = resolve_kernel_asset_source(kernel_profile);
     if !kernel_source.is_file() {
         return Err(native_system_preparation_error(
             plan,
-            format!(
-                "vendored kernel asset is missing: {}",
-                kernel_source.display()
-            ),
+            missing_kernel_asset(kernel_profile, &kernel_source),
         ));
     }
     let expected_kernel_sha256 = std::env::var(SYSTEM_KERNEL_SHA256_ENV).ok();
@@ -3988,7 +4004,7 @@ fn native_system_preparation_error(
         Vec::new(),
         vec![
             "inspect the staged system boot assets".to_string(),
-            "verify the extraction manifest rootfs and vendored kernel inputs".to_string(),
+            "verify the extraction manifest rootfs and selected kernel inputs".to_string(),
         ],
     )
 }
@@ -4365,9 +4381,10 @@ mod tests {
     use super::{
         assemble_native_system_partitions, docker_ext2_args, final_pack_capability_report,
         locate_native_system_rootfs, materialize_native_system_guest_adaptations,
-        materialize_native_system_recipe_transforms, native_system_init_handoff_candidates,
-        native_system_preinit_script, native_system_script_init, sha256_file_hex,
-        validate_ext2_builder_image, verify_native_system_kernel_identity, LogicalSubstrateKind,
+        materialize_native_system_recipe_transforms, missing_kernel_asset,
+        native_system_init_handoff_candidates, native_system_preinit_script,
+        native_system_script_init, sha256_file_hex, validate_ext2_builder_image,
+        verify_native_system_kernel_identity, LogicalSubstrateKind,
     };
     use fat_core::rehosting_pack::PackPartitionRole;
     use fat_core::rehosting_pack_overlay::PackOverlay;
@@ -4550,6 +4567,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_kernel_guidance_distinguishes_external_and_managed_inputs() {
+        let mut profile = fat_emulate::kernel_catalog::KernelProfile::new(
+            "mipsel-external",
+            "mipsel",
+            "linux-",
+            1,
+            "vmlinux.mipsel.4",
+            "external-required",
+            "operator supplied",
+        );
+        let path = std::path::Path::new("profiles/kernels/vmlinux.mipsel.4");
+        let message = missing_kernel_asset(&profile, path);
+        for hint in [
+            "external kernel",
+            "vmlinux.mipsel.4",
+            "FAT_SYSTEM_KERNEL_DIR",
+            "FAT_SYSTEM_KERNEL_SHA256",
+            "fat kernel recipes",
+            "fat kernel install --bundle",
+            "profiles/kernels/README.md",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
+        profile.support_tier = "experimental".into();
+        assert!(!missing_kernel_asset(&profile, path).contains("FAT_SYSTEM_KERNEL_SHA256"));
+    }
+
+    #[test]
     fn external_native_system_kernel_requires_matching_operator_sha256() {
         let dir = tempdir().expect("kernel dir");
         let kernel = dir.path().join("vmlinux.mipsel.4");
@@ -4567,6 +4612,8 @@ mod tests {
         let missing = verify_native_system_kernel_identity(&profile, &kernel, None)
             .expect_err("external kernel without expected digest");
         assert!(missing.contains("FAT_SYSTEM_KERNEL_SHA256"), "{missing}");
+        assert!(missing.contains("shasum -a 256"), "{missing}");
+        assert!(missing.contains("sha256sum"), "{missing}");
 
         let actual = sha256_file_hex(&kernel).expect("digest");
         let mismatch =

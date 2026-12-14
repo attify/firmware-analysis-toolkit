@@ -23,6 +23,8 @@
 
 ### Fixed
 
+- Missing external kernels now report the selected image, separate installation options and digest requirement.
+
 - `preflight` leaves the device family unknown and skips family-specific backend
   recommendations when signals are insufficient or conflicting. Reports show
   architecture and filesystem inputs with their sources.
