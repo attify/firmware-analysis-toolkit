@@ -2680,11 +2680,9 @@ exit 0
         serde_json::from_slice(&preflight.stdout).expect("preflight JSON parses");
     assert_eq!(readiness["schema"], "fat.preflight.v1");
     assert_eq!(readiness["signal_evidence"], analysis["signals"]);
-    assert!(readiness["family"]["family_id"].as_str().is_some());
-    assert!(!readiness["backends"]
-        .as_array()
-        .expect("backends")
-        .is_empty());
+    // The fixture has a SquashFS tree and a BusyBox filename, with no CPU or role.
+    assert_eq!(readiness["family"]["family_id"], "unknown");
+    assert_eq!(readiness["backends"], serde_json::json!([]));
 
     // Boot discovery reads the same legacy manifest independently. The unit
     // must not turn an empty kernel list into a hybrid boot recommendation.

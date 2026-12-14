@@ -2067,7 +2067,7 @@ What it does:
 
 Examples:
   fat preflight ./.fat-projects/demo
-  fat preflight --signal arch:mips --signal fs:squashfs --signal web:cgi
+  fat preflight --signal arch:mips --signal video:onvif
   fat preflight ./.fat-projects/demo --json | jq -r '.backends[] | select(.available)'
 
 Tips:

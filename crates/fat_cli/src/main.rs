@@ -5371,13 +5371,6 @@ fn cmd_preflight(
             .map(|s| DerivedSignal::new(s, SignalProvenance::Supplied)),
     );
     let effective_signals: Vec<_> = evidence.iter().map(|s| s.signal.clone()).collect();
-    let architecture = evidence
-        .iter()
-        .filter(|s| s.signal.starts_with("arch:"))
-        .map(DerivedSignal::rendered)
-        .collect::<Vec<_>>()
-        .join(", ");
-
     if !has_project && effective_signals.is_empty() {
         return Err("preflight requires either a project path or at least one --signal".into());
     }
@@ -5386,17 +5379,24 @@ fn cmd_preflight(
     if format.is_json() {
         return print_json(&preflight_json(&report, &effective_signals, &evidence));
     }
+    let mut inputs = Vec::new();
+    for (prefix, label) in [("arch:", "architecture input"), ("fs:", "filesystem input")] {
+        let values = evidence
+            .iter()
+            .filter(|s| s.signal.trim().to_ascii_lowercase().starts_with(prefix))
+            .map(DerivedSignal::rendered)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !values.is_empty() {
+            inputs.push(palette.kv(label, values));
+        }
+    }
     if panel_mode {
         println!(
             "{}",
             palette.panel(
                 "fat preflight",
-                &preflight_panel_lines(
-                    &palette,
-                    &report,
-                    project_mode_summary.as_deref(),
-                    &architecture
-                ),
+                &preflight_panel_lines(&palette, &report, project_mode_summary.as_deref(), inputs),
             )
         );
         println!(
@@ -5408,8 +5408,8 @@ fn cmd_preflight(
     if let Some(summary) = project_mode_summary {
         print!("{}", colorize_preflight_project_summary(&summary, &palette));
     }
-    if !architecture.is_empty() {
-        println!("architecture input: {architecture}");
+    for input in inputs {
+        println!("{input}");
     }
     print!("{}", render_preflight_report(&report, &palette));
     Ok(())
@@ -6782,7 +6782,11 @@ fn render_preflight_report(report: &PreflightReport, palette: &crate::style::Pal
             "{}",
             palette.kv(
                 "preferred backend",
-                palette.muted("none (no ranked backends for detected family)")
+                palette.muted(if report.primary_family.family_id == "unknown" {
+                    "none (device family unresolved)"
+                } else {
+                    "none (no ranked backends for detected family)"
+                })
             )
         );
     }
@@ -6839,18 +6843,26 @@ fn preflight_panel_lines(
     palette: &crate::style::Palette,
     report: &PreflightReport,
     project_mode_summary: Option<&str>,
-    architecture: &str,
+    mut lines: Vec<String>,
 ) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    if !architecture.is_empty() {
-        lines.push(palette.kv("architecture input", architecture));
+    if report.primary_family.family_id == "unknown" {
+        lines.push(format!(
+            "{} Device family: {}",
+            palette.dot_muted(),
+            palette.muted("unknown")
+        ));
+        lines.push(palette.kv(
+            "preferred backend",
+            palette.muted("none (device family unresolved)"),
+        ));
+    } else {
+        lines.push(format!(
+            "{} Device family: {}  confidence {}",
+            palette.dot_ok(),
+            palette.good(&report.primary_family.family_id),
+            palette.bar(report.primary_family.confidence, 10),
+        ));
     }
-    lines.push(format!(
-        "{} Device family: {}  confidence {}",
-        palette.dot_ok(),
-        palette.good(&report.primary_family.family_id),
-        palette.bar(report.primary_family.confidence, 10),
-    ));
 
     if let Some(summary) = project_mode_summary {
         let mut support = None;
@@ -6931,6 +6943,9 @@ fn preflight_next_hint(
 ) -> String {
     if !has_project {
         return palette.next_hint("fat preflight <project>");
+    }
+    if report.primary_family.family_id == "unknown" {
+        return palette.next_hint("review the project signals with fat preflight <project> --json");
     }
     if let Some(backend) = report.backends.iter().find(|backend| backend.is_available) {
         palette.next_hint(&format!(

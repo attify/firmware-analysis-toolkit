@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- `preflight` leaves the device family unknown and skips family-specific backend
+  recommendations when signals are insufficient or conflicting. Reports show
+  architecture and filesystem inputs with their sources.
 - `analyze` measures userspace architecture and counts executables and shared
   libraries from ELF headers. It distinguishes a configured init path from
   BusyBox presence. `preflight` reports the architecture signal's source.
