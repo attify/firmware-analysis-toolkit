@@ -511,3 +511,36 @@ fn session_reports(
         serde_json::from_str(&saved).unwrap()
     })
 }
+
+#[test]
+fn observe_ps_explains_unsupported_backend_without_writing_a_snapshot() {
+    let root = tempdir().unwrap();
+    let (project, store, run) = recorded_run(root.path(), "qemu-direct");
+    store.write_run(&run).unwrap();
+
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+        command
+            .env("PATH", &project)
+            .args(["observe", "ps", "--project"])
+            .arg(&project);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("observe ps"), "{error}");
+        assert!(error.contains("qemu-direct"), "{error}");
+        assert!(error.contains("completed"), "{error}");
+        assert!(error.contains("guest process"), "{error}");
+        assert!(error.contains("network endpoints"), "{error}");
+    }
+    let snapshot = store
+        .run_path(&run.session_id, &run.run_id)
+        .parent()
+        .unwrap()
+        .join("outputs/process-snapshot.json");
+    assert!(!snapshot.exists());
+}

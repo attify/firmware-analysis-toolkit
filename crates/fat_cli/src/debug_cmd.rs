@@ -780,6 +780,17 @@ pub(crate) fn build_network_snapshot(
 }
 
 pub(crate) fn build_process_snapshot(context: &DebugContext) -> DynResult<ObservedProcessSnapshot> {
+    let run = &context.view.run;
+    if run.backend_driver != "emux" {
+        return Err(format!(
+            "observe ps cannot collect guest processes on backend '{}' (run status: {}). \
+             Only the emux backend supports process snapshots. \
+             Recorded network endpoints contain no process information.",
+            run.backend_driver,
+            run_status_label(run.status),
+        )
+        .into());
+    }
     ensure_emux_runtime(context)?;
     let emux_dir = emux_dir_from_env().ok_or("missing FAT_EMUX_DIR")?;
     let output = invoke_emux_helper(&emux_dir, "emuxps", &[])?;
