@@ -760,6 +760,7 @@ fn builtin_bmc_packs() -> DynResult<Vec<RehostingPack>> {
         include_str!("../assets/bmc/bmc-tiogapass.yaml"),
         include_str!("../assets/bmc/bmc-aspeed-ast2500-v11.04.yaml"),
         include_str!("../assets/bmc/bmc-asus-bhs-1.20.02.yaml"),
+        include_str!("../assets/bmc/bmc-asrock-b650d4u-7.02.00.yaml"),
     ]
     .into_iter()
     .map(|text| {
@@ -790,6 +791,21 @@ mod bmc_profile_tests {
                 "bmc-romulus-vendor-kernel".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn asrock_profile_matches_the_full_image_and_stages_only_the_flash() {
+        let sha = "db2b83bd106b9aa65255e242e64e89ddce65fe82f37ffda537c987f67a969083";
+        let id = "bmc-asrock-b650d4u-7.02.00";
+        let packs = builtin_bmc_packs().unwrap();
+        assert_eq!(embedded_profile_ids_for_digest(&packs, Some(sha)), [id]);
+        let pack = packs.iter().find(|p| p.id == id).unwrap();
+        let boot = pack.runtime.as_ref().unwrap().bmc_boot.as_ref().unwrap();
+        assert_eq!(boot.source_sha256, sha);
+        assert_eq!((boot.flash_offset, boot.flash_size), (0, 64 * 1024 * 1024));
+        let vendor = boot.vendor_kernel.as_ref().unwrap();
+        assert_eq!(vendor.dtb_node, "fdt@ast2600evb_a1.dtb");
+        assert!(vendor.disable_nodes.is_empty());
     }
 
     #[test]
