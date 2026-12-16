@@ -114,7 +114,7 @@ apk extract --destination ./e1000-out ./kmod-e1000-6.12.112-r1.apk
 cp ./e1000-out/lib/modules/6.12.112/e1000.ko ./e1000.ko
 ```
 
-From the repository root, run the opt-in preparer with a fresh output directory. It verifies all four digests, stages a disposable copy with FAT, and prints the commands to use next. Point `FAT_BIN` at your FAT CLI when `fat` sits outside PATH.
+From the repository root, run the opt-in preparer with a fresh output directory. It verifies all four digests, rewrites three pinned LuCI files in the staged copy as described below, stages a disposable copy with FAT, and prints the commands to use next. Point `FAT_BIN` at your FAT CLI when `fat` sits outside PATH.
 
 ```bash
 FAT_BIN="${FAT_BIN:-fat}" python3 scripts/prepare-archer-c20-luci.py \
@@ -128,6 +128,12 @@ FAT_BIN="${FAT_BIN:-fat}" python3 scripts/prepare-archer-c20-luci.py \
 Run the printed launch, status and stop commands. The launch uses `--backend qemu-direct --substrate-policy system-first` with a guest port 80 validator.
 
 Open the `http-80` URL that FAT prints, since the requested `--port` value is only an input. The forward lives on loopback for that session. The root path answers HTTP 200 and `/cgi-bin/luci/` returns the login markup as HTTP 403 for an anonymous request. The page shows `Authorization Required`, `Username`, `Password` and `Log in`. Check `--status` for the current run, then stop with the printed command and check status again.
+
+### Recover bounded static GET failures in the staged lab
+
+Cold loads can abort a blocking `luci.js` or `cbi.js` GET before LuCI starts, and the dashboard loader can lose a static view module GET. Both were observed as status 0 on this local guest. The preparer changes only disposable staged copies. In each pinned `header.ut` it keeps the stock tag, source, version and order, then adds a dedicated `onerror` flag and an immediately following inline check that writes the identical tag once on failure. In the staged `luci.js`, one `LuCI.require` module GET is replayed once when the transport rejects with status 0. HTTP errors, parsing, CGI, RPC, sign-in, POST, polling and server configuration are unchanged. A persistent failure still fails. Printed before and after SHA-256 values, one-site counts and staged-path guards stop the run on an unexpected file. Add `--stock-luci` to keep all four files byte-for-byte for an A/B check.
+
+Check the result on your own instance with read-only navigation. After signing in, close any upgrade prompt with its visible `Close` button. Repeat three rounds of Status > Processes and find `uhttpd`, System > System and find the UTC clock and tabs, Network > Interfaces and find `lan` with `10.0.2.15`, then Status > Overview and read advancing uptime and real memory values. Pause auto-refresh while reading. Record a failed GET only when the page fails to render. Stop the owned session with the printed command when done. The offline check is `python3 -B -m unittest discover -s tests -p 'test_luci_nav.py'`.
 
 ## What the host command check covers
 

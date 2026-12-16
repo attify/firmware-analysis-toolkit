@@ -20,6 +20,50 @@ SHA = {
     "rootfs": "9a62f76e09293e473a8bbeb574c5d2e66f88f1c5db1009b90c016f298ce00e63",
     "e1000": "76ad1c8b9919ff525584581f54925bfbf832b5c95bcf9e78f80d8e9360f68b4c",
 }
+
+# Pinned shipped LuCI files. Only disposable staged lab copies are rewritten;
+# no vendor JavaScript, firmware asset or lab path is stored in this repo.
+LUCI_JS = "www/luci-static/resources/luci.js"
+CBI_JS = "www/luci-static/resources/cbi.js"
+LUCI_HEADER = "usr/share/ucode/luci/template/header.ut"
+THEME_HEADER = "usr/share/ucode/luci/template/themes/bootstrap/header.ut"
+
+LUCI_JS_SHA256 = "c2df9f2291cdc6f4c74f8ec819545fbf44957053033f3362e80eff3794a96e1b"
+CBI_JS_SHA256 = "0102055c56e2e0bf7e190eb1df37f5bc4e3be13afe1fb11e4d1276d3d35859de"
+LUCI_HEADER_SHA256 = "565b46948eec24b579210bbaa4b63ce517e44ef63c6da757db4db2a6620a32d5"
+THEME_HEADER_SHA256 = "ff7b617ed5bccdfc19dc415d86d0ef34d67e1b97f8440eac443b58a6a3ac2308"
+
+# Expected digests of the three patched staged files, computed offline on safe
+# copies of the real pinned bytes. These are guards, not editable inputs.
+LUCI_JS_PATCHED_SHA256 = "fcec7f261381302bef3fb511319b9da15f02aa35554d9fdd283e4c3253853c00"
+LUCI_HEADER_PATCHED_SHA256 = "cd64f6aacc989045540c4c4aa8bba3fb835c632d3cb0ccd1a83463aa8868b990"
+THEME_HEADER_PATCHED_SHA256 = "cbedf156cd448e4f04a3c5b4338829c47335b9814f5036d4491d282fe1c796d3"
+
+# Case 1: blocking bootstrap scripts. Keep the original stock tag and startup
+# order, add a dedicated onerror flag, then an immediately following inline
+# check that writes the identical static tag exactly once on failure only.
+# The escaped closing tag keeps the HTML parser from ending the inline script.
+LUCI_HEADER_OLD = b'<script src="{{ resource }}/luci.js?v=26.288.56989~75a306d-{{ pkgs_update_time }}"></script>'
+LUCI_HEADER_NEW = (
+    b'<script onerror="window.__luciNavLuciFailed=true" src="{{ resource }}/luci.js?v=26.288.56989~75a306d-{{ pkgs_update_time }}"></script>\n'
+    b'<script>if(window.__luciNavLuciFailed){window.__luciNavLuciFailed=false;document.write(\'<script src="{{ resource }}/luci.js?v=26.288.56989~75a306d-{{ pkgs_update_time }}"><\\/script>\')}</script>\n'
+)
+THEME_HEADER_OLD = b'<script src="{{ resource }}/cbi.js?v=26.288.56989~75a306d"></script>'
+THEME_HEADER_NEW = (
+    b'<script onerror="window.__luciNavCbiFailed=true" src="{{ resource }}/cbi.js?v=26.288.56989~75a306d"></script>\n'
+    b'<script>if(window.__luciNavCbiFailed){window.__luciNavCbiFailed=false;document.write(\'<script src="{{ resource }}/cbi.js?v=26.288.56989~75a306d"><\\/script>\')}</script>\n'
+)
+
+# Case 2: dynamic class/view module loading. Retry only the static same-origin
+# module GET inside LuCI.require() when the transport rejects with status 0.
+# HTTP errors, compile/parse errors, RPC, form, sign-in and POST are untouched.
+LUCI_JS_OLD = b"classes[name]=Request.get(url,{cache:true}).then(compileClass);return classes[name];}"
+LUCI_JS_NEW = (
+    b"classes[name]=Request.get(url,{cache:true}).catch(e=>{"
+    b"if(e instanceof Error&&(e.message=='XHR request timed out'||e.message=='XHR request aborted by browser'))"
+    b"return Request.get(url,{cache:true});throw e;}).then(compileClass);return classes[name];}"
+)
+
 ALLOWED = ("lib/modules/6.12.112", "etc/modules.d", "etc/modules-boot.d")
 MAX_MEMBER = 4 << 20
 MAX_TOTAL = 96 << 20
@@ -105,6 +149,68 @@ def extract_modules(tar_path, root):
                 shutil.copyfileobj(source, destination, 1 << 20)
 
 
+def staged_file(root, relative):
+    parts = Path(relative).parts
+    walk = root.resolve()
+    for part in parts[:-1]:
+        walk = walk / part
+        if walk.is_symlink():
+            fail(f"unsafe symlink in staged guest path: {walk}")
+    path = walk / parts[-1]
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        fail(f"unsafe or missing staged guest file: {relative}")
+    return path
+
+
+def patch_luci_nav(root, stock=False):
+    """Apply the two bounded LuCI load fixes to the staged lab copy only."""
+    targets = (
+        (LUCI_HEADER, LUCI_HEADER_SHA256, LUCI_HEADER_PATCHED_SHA256, LUCI_HEADER_OLD, LUCI_HEADER_NEW),
+        (THEME_HEADER, THEME_HEADER_SHA256, THEME_HEADER_PATCHED_SHA256, THEME_HEADER_OLD, THEME_HEADER_NEW),
+        (LUCI_JS, LUCI_JS_SHA256, LUCI_JS_PATCHED_SHA256, LUCI_JS_OLD, LUCI_JS_NEW),
+    )
+    # cbi.js is not rewritten; pin it so a mismatched shipped pair is refused.
+    cbi = staged_file(root, CBI_JS)
+    cbi_digest = digest(cbi)
+    if cbi_digest != CBI_JS_SHA256:
+        fail(f"LuCI cbi.js SHA-256 mismatch: expected {CBI_JS_SHA256}, got {cbi_digest}: {CBI_JS}")
+
+    checked = []
+    for relative, before, after, old, new in targets:
+        path = staged_file(root, relative)
+        actual = digest(path)
+        if actual != before:
+            fail(f"{relative} SHA-256 mismatch: expected {before}, got {actual}")
+        checked.append((relative, actual))
+
+    if stock:
+        print("luci nav: stock script tags and module loader preserved (--stock-luci)")
+        for relative, actual in checked + [(CBI_JS, cbi_digest)]:
+            print(f"  {relative} SHA-256: {actual} (unchanged)")
+        return
+
+    for relative, before, after, old, new in targets:
+        path = staged_file(root, relative)
+        data = path.read_bytes()
+        count = data.count(old)
+        if count != 1:
+            fail(f"expected exactly one patch site in {relative}, found {count}")
+        patched = data.replace(old, new, 1)
+        result_digest = hashlib.sha256(patched).hexdigest()
+        if result_digest != after:
+            fail(f"patched SHA-256 mismatch for {relative}: expected {after}, got {result_digest}")
+        temporary = path.with_name(path.name + ".luci-nav.tmp")
+        if temporary.is_symlink():
+            fail(f"unsafe temporary path: {temporary}")
+        with open(temporary, "wb") as destination:
+            destination.write(patched)
+        os.replace(temporary, path)
+        print(f"luci nav: patched {relative} ({before} -> {result_digest})")
+    print(f"  {CBI_JS} SHA-256: {cbi_digest} (unchanged)")
+    print("  one-time onerror fallback on luci.js/cbi.js; single status-0 retry in LuCI.require")
+    print("  auth, ASP, polling, server config and all other staged bytes unchanged")
+
+
 def write_guest_file(root, relative, data):
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +234,8 @@ def main():
     parser.add_argument("--e1000-ko", required=True, help="local matching 6.12.112 e1000.ko")
     parser.add_argument("--output", required=True, help="new directory; must not exist")
     parser.add_argument("--fat-bin", help="FAT CLI (default: $FAT_BIN or fat on PATH)")
+    parser.add_argument("--stock-luci", action="store_true",
+                        help="keep stock LuCI script tags and module loader in the staged guest (validation only)")
     args = parser.parse_args()
 
     firmware = pinned("sysupgrade", args.sysupgrade, SHA["sysupgrade"])
@@ -174,6 +282,7 @@ def main():
         shutil.copyfileobj(source, target, 1 << 20)
     write_guest_file(lab, "etc/modules.d/35-e1000", autoload)
     write_guest_file(lab, "etc/config/network", NETWORK.encode())
+    patch_luci_nav(lab, stock=args.stock_luci)
 
     link = project / "extracted"
     if not link.is_symlink():
@@ -200,6 +309,8 @@ def main():
     q = lambda value: shlex.quote(str(value))
     print(f"""
 Prepared {output}/archer-c20-luci (lab rootfs {lab}).
+LuCI staging: {'stock script tags and module loader preserved (--stock-luci)' if args.stock_luci else 'one-time status-0 fallbacks on luci.js/cbi.js; single status-0 module GET retry in LuCI.require'}.
+No firmware asset, vendor source or file outside the staged guest copy was changed.
 Next, in this shell:
   OUT={q(output)}
   FAT={q(fat)}

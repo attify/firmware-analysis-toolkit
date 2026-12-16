@@ -30,4 +30,4 @@ fixture_mutations:
     path: /etc/config/network
 caveats:
   - "Hash-pinned lab fixture: official Malta/LE 6.12.112 modules and matched e1000 replace ramips kmods; guest LAN is static 10.0.2.15/24."
-  - "Not faithful to firmware as shipped: no web, init, service, account, credential, firewall or other software changes."
+  - "Not faithful to firmware as shipped: three staged LuCI files gain one bootstrap script fallback or one status-0 module GET retry. No init, service, account, credential, firewall or other software change."

@@ -31,6 +31,10 @@
   OpenWrt LuCI lab from operator-supplied inputs, with a rehosting profile
   template and printed launch, status and stop commands.
 
+- The disposable LuCI lab recovers failed bootstrap script and module GETs in
+  staged copies only, with one fallback per script and one bounded status-0
+  retry. `--stock-luci` keeps the shipped bytes.
+
 ### Changed
 
 - `preflight` reports embedded BMC profile IDs on an exact input hash match,
