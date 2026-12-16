@@ -291,6 +291,82 @@ fn an_explicitly_named_source_discovers_its_packs() {
     assert!(stdout.contains("example/camera"), "{stdout}");
 }
 
+/// An arbitrary input digest must not be reported as an embedded-profile
+/// match; the hint is anchored to the exact SHA-256 declared by a profile.
+#[test]
+fn preflight_has_no_embedded_profile_hint_for_nonmatching_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    write_project(&project, b"synthetic non-BMC firmware");
+
+    let text = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("FAT_COLOR", "never")
+        .args(["preflight"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(!stdout.contains("embedded BMC profile"), "{stdout}");
+
+    let json = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["preflight", "--json"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["schema"], "fat.preflight.v1");
+    assert_eq!(value["embedded_bmc_profiles"], serde_json::json!([]));
+}
+
+/// Without an input digest there is nothing to match, so neither a project
+/// without input nor a signal-only preflight may surface a profile.
+#[test]
+fn preflight_has_no_embedded_profile_hint_without_a_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join("analysis")).unwrap();
+    fs::write(project.join("analysis/signals.txt"), "arch:armel\n").unwrap();
+
+    let project_json = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["preflight", "--json"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(project_json.status.success(), "{project_json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&project_json.stdout).unwrap();
+    assert_eq!(value["embedded_bmc_profiles"], serde_json::json!([]));
+
+    let signal_json = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["preflight", "--json", "--signal", "arch:armel"])
+        .output()
+        .unwrap();
+    assert!(signal_json.status.success(), "{signal_json:?}");
+    let value: serde_json::Value = serde_json::from_slice(&signal_json.stdout).unwrap();
+    assert_eq!(value["embedded_bmc_profiles"], serde_json::json!([]));
+}
+
+/// The hint is informational: with no operator-supplied source, `rehost
+/// match` still discovers nothing and never selects an embedded profile.
+#[test]
+fn rehost_match_never_auto_applies_embedded_profiles_after_preflight() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    write_project(&project, b"synthetic firmware");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env_remove("FAT_REHOSTING_PACKS")
+        .args(["rehost", "match"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("no rehosting packs found"), "{stdout}");
+    assert!(!stdout.contains("bmc-"), "{stdout}");
+}
+
 #[test]
 fn profile_list_labels_columns_and_keeps_long_machine_names_when_stacked() {
     let list = |width: &str, args: &[&str]| {

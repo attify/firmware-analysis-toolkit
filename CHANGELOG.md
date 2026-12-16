@@ -27,6 +27,9 @@
 
 ### Changed
 
+- `preflight` reports embedded BMC profile IDs on an exact input hash match,
+  but selecting an embedded profile still requires `--pack`; backend ranking
+  is unchanged.
 - Shared width-aware terminal report presentation (`Report`, bordered tables,
   semantic severity badges, structured findings, and consistent empty states)
   now covers `audit shell`, `sink-discovery`, `taint`, `taint-cross`, static

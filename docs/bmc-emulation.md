@@ -39,7 +39,9 @@ BMC profiles select the native `qemu-direct` system runtime. Do not pass `--port
 
 `fat rehost profiles list` displays the profile ID, boot mode and machine for each embedded profile. Narrow terminals show a labeled record per profile. Use `--json` to read complete profile definitions.
 
-Embedded profiles require explicit `--pack` selection. `fat rehost match` continues to search operator-supplied directories; it does not automatically apply embedded BMC adaptations.
+Embedded profiles require explicit `--pack` selection. `fat rehost match <project>` searches operator-supplied directories and does not automatically apply embedded BMC adaptations. `fat rehost match <project> --include-embedded` also lists compiled-in BMC profiles with an exact input SHA-256 match as report-only `embedded:<id>` rows, each still requiring `--pack` to apply.
+
+`fat preflight <project>` reports an exact input match as `embedded BMC profile available: <id> (explicit --pack required)`. When several profiles pin the same image, it lists every matching ID in profile order. With `--json`, those IDs appear under `embedded_bmc_profiles`. This hint leaves backend selection unchanged.
 
 | Profile | Image | Mode | Input SHA-256 |
 |---|---|---|---|
