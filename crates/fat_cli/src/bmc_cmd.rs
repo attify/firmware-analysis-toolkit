@@ -136,6 +136,25 @@ fn render(report: &BmcInspectionReport, details: bool) -> String {
             .collect::<Vec<_>>();
         view.table(&["Offset", "Format", "Size"], &rows);
     }
+    if let Some(table) = &report.fmh_partitions {
+        view.section("FMH partition map (derived)");
+        let rows = table
+            .partitions
+            .iter()
+            .map(|partition| {
+                vec![
+                    format!("mtdblock{}", partition.mtd_block),
+                    partition.name.clone(),
+                    format!("0x{:08x}", partition.offset),
+                    format!("{} bytes", partition.size),
+                ]
+            })
+            .collect::<Vec<_>>();
+        view.table(&["MTD", "Name", "Flash offset", "Size"], &rows);
+        view.text(
+            "mtdblock0 is reserved for full flash as a mapping assumption. Indices follow module order.",
+        );
+    }
     if !report.fit.control_keys.is_empty() {
         view.section("Device-tree key metadata");
         for key in &report.fit.control_keys {

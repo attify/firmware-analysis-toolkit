@@ -39,7 +39,9 @@ BMC profiles select the native `qemu-direct` system runtime. Do not pass `--port
 
 `fat rehost profiles list` displays the profile ID, boot mode and machine for each embedded profile. Narrow terminals show a labeled record per profile. Use `--json` to read complete profile definitions.
 
-Embedded profiles require explicit `--pack` selection. `fat rehost match` continues to search operator-supplied directories; it does not automatically apply embedded BMC adaptations.
+Embedded profiles require explicit `--pack` selection. `fat rehost match <project>` searches operator-supplied directories and does not automatically apply embedded BMC adaptations. `fat rehost match <project> --include-embedded` also lists compiled-in BMC profiles with an exact input SHA-256 match as report-only `embedded:<id>` rows, each still requiring `--pack` to apply.
+
+`fat preflight <project>` reports an exact input match as `embedded BMC profile available: <id> (explicit --pack required)`. When several profiles pin the same image, it lists every matching ID in profile order. With `--json`, those IDs appear under `embedded_bmc_profiles`. This hint leaves backend selection unchanged.
 
 | Profile | Image | Mode | Input SHA-256 |
 |---|---|---|---|
@@ -67,6 +69,8 @@ The shell command attaches to the serial console for interactive login; it does 
 Use [`fat debug process` and `fat debug redfish-session`](bmc-session-debugging.md) for a bounded userspace attachment and a controlled session/role experiment. These require explicit lab setup and disposable accounts; the existing boot profiles do not enable SSH access or change credentials.
 
 For a controlled readiness check, `fat debug monitor --command stop` pauses the guest; `--status` should then report Redfish not ready. Resume with `fat debug monitor --command cont` and check again. The QEMU process remains running during this test. Stopped/failed runs retain historical observations but no longer advertise current attachable debug surfaces.
+
+Stopping a session keeps its records and per-run staging. Rerunning `fat emulate` with the same `--session-id` reuses the session under a fresh run id and a clean staging directory. The earlier run and its files remain for comparison. A session whose recorded process is still live cannot be reused. Stop it first or pass a fresh `--session-id`. Stopped-run staging can be pruned with `fat emulate --gc`.
 
 Per-run staging under `work/rehosting/` contains:
 

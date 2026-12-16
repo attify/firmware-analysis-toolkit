@@ -39,6 +39,10 @@ pub enum RehostCommand {
         /// BMC profiles require explicit selection; see `rehost profiles list`.
         #[arg(long = "packs-dir")]
         packs_dirs: Vec<PathBuf>,
+        /// Show embedded BMC profiles with an exact input SHA-256 match.
+        /// Applying one still requires `--pack`.
+        #[arg(long = "include-embedded")]
+        include_embedded: bool,
         #[arg(long)]
         json: bool,
     },
@@ -90,10 +94,12 @@ pub fn run(command: RehostCommand) -> DynResult<()> {
             project,
             project_flag,
             packs_dirs,
+            include_embedded,
             json,
         } => match_packs(
             &crate::resolve_project_arg(project, project_flag)?,
             &packs_dirs,
+            include_embedded,
             json,
         ),
         RehostCommand::Profiles { command } => match command {
@@ -225,6 +231,9 @@ fn render_validation_errors(pack_id: &str, report: &RehostingPackValidationRepor
 pub(crate) struct DiscoveredPack {
     pub(crate) path: PathBuf,
     pub(crate) pack: RehostingPack,
+    /// True for a compiled-in embedded profile listed by `--include-embedded`.
+    /// Its `path` is an `embedded:<id>` label, never a real file.
+    pub(crate) embedded: bool,
 }
 
 #[derive(Debug)]
@@ -335,6 +344,7 @@ pub(crate) fn discover_packs(roots: &[PathBuf]) -> PackDiscovery {
             discovery.packs.push(DiscoveredPack {
                 path: path.to_path_buf(),
                 pack,
+                embedded: false,
             });
         }
     }
@@ -382,7 +392,58 @@ pub(crate) fn auto_select_pack(
         })
 }
 
-fn match_packs(project_dir: &Path, extra_dirs: &[PathBuf], json: bool) -> DynResult<()> {
+/// Score discovered packs and, when opted in, append compiled-in embedded BMC
+/// packs. An embedded pack is admitted only on an exact declared SHA-256
+/// match, so the core scorer's architecture-only 0.6 match cannot qualify a
+/// hash-pinned BMC profile. Embedded rows carry an `embedded:<id>` origin,
+/// never a claimed file path.
+fn assemble_match_rows(
+    discovered: Vec<DiscoveredPack>,
+    input: &PackMatchInput,
+    include_embedded: bool,
+) -> DynResult<Vec<(DiscoveredPack, PackMatch)>> {
+    let mut scored: Vec<(DiscoveredPack, PackMatch)> = discovered
+        .into_iter()
+        .map(|pack| {
+            let result = score_pack(&pack.pack, input);
+            (pack, result)
+        })
+        .collect();
+
+    if include_embedded {
+        for pack in builtin_bmc_packs()? {
+            let result = score_pack(&pack, input);
+            if result.sha_exact {
+                scored.push((
+                    DiscoveredPack {
+                        path: PathBuf::from(format!("embedded:{}", pack.id)),
+                        pack,
+                        embedded: true,
+                    },
+                    result,
+                ));
+            }
+        }
+    }
+
+    // Best matches first; stable by id for ties.
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .score
+            .partial_cmp(&left.1.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.0.pack.id.cmp(&right.0.pack.id))
+    });
+    Ok(scored)
+}
+
+fn match_packs(
+    project_dir: &Path,
+    extra_dirs: &[PathBuf],
+    include_embedded: bool,
+    json: bool,
+) -> DynResult<()> {
     let signals = crate::load_project_signals(project_dir).map_err(|err| {
         format!(
             "failed to load analysis signals for {} (run `fat analyze` first): {err}",
@@ -394,23 +455,7 @@ fn match_packs(project_dir: &Path, extra_dirs: &[PathBuf], json: bool) -> DynRes
     let roots = pack_search_roots(extra_dirs);
     let discovery = discover_packs(&roots);
     emit_discovery_diagnostics(&discovery.diagnostics);
-    let mut scored: Vec<(DiscoveredPack, PackMatch)> = discovery
-        .packs
-        .into_iter()
-        .map(|discovered| {
-            let result = score_pack(&discovered.pack, &input);
-            (discovered, result)
-        })
-        .collect();
-    // Best matches first; stable by id for ties.
-    scored.sort_by(|left, right| {
-        right
-            .1
-            .score
-            .partial_cmp(&left.1.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.pack.id.cmp(&right.0.pack.id))
-    });
+    let scored = assemble_match_rows(discovery.packs, &input, include_embedded)?;
 
     if json {
         let rows: Vec<PackMatchRow> = scored
@@ -455,10 +500,17 @@ fn match_packs(project_dir: &Path, extra_dirs: &[PathBuf], json: bool) -> DynRes
         } else {
             palette.muted(format!("no match  score={:.2}", result.score))
         };
+        // Embedded profiles have no file on disk; show their label instead of
+        // implying a discovered file was loaded.
+        let label = if discovered.embedded {
+            discovered.path.display().to_string()
+        } else {
+            discovered.pack.id.clone()
+        };
         println!(
             "{} {}  {}",
             palette.bullet("-"),
-            palette.info(&discovered.pack.id),
+            palette.info(&label),
             verdict
         );
         for reason in &result.reasons {
@@ -550,6 +602,41 @@ fn project_firmware_sha256(project_dir: &Path) -> Option<String> {
         hasher.update(&buffer[..read]);
     }
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Embedded BMC profile IDs whose declared input digest equals `digest`, in
+/// the order the profiles are compiled in. An absent digest never matches:
+/// profiles without a declared `firmware_sha256` must not become a fallback
+/// for unidentified input.
+pub(crate) fn embedded_profile_ids_for_digest(
+    packs: &[RehostingPack],
+    digest: Option<&str>,
+) -> Vec<String> {
+    let Some(digest) = digest else {
+        return Vec::new();
+    };
+    packs
+        .iter()
+        .filter(|pack| {
+            pack.match_rules
+                .firmware_sha256
+                .iter()
+                .any(|candidate| candidate == digest)
+        })
+        .map(|pack| pack.id.clone())
+        .collect()
+}
+
+/// Project-level lookup for the `preflight` hint. This only reports an exact
+/// input identity: it neither ranks backends nor selects or applies a pack.
+pub(crate) fn project_embedded_profile_ids(project_dir: &Path) -> Vec<String> {
+    let Some(digest) = project_firmware_sha256(project_dir) else {
+        return Vec::new();
+    };
+    let Ok(packs) = builtin_bmc_packs() else {
+        return Vec::new();
+    };
+    embedded_profile_ids_for_digest(&packs, Some(&digest))
 }
 
 fn project_target_root(project_dir: &Path) -> Option<PathBuf> {
@@ -689,6 +776,130 @@ fn builtin_bmc_packs() -> DynResult<Vec<RehostingPack>> {
 #[cfg(test)]
 mod bmc_profile_tests {
     use super::*;
+    const ROMULUS_SHA256: &str = "7d4f776b5e1728abc1624fb698149b50425dd4efd8e2df8b711046f8649c0461";
+
+    #[test]
+    fn embedded_profile_hint_matches_exact_digest_in_compiled_order() {
+        let ids =
+            embedded_profile_ids_for_digest(&builtin_bmc_packs().unwrap(), Some(ROMULUS_SHA256));
+        // Both Romulus profiles pin the same image; report both, stably.
+        assert_eq!(
+            ids,
+            vec![
+                "bmc-romulus".to_string(),
+                "bmc-romulus-vendor-kernel".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn embedded_profile_hint_ignores_absent_and_nonmatching_digests() {
+        let packs = builtin_bmc_packs().unwrap();
+        assert!(embedded_profile_ids_for_digest(&packs, None).is_empty());
+        assert!(embedded_profile_ids_for_digest(
+            &packs,
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn embedded_profile_hint_never_matches_a_profile_without_a_digest() {
+        let mut pack = builtin_bmc_packs().unwrap().remove(0);
+        let digest = pack.match_rules.firmware_sha256.remove(0);
+        assert!(
+            embedded_profile_ids_for_digest(std::slice::from_ref(&pack), Some(&digest)).is_empty()
+        );
+    }
+
+    #[test]
+    fn project_embedded_profile_ids_requires_an_input_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(project_embedded_profile_ids(dir.path()).is_empty());
+        fs::create_dir_all(dir.path().join("input")).unwrap();
+        fs::write(dir.path().join("input/firmware.bin"), b"synthetic input").unwrap();
+        assert!(project_embedded_profile_ids(dir.path()).is_empty());
+    }
+
+    fn input_with_digest(digest: Option<&str>, signals: &[&str]) -> PackMatchInput {
+        PackMatchInput::from_signals(signals.iter().map(|signal| (*signal).to_string()).collect())
+            .with_firmware_sha256(digest.map(str::to_string))
+    }
+
+    #[test]
+    fn include_embedded_reports_only_exact_hash_matches() {
+        let input = input_with_digest(Some(ROMULUS_SHA256), &["arch:armel"]);
+        let rows = assemble_match_rows(Vec::new(), &input, true).unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|(discovered, _)| discovered.pack.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["bmc-romulus", "bmc-romulus-vendor-kernel"]);
+        for (discovered, result) in &rows {
+            assert!(discovered.embedded);
+            assert!(discovered
+                .path
+                .display()
+                .to_string()
+                .starts_with("embedded:"));
+            assert!(
+                result.sha_exact,
+                "an embedded row must be an exact SHA-256 match"
+            );
+            assert_eq!(result.score, 1.0);
+        }
+    }
+
+    #[test]
+    fn include_embedded_rejects_architecture_only_matches() {
+        // The core scorer treats a matching architecture as a 0.6 match. Show
+        // that premise, then prove the embedded gate does not rely on it.
+        let arch_only = parse_rehosting_pack_yaml(
+            "id: test/arch-only\nkind: rehosting-pack\nversion: '0.1'\nmatch:\n  architecture: armel\nvalidators:\n  - goal: boot\n    kind: manual\n",
+        )
+        .unwrap();
+        let input = input_with_digest(None, &["arch:armel"]);
+        assert!(score_pack(&arch_only, &input).is_match());
+        assert!(embedded_profile_ids_for_digest(
+            std::slice::from_ref(&arch_only),
+            input.firmware_sha256.as_deref()
+        )
+        .is_empty());
+
+        // An arbitrary digest produces no embedded rows even with a matching
+        // architecture signal.
+        let other = "0000000000000000000000000000000000000000000000000000000000000000";
+        let input = input_with_digest(Some(other), &["arch:armel"]);
+        assert!(assemble_match_rows(Vec::new(), &input, true)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn embedded_profiles_are_opt_in_and_added_alongside_discovered_packs() {
+        let input = input_with_digest(Some(ROMULUS_SHA256), &["arch:armel"]);
+        let local = || DiscoveredPack {
+            path: PathBuf::from("/tmp/local-pack.yaml"),
+            pack: {
+                let mut pack = builtin_bmc_packs().unwrap().remove(0);
+                pack.id = "local/pack".to_string();
+                pack
+            },
+            embedded: false,
+        };
+
+        let default_rows = assemble_match_rows(vec![local()], &input, false).unwrap();
+        assert_eq!(default_rows.len(), 1, "default discovery stays file-only");
+        assert!(!default_rows[0].0.embedded);
+
+        let opted_in = assemble_match_rows(vec![local()], &input, true).unwrap();
+        assert_eq!(opted_in.len(), 3);
+        assert_eq!(opted_in.iter().filter(|(d, _)| d.embedded).count(), 2);
+        assert!(opted_in
+            .iter()
+            .any(|(d, _)| d.pack.id == "local/pack" && !d.embedded));
+    }
+
     #[test]
     fn bmc_profiles_are_valid_and_resolve_by_id() {
         for pack in builtin_bmc_packs().unwrap() {

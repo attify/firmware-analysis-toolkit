@@ -866,7 +866,7 @@ fn fat_search_text_files_clip_large_single_line_matches_to_snippets() {
 }
 
 #[test]
-fn fat_search_all_files_skips_obvious_binary_assets() {
+fn fat_search_all_files_scans_unknown_binary_assets() {
     let root = tempdir().expect("rootfs");
     let rootfs = root.path();
     std::fs::create_dir_all(rootfs.join("web")).expect("web");
@@ -885,15 +885,91 @@ fn fat_search_all_files_skips_obvious_binary_assets() {
     );
 
     let report: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(report["files_skipped"], 0);
     let matches = report["matches"].as_array().expect("matches");
     assert!(
         matches.iter().any(|entry| entry["path"] == "/web/app.js"),
         "report: {report}"
     );
-    assert!(
-        !matches.iter().any(|entry| entry["path"] == "/web/font.ttf"),
-        "report: {report}"
+    let font = matches
+        .iter()
+        .find(|entry| entry["path"] == "/web/font.ttf")
+        .expect("font match");
+    assert_eq!(font["file_kind"], "raw");
+    assert_eq!(font["strings"][0]["offset"], 8);
+    assert_eq!(font["strings"][0]["value"], "gasp");
+}
+
+#[test]
+fn fat_search_unknown_binary_scope_offsets_and_skips() {
+    let root = tempdir().expect("rootfs");
+    let rootfs = root.path();
+    std::fs::create_dir_all(rootfs.join("bin")).expect("bin");
+    let mut bytes = vec![0u8; 0x80];
+    bytes[0..5].copy_from_slice(&[0x1b, b'L', b'J', 0x01, 0x02]);
+    bytes[0x40..0x40 + b"FAT_SEARCH_MARKER".len()].copy_from_slice(b"FAT_SEARCH_MARKER");
+    std::fs::write(rootfs.join("bin/module.luac"), bytes).expect("unknown binary");
+
+    let all = run_search(
+        rootfs,
+        &["-i", "FAT_SEARCH_MARKER", "--all-files", "--json"],
     );
+    assert!(
+        all.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    let all_report: Value = serde_json::from_slice(&all.stdout).expect("json");
+    assert_eq!(all_report["scope"], "all-files");
+    assert_eq!(all_report["files_scanned"], 1);
+    assert_eq!(all_report["files_skipped"], 0);
+    let all_matches = all_report["matches"].as_array().expect("matches");
+    assert_eq!(all_matches[0]["path"], "/bin/module.luac");
+    assert_eq!(all_matches[0]["file_kind"], "raw");
+    assert_eq!(all_matches[0]["strings"][0]["offset"], 0x40);
+    assert_eq!(all_matches[0]["strings"][0]["value"], "FAT_SEARCH_MARKER");
+
+    let explicit = run_search(
+        rootfs,
+        &[
+            "-i",
+            "FAT_SEARCH_MARKER",
+            "--path",
+            "bin/module.luac",
+            "--all-files",
+            "--json",
+        ],
+    );
+    assert!(
+        explicit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let explicit_report: Value = serde_json::from_slice(&explicit.stdout).expect("json");
+    assert_eq!(
+        explicit_report["files_scanned"],
+        all_report["files_scanned"]
+    );
+    assert_eq!(
+        explicit_report["files_skipped"],
+        all_report["files_skipped"]
+    );
+    assert_eq!(explicit_report["matches"], all_report["matches"]);
+
+    let default = run_search(rootfs, &["-i", "FAT_SEARCH_MARKER", "--json"]);
+    assert!(
+        default.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    let default_report: Value = serde_json::from_slice(&default.stdout).expect("json");
+    assert_eq!(default_report["scope"], "elf-binaries");
+    assert_eq!(default_report["files_scanned"], 0);
+    assert_eq!(default_report["files_skipped"], 0);
+    assert!(default_report["matches"]
+        .as_array()
+        .expect("matches")
+        .is_empty());
 }
 
 #[test]

@@ -568,10 +568,6 @@ pub fn search(request: &SearchRequest<'_>) -> DynResult<SearchReport> {
         request.all_files,
         request.discover_rootfs,
     )?;
-    let explicit_file = request
-        .path
-        .map(|path| canonical_rootfs.join(path).is_file())
-        .unwrap_or(false);
     let mut progress = SearchProgress::new(request.progress);
     progress.candidates(search_roots.len());
     let mut files_scanned = 0usize;
@@ -596,13 +592,6 @@ pub fn search(request: &SearchRequest<'_>) -> DynResult<SearchReport> {
             continue;
         }
         let is_text = !is_elf && is_probably_text_content(&bytes);
-        let is_raw_mcu =
-            !is_elf && !is_text && fat_analyze::mcu::detect_cortex_m_ivt(&bytes).is_some();
-        if !is_elf && !is_text && !explicit_file && !is_raw_mcu {
-            files_skipped += 1;
-            progress.scanned(files_processed, files_scanned, matches.len(), files_skipped);
-            continue;
-        }
 
         let extraction_mode = if is_elf || !is_text {
             ExtractionMode::PrintableStrings

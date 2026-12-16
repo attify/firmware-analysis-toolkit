@@ -28,7 +28,7 @@ fat search scripts --rootfs "$rootfs" --summary
 fat xref-search --rootfs "$rootfs" --help
 ```
 
-By default `search` inspects ELF binaries under discovered filesystem candidates. Add `--all-files` for scripts and configuration, `-I` for case-insensitive matching, and `--context N` for nearby strings. Built-in profiles include `credentials`, `urls`, `crypto`, `sinks`, and `debug`. JSON uses `search-report/v2`.
+By default `search` inspects ELF binaries under discovered filesystem candidates. Add `--all-files` to scan every regular file, including scripts, configuration, and unknown binary containers such as LuaJIT bytecode. Text files are searched line by line while binary files are searched as printable strings with byte offsets. `-I` enables case-insensitive matching and `--context N` shows nearby strings. Built-in profiles include `credentials`, `urls`, `crypto`, `sinks`, and `debug`. JSON uses `search-report/v2`.
 
 Use `fat search scripts` to list shell scripts by `.sh` extension or first-line shell shebang without composing `--all-files` with a shebang regex. It accepts `--summary` for one line per script and `--json` for `script-search-report/v1`.
 

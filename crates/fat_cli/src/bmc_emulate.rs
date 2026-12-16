@@ -1,8 +1,9 @@
 //! BMC-specific assets and measured service observations; lifecycle stays in emulate_cmd.
 use std::error::Error;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fat_core::bmc_boot::BmcBootConfig;
@@ -11,6 +12,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// A staged asset already exists. The CLI reports this typed conflict with
+/// its path instead of matching formatted error strings.
+#[derive(Debug)]
+pub struct StagingAlreadyExists(pub PathBuf);
+
+impl fmt::Display for StagingAlreadyExists {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "staging path already exists: {}", self.0.display())
+    }
+}
+
+impl Error for StagingAlreadyExists {}
 
 pub fn materialize(source: &Path, spec: &SystemLaunchSpec, config: &BmcBootConfig) -> Result<()> {
     config.validate()?;
@@ -97,11 +111,18 @@ pub fn materialize(source: &Path, spec: &SystemLaunchSpec, config: &BmcBootConfi
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?
-        .write_all(bytes)?;
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Box::new(StagingAlreadyExists(path.to_path_buf())) as Box<dyn Error>
+            } else {
+                Box::new(error) as Box<dyn Error>
+            }
+        })?;
+    file.write_all(bytes)?;
     Ok(())
 }
 fn digest(data: &[u8]) -> String {
@@ -277,7 +298,11 @@ mod tests {
         config.flash_size = 8;
         fs::create_dir(&root).unwrap();
         fs::write(root.join("flash.bin"), b"existing").unwrap();
-        assert!(materialize(&source, &spec, &config).is_err());
+        let error = materialize(&source, &spec, &config).unwrap_err();
+        let conflict = error
+            .downcast_ref::<StagingAlreadyExists>()
+            .expect("typed staging conflict");
+        assert_eq!(conflict.0, root.join("flash.bin"));
         assert_eq!(fs::read(root.join("flash.bin")).unwrap(), b"existing");
         assert_eq!(fs::read(source).unwrap(), b"firmware");
     }

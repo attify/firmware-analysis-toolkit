@@ -33,8 +33,14 @@
 
 - `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, and two-file symbol diffs. The default table shows the 25 largest symbols and hides zero-size, absolute, and undefined entries. Use `--all` to see every match or `--limit N` to set the row count. CSV, JSONL, and JSON include every match by default. Totals count shared bytes once per section and exclude absolute and undefined entries. Text diffs list only changed, added, and removed symbols.
 
+- `fat inspect luajit <file> [--json]` statically inspects LuaJIT version-1
+  bytecode dumps without executing them. `--file` is also accepted.
+
 ### Changed
 
+- `preflight` reports embedded BMC profile IDs on an exact input hash match,
+  but selecting an embedded profile still requires `--pack`; backend ranking
+  is unchanged.
 - Shared width-aware terminal report presentation (`Report`, bordered tables,
   semantic severity badges, structured findings, and consistent empty states)
   now covers `audit shell`, `sink-discovery`, `taint`, `taint-cross`, static
@@ -49,13 +55,18 @@
 - `observe net` and `debug suggest` show UTC times and keep IDs in JSON.
   Network reports label recorded readiness in text and include each matched
   endpoint's `recorded_state` in JSON.
+- `inspect bmc` reports static AMI FMH partition names, offsets, sizes, and derived MTD mapping.
 - `inspect bmc` groups matching environment values and puts the FIT
   configuration and components together. `rehost profiles list` labels
   profile names, boot modes and machines.
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
+- `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
 
 ### Fixed
+
+- `search --all-files` searches text files line by line and raw binary files as
+  printable strings with byte offsets.
 
 - Shell script candidate selection shares one classifier across `fat search
   scripts`, `fat audit shell`, and `fat taint --lang shell`: first-line shell
@@ -122,6 +133,9 @@
   container roles and filesystem measurements appear in the details column.
   Compression members that start inside a filesystem no longer add a second
   overview row when their own span is unresolved.
+
+- A native BMC session restarted after `--stop` with the same `--session-id`
+  uses a new run and staging.
 
 ## [2.1.0]
 

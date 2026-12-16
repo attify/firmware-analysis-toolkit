@@ -22,6 +22,19 @@ The default report is deliberately short: matched identity, image measurements, 
 
 Unresolved mappings and rejected candidates remain in JSON diagnostics. Do not treat an empty overview as proof that a feature is absent.
 
+## Archives are inspected member by member
+
+`identify` detects ZIP and TAR envelopes from file bytes and reports them as archives. It lists each member's name, size, and result, then runs the normal layout scan on member bytes. Nested findings carry offsets relative to their own member. Text and JSON show the same members and skip reasons.
+
+A member with no layout regions is still reported as inspected. Symlinks, directories, unsafe paths, encrypted members, read failures, and members beyond the nesting depth are listed with their precise reasons. Nothing is written to disk. Raw-image output is unchanged.
+
+JSON reports these limits. Each member is capped at 64 MiB, decompression at 128 MiB across all members, the total at 64 members across nesting levels, and nesting at two levels. Declared sizes are checked before reading. Oversized members keep their names and sizes in the report.
+
+```bash
+fat identify --file vendor.zip --details
+fat identify --file vendor.zip --json > identify.json
+```
+
 ## Choose the next command
 
 | What you have | Command |

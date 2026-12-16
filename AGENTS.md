@@ -30,8 +30,10 @@ Use `cargo-dist` for native GitHub platform builds and archive smoke tests; publ
 SquashFS header, inode, codec, and cached metadata readers remain separate; new formats reuse the output contract.
 Carved images and directory names alone do not establish rootfs recovery; unresolved branches must leave fallback available.
 Explicit native selection must not invoke external filesystem fallback.
+Keep `search --all-files` byte offsets tied to the scanned file.
 JFFS2 reconstruction validates node and data CRCs, applies inode versions and dirent deletions, and queues reconstructed regular files for recursive inspection.
 Do not treat gzip signatures inside fragmented filesystem data as contiguous streams or suppress unresolved artifacts to improve aggregate status. Gzip output directories identify the artifact and compression format, not a kernel role.
+Keep `identify` member inspection bounded. Nested offsets are member-relative, and unresolved spans stay visible.
 
 ## MCU analysis and terminal reports
 
@@ -77,6 +79,7 @@ Use readable times and omit the session and run ID line from the text summaries 
 `fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run.
 `--script` files are applied after analysis and before `pdg`; they are user-authored r2 commands (`afn`, `afvn`, `CC`) and remain the reviewable source of truth for names.
 Report script failures with the script path and line, and do not treat r2ghidra's install hint as pseudocode.
+Never execute LuaJIT bytecode in `inspect luajit`. Keep text and `--json` on one model.
 
 ## Shell audit
 
@@ -99,7 +102,10 @@ Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 
 `fat_analyze::boot_env` owns bounded, CRC-validated raw environment discovery. Region sizes include their headers; preserve offsets, CRC byte order, and redundant flags without selecting an active environment. `fat_analyze::bmc` assembles layout, FIT, environment and located marker evidence. `fat_cli::bmc_cmd` renders text, JSON and SARIF from the same model; presentation flags never change analysis.
 
+Derived AMI FMH partition mapping stays separate from the raw flash layout.
+
 `bootloader inspect` and project `preflight` share `ProjectBootMode`. Keep the plain, panel and JSON views aligned. Signal-only preflight omits `boot_mode`.
+Gate embedded BMC profile IDs on an exact input hash match. Keep preflight backend selection unchanged. Use an explicit `--pack` to select an embedded profile.
 
 Raw bootloader text analysis stores assignments in `BootloaderSnapshot.raw_env_hints`; these are unvalidated strings, not boot-policy findings or emulation inputs. Keep imported/legacy `env_variables` separate from those hints and from `BootEnvScan` CRC-validated regions. Older snapshots must remain readable.
 
@@ -110,6 +116,7 @@ Keep the legacy `fat-qemu-direct` wrapper protocol separate from stock QEMU syst
 ## BMC emulation
 
 `fat_core::bmc_boot` owns the explicit, hash-pinned flash/vendor-kernel contract. `fat_emulate::bmc_runner` owns native launch arguments; `fat_cli::bmc_emulate` stages private inputs and performs bounded loopback Redfish observations. Reuse FAT native process ownership and lifecycle. FIT boot assets use the validated FDT reader and require SHA-256 integrity checks; never conflate this with signature verification. Record boot-chain bypass, exact asset hashes and each DTB adaptation. Never seed these modes from raw environment hints. Keep NIC subnets distinct and forwarding on loopback. Current BMC validators are the canonical Redfish ServiceRoot probe; reject unsupported validators. Current service readiness must be refreshed and kept separate from process state and historical observations. Vendor images and validation filesystems stay outside Git.
+A native BMC restart after `--stop` with the same `--session-id` uses a new run and staging.
 
 `fat_cli::bmc_session` owns the disposable-account Redfish experiment. Require distinct principals, a usable ReadOnly session, denied cross-account mutation with unchanged state, and an administrator positive control. Restore the target and verify token revocation; an unknown session handle or cleanup failure must prevent success. Credentials/tokens stay out of arguments and reports. `fat_cli::bmc_process` owns Unix userspace debugging through an owned temporary loopback SSH forward. Bound helper process groups and transcripts, compare guest PID start time and executable identity, and report resume/forward cleanup separately. Firmware account provisioning, SSH shell changes and gdbserver installation remain explicit lab setup, outside automatic FAT boot adaptations.
 

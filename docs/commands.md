@@ -7,7 +7,7 @@
 | Command | Purpose |
 | --- | --- |
 | `new`, `list`, `info`, `delete` | Manage project workspaces under `.fat-projects/` |
-| `identify` | Classify evidence in an unknown file or directory |
+| `identify` | Classify evidence in an unknown file or directory and list ZIP and TAR members with member-relative layout and skip reasons |
 | `extract` | Recursively unpack firmware and record filesystem recovery and per-artifact outcomes |
 | `extract-payload`, `carve` | Extract a known byte range or format-sized object |
 | `analyze` | Derive project signals, findings, and the bootloader snapshot |
@@ -25,13 +25,14 @@ For firmware with case-distinct names, create the project on a case-sensitive vo
 | Command | Purpose |
 | --- | --- |
 | `inspect` | Inspect headers, layout, carved artifacts, BMC flash, or bare-metal metadata |
-| `inspect bmc` | Report FIT authentication metadata, located platform markers, and CRC-valid U-Boot environments from raw flash |
+| `inspect bmc` | Report FIT authentication metadata, located platform markers, CRC-valid U-Boot environments, and static AMI FMH partitions with derived MTD mapping from raw flash |
 | `inspect update`, `inspect envelope` | Build update-envelope and trust-path evidence |
+| `inspect luajit` | Statically inspect LuaJIT version-1 bytecode dumps without executing them |
 | `detect-encryption`, `compare` | Measure opaque wrappers and compare envelope boundaries |
 | `diff role`, `diff firmware` | Compare binaries by role or projects across filesystem, configuration, and binary layers |
 | `bootloader` | Inspect bootloader images, environments, handoff, and sessions |
 
-`fat inspect bmc --file flash.mtd --details` expands the text report. Use `--json` or `--sarif` for structured output and `--fail-on-warning` to emit the report before returning a failing status for warning/error findings. Both `--env-offset` and `--env-size` are required for an explicit environment region. See [BMC inspection](bmc-inspection.md) for search bounds and the distinction between signature metadata and boot enforcement.
+`fat inspect bmc --file flash.mtd --details` expands the text report. Use `--json` or `--sarif` for structured output and `--fail-on-warning` to emit the report before returning a failing status for warning/error findings. Both `--env-offset` and `--env-size` are required for an explicit environment region. See [BMC inspection](bmc-inspection.md) for search bounds, the FMH partition map, and the distinction between signature metadata and boot enforcement.
 
 ### ESP-IDF partition tables
 
@@ -47,12 +48,15 @@ workflow and limits.
 | Command | Purpose |
 | --- | --- |
 | `ls`, `tree` | Inventory-oriented filesystem views with optional evidence-backed labels |
-| `search`, `xref-search` | Search printable strings and resolve pointer or code references |
+| `search` | Search printable strings. `--all-files` searches text files line by line and raw binary files as printable strings with byte offsets |
+| `xref-search` | Resolve pointer and code references |
 | `source-map`, `startup-map` | Map inputs to consumers and startup metadata to binaries |
 | `trust-map`, `trust-boundary` | Identify governing update paths and trust boundaries |
 | `crypto-census`, `crypto`, `crypto-extract` | Locate reused crypto material and embedded keys, certificates, or blobs |
 | `edge-ai` | Discover Edge AI models and library filename hints |
 | `android` | Analyze APK inventory, discovery leads, locality, and capability chains |
+
+See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and search profiles.
 
 ## Binary analysis
 
@@ -66,6 +70,8 @@ workflow and limits.
 | `taint --lang shell` | Trace source-to-sink flows through shell scripts with a tree-sitter-bash AST |
 | `audit shell` | Sweep a rootfs of shell scripts with sink profiles and attach source-to-sink provenance |
 | `sdk-trace`, `bundle-reality`, `runtime-plane` | Inspect dependencies and compare runtime metadata with filesystem reality |
+
+See [LuaJIT bytecode](guides/binary-analysis.md#luajit-bytecode) for the reported fields, offsets and limits. `--file` is accepted in place of the positional path.
 
 ## Invariants, chains, and verification
 
@@ -81,13 +87,17 @@ workflow and limits.
 
 | Command | Purpose |
 | --- | --- |
-| `preflight` | Rank emulator backends and host readiness |
+| `preflight` | Rank emulator backends and host readiness and report embedded BMC profile IDs on exact input hash match |
 | `emulate` | Start, inspect, or stop a firmware runtime |
 | `rehost`, `experiment`, `rehosting-trace` | Match, validate, and explain rehosting recipes and experiments; record pinned external campaign replays |
 | `debug`, `observe` | Inspect runtime processes, services, networking, shells, maps, monitors, and GDB surfaces |
 | `instrument-hooks`, `trace-ingest`, `probe` | Configure QEMU hooks, ingest traces, and compare runtime events with static findings |
 | `discover`, `hsm` | Produce family-scoped leads and query derived state-machine models |
 | `benchmark` | Score and report analysis and emulation benchmarks |
+
+Preflight leaves backend ranking and profile selection unchanged. Pass a profile ID to `--pack` to apply an embedded BMC profile. See [BMC emulation](bmc-emulation.md#profiles-and-input-identities) for the preflight output and profile IDs.
+
+`fat rehost match <project> --include-embedded` is an opt-in that reports exact input matches against embedded profiles.
 
 `fat experiment external validate` checks the pinned setup, replay input,
 retained evidence, and cleanup contract for a campaign owned by another engine.
@@ -105,3 +115,5 @@ logs, result, and cleanup outcome in a FAT project. See
 ## BMC emulation
 
 `fat rehost profiles list` lists embedded BMC profiles. Use `fat emulate --project <project> --pack <id-or-yaml>`, then `--status` to probe Redfish and `--stop` to terminate the owned QEMU process. `fat debug shell`, `monitor`, and `gdb` attach to the recorded serial socket, monitor socket, and debugger port. See [BMC emulation](bmc-emulation.md) for full-flash/vendor-kernel modes, image hashes and fidelity limits.
+
+After `--stop`, restarting with the same `--session-id` uses a new native BMC run and fresh staging.

@@ -1,7 +1,7 @@
 //! Assemble reusable firmware analyses into a BMC-focused static inspection.
 use crate::{
     boot_env::{self, EnvScanOptions},
-    bootloader,
+    bootloader, fmh,
 };
 use fat_core::bmc::{BmcFinding, BmcIdentityEvidence, BmcInspectionReport, LocatedMarker};
 use memchr::memmem;
@@ -23,6 +23,7 @@ pub fn inspect_bytes(
     let layout =
         bootloader::build_layout_report_with_bytes(&snapshot, bytes).map_err(|e| e.to_string())?;
     let environment_scan = boot_env::scan(bytes, &options.environment)?;
+    let fmh_scan = fmh::scan(bytes);
     let mut report = BmcInspectionReport {
         schema_version: "bmc-inspection/v1".into(),
         artifact_path: artifact_path.into(),
@@ -35,7 +36,8 @@ pub fn inspect_bytes(
         environment_scan,
         trust_markers: Vec::new(),
         findings: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics: fmh_scan.diagnostics,
+        fmh_partitions: fmh_scan.table,
     };
     for (needle, category, value) in [
         ("OpenBMC", "firmware-stack-marker", "OpenBMC"),
