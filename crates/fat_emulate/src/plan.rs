@@ -390,6 +390,7 @@ fn runtime_endpoints_from_ports(mapped_ports: &[u16]) -> Vec<RuntimeEndpoint> {
                 *port,
             )
             .with_target_port(*port)
+            .as_declared_only()
         })
         .collect()
 }

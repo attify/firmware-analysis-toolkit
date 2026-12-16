@@ -323,7 +323,12 @@ fn build_active_runtime_summary(
         run_status: run_status_label(view.run.status).to_string(),
         health_state: view.run.health_state.as_str().to_string(),
         diagnostics: view.diagnostics.len(),
-        active_endpoints: view.run.active_endpoints.len(),
+        active_endpoints: view
+            .run
+            .active_endpoints
+            .iter()
+            .filter(|endpoint| !endpoint.is_declared_only())
+            .count(),
         runtime_phase: load_runtime_phase_signature(
             store,
             &view.session.session_id,

@@ -1497,7 +1497,7 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
 
     assert_eq!(
         parsed.get("active endpoints").map(String::as_str),
-        Some("2")
+        Some("1")
     );
     assert!(
         stdout.contains("health state: booted-services-reachable"),
@@ -1511,10 +1511,8 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
         stdout.contains("endpoint port-80: http://192.168.0.1:80"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("endpoint port-8080: 127.0.0.1:8080"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("requested ports: 8080"), "{stdout}");
+    assert!(!stdout.contains("endpoint port-8080:"), "{stdout}");
 
     let debug_surfaces_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", &path_value)
@@ -1541,19 +1539,18 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
     );
     let debug_surfaces_stdout = String::from_utf8_lossy(&debug_surfaces_output.stdout);
     assert!(
-        debug_surfaces_stdout.contains("surface count: 2"),
+        debug_surfaces_stdout.contains("surface count: 1"),
         "{debug_surfaces_stdout}"
     );
-    // The upstream fixture confirms only the direct service. A separate
-    // declared host forward has no matching observation.
+    // The upstream fixture confirms only the direct service. The requested
+    // guest port is launch metadata, not a host endpoint.
     assert!(
         debug_surfaces_stdout
             .contains("surface port-80 [service] state=validated: http://192.168.0.1:80"),
         "{debug_surfaces_stdout}"
     );
     assert!(
-        debug_surfaces_stdout
-            .contains("surface port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"),
+        !debug_surfaces_stdout.contains("surface port-8080"),
         "{debug_surfaces_stdout}"
     );
 }
