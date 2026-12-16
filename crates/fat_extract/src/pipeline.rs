@@ -94,6 +94,7 @@ impl From<PathBuf> for ChildInput {
 
 #[derive(Clone, Copy)]
 enum Format {
+    Hikvision,
     Zip,
     Tar,
     Gzip,
@@ -105,6 +106,7 @@ enum Format {
 impl Format {
     fn label(self) -> &'static str {
         match self {
+            Self::Hikvision => "hikvision-pack",
             Self::Zip => "zip",
             Self::Tar => "tar",
             Self::Gzip => "gzip",
@@ -198,6 +200,8 @@ pub fn extract(
         };
         let whole = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
             Some(Format::Zip)
+        } else if bytes.starts_with(crate::hikvision::MAGIC) {
+            Some(Format::Hikvision)
         } else if archive::is_tar(&bytes) {
             Some(Format::Tar)
         } else {
@@ -392,6 +396,14 @@ fn decode(
     let mut output = OutputTree::new(path, limits)?;
     let mut snapshot_guard = None;
     let children = match format {
+        Format::Hikvision => {
+            let mut paths = Vec::new();
+            for member in crate::hikvision::members(bytes)? {
+                output.write_file(&member.name, member.bytes, 0o644)?;
+                paths.push(member.name.into());
+            }
+            paths
+        }
         Format::Zip => archive::unpack_zip(bytes, &mut output)?
             .into_iter()
             .map(ChildInput::from)

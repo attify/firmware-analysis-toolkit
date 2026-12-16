@@ -182,3 +182,125 @@ fn simulation_usage_rejects_bad_traces_and_ambiguous_delivery() {
         assert!(error.contains(hint), "{error}");
     }
 }
+
+#[test]
+fn edge_ai_project_views_track_models_without_elfs_and_retire_old_findings() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let project = dir.join("inventory");
+    let tar_path = dir.join("sample.tar");
+    let mut bytes: Vec<u8> = [0x08acu32, 0, 1, 320, 240, 3, 0, 6, 36]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    bytes.resize(100, 0);
+    let mut tar = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
+    for (path, data) in [
+        ("etc/plugins/a.bin", bytes.as_slice()),
+        ("bin/marker", b"marker"),
+        ("etc/inittab", b"fixture"),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, data).unwrap();
+    }
+    tar.finish().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let name = project.to_str().unwrap();
+    run(&[
+        "new",
+        tar_path.to_str().unwrap(),
+        "--projects-dir",
+        dir.to_str().unwrap(),
+        "--name",
+        "inventory",
+    ]);
+    run(&["extract", name, "--extractor", "native", "--json"]);
+    let read = || {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(project.join("analysis/edge-ai.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let saved = read();
+    assert_eq!(saved["model_count"], 1);
+    let path = project.join(
+        saved["artifacts"][0]["locations"][0]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let scan = [
+        "edge-ai",
+        "scan",
+        "--project",
+        name,
+        "--schema",
+        "v2",
+        "--json",
+    ];
+    assert_eq!(serde_json::from_slice::<Value>(&run(&scan)).unwrap(), saved);
+    assert_eq!(run(&scan), run(&[scan.as_slice(), &["--details"]].concat()));
+    let single = run(&[
+        "edge-ai",
+        "scan",
+        "--file",
+        path.to_str().unwrap(),
+        "--format",
+        "jzdl,magik",
+        "--json",
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&single).unwrap()["formats"],
+        serde_json::json!(["magik"])
+    );
+    assert!(!Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(scan)
+        .arg("--file")
+        .arg(&path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let analyze = || serde_json::from_slice::<Value>(&run(&["analyze", name, "--json"])).unwrap();
+    let report = analyze();
+    assert_eq!(report["edge_ai"]["model_count"], 1);
+    assert_eq!(report["plugin_input_count"], 0);
+    assert!(report["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["signal"] == "ai_format:magik"));
+    let findings = std::fs::read_dir(project.join("targets"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("findings");
+    let active = || {
+        std::fs::read_dir(&findings)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with("magik-model-"))
+            .count()
+    };
+    assert_eq!(active(), 1);
+    std::fs::remove_file(path).unwrap();
+    let report = analyze();
+    assert_eq!(report["edge_ai"]["model_count"], 0);
+    assert_eq!(read()["model_count"], 0);
+    assert_eq!(active(), 0);
+}

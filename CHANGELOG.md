@@ -4,6 +4,15 @@
 
 ### Added
 
+- `fat edge-ai scan` accepts a file or saved project alongside directory scans.
+  It reads embedded TFLite graphs and three Novatek layouts, tracks companions
+  and partial recovery, and distinguishes opaque wrappers and hints from models.
+  `--json --schema v2` includes tensor data and locations. `fat edge-ai diff`
+  compares content, descriptors and I/O. Extraction and analysis refresh the
+  same project inventory, including app trees without a selected rootfs.
+- Native extraction recognizes complete Hikvision DFR and FD packs and queues
+  their members for recursive extraction.
+
 - `fat search scripts --rootfs` finds shell scripts by `.sh` extension or a
   first-line shell shebang (`sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`,
   `zsh`, including `env` and BusyBox/ToyBox wrappers). It scans the supplied

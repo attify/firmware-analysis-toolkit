@@ -113,7 +113,7 @@ mod source_map_cmd;
 mod startup_map_cmd;
 mod style;
 mod symbol_diff;
-mod symbol_elf;
+use fat_analyze::symbol_elf;
 mod symbol_enrich;
 mod symbol_format;
 mod symbol_input;
@@ -130,13 +130,7 @@ mod verify_cmd;
 mod xref_search_cmd;
 
 const DEFAULT_PROJECTS_DIR: &str = ".fat-projects";
-const EDGE_AI_LONG_ABOUT: &str = "Scan extracted firmware roots for Edge AI models.\n\n\
-Rust-only scanner path for MAGIK/JZDL, TFLite, ONNX, and Qualcomm DLC evidence.\n\
-Use `fat edge-ai scan` outside a FAT project; `fat analyze` runs the same built-in analyzers inside a project.\n\n\
-Examples:\n  \
-fat edge-ai scan --rootfs ./rootfs\n  \
-fat edge-ai scan --rootfs ./rootfs --format magik,tflite --json\n  \
-fat edge-ai scan --rootfs ./rootfs --format onnx";
+const EDGE_AI_LONG_ABOUT: &str = "Inventory Edge AI models in firmware, extracted directories and FAT projects.\n\nExamples:\n  fat edge-ai scan --rootfs ./rootfs\n  fat edge-ai scan --file firmware.bin --json --schema v2\n  fat edge-ai scan --project ./project --details\n  fat edge-ai diff ./before ./after";
 
 #[derive(Debug, Parser)]
 #[command(name = "fat", about = "Firmware Analysis Toolkit", version)]
@@ -784,7 +778,7 @@ enum Command {
     },
     #[command(
         name = "edge-ai",
-        about = "Scan extracted firmware roots for Edge AI models.",
+        about = "Inventory and compare Edge AI models in files, directories and projects.",
         long_about = EDGE_AI_LONG_ABOUT
     )]
     EdgeAi {
@@ -4133,11 +4127,18 @@ fn cmd_extract(
             "application/json",
             "extract target evidence",
         )?;
-        fat_plugin_host::dispatch_target_analysis(
+        // Supplemental inventory failures must not roll back extraction.
+        let edge_inventory = edge_ai_cmd::project_inventory(&project_dir)
+            .map_err(|err| {
+                eprintln!("Edge AI inventory unavailable for this extraction: {err}");
+            })
+            .ok();
+        fat_plugin_host::dispatch::dispatch_target_analysis_with_inventory(
             &project_dir,
             &target.target_id,
             fat_plugin_api::AnalysisTrigger::ExtractionCompleted,
             None,
+            edge_inventory.as_ref(),
         )?;
 
         Ok(manifest)
@@ -5123,8 +5124,22 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         .as_deref()
         .map(rootfs_inventory::Inventory::scan)
         .unwrap_or_default();
-    let derived_signals =
+    spinner.set_message("inventorying Edge AI models");
+    let edge_inventory = edge_ai_cmd::project_inventory(&project_dir)?;
+    let mut derived_signals =
         derive_signals(&manifest, &firmware_path, &bootloader_snapshot, &inventory)?;
+    for fmt in &edge_inventory.formats {
+        if edge_inventory
+            .artifacts
+            .iter()
+            .any(|a| a.kind == fat_analyze::edge_ai::Kind::Model && a.format == Some(*fmt))
+        {
+            derived_signals.push(DerivedSignal::new(
+                format!("ai_format:{fmt}"),
+                SignalProvenance::Measured,
+            ));
+        }
+    }
     // Keep the plain list for legacy consumers, with a matching typed sidecar.
     let signals: Vec<String> = derived_signals
         .iter()
@@ -5227,14 +5242,29 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         "structured image header evidence for target",
     )?;
     spinner.set_message("dispatching analyzer plugins");
-    let analysis = fat_plugin_host::dispatch_target_analysis(
+    let analysis = fat_plugin_host::dispatch::dispatch_target_analysis_with_inventory(
         &project_dir,
         &target.target_id,
         fat_plugin_api::AnalysisTrigger::AnalysisRequested,
         Some(snapshot),
+        Some(&edge_inventory),
     )?;
     let findings_count = analysis.findings.len();
     summary_lines.push(format!("findings: {findings_count}"));
+    let edge_summary = (!edge_inventory.artifacts.is_empty() || edge_inventory.coverage.incomplete)
+        .then(|| {
+            format!(
+                "Edge AI: {} models, {} locations{} · analysis/edge-ai.json",
+                edge_inventory.model_count,
+                edge_inventory.model_occurrences,
+                if edge_inventory.coverage.incomplete {
+                    " (incomplete)"
+                } else {
+                    ""
+                }
+            )
+        });
+    summary_lines.extend(edge_summary.iter().cloned());
 
     let summary = render_summary(&summary_lines);
     fs::write(&summary_path, &summary)?;
@@ -5244,18 +5274,20 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     db.save(&project)?;
 
     if format.is_json() {
-        return print_json(&analyze_json(
+        let mut payload = analyze_json(
             &project,
             &project_dir,
             &derived_signals,
             &inventory,
             plugin_input_count,
             findings_count,
-        ));
+        );
+        payload["edge_ai"] = serde_json::json!({"inventory":"analysis/edge-ai.json","model_count":edge_inventory.model_count,"model_occurrences":edge_inventory.model_occurrences,"counts":edge_inventory.counts,"incomplete":edge_inventory.coverage.incomplete});
+        return print_json(&payload);
     }
 
     if panel_mode {
-        let lines = analyze_panel_lines(
+        let mut lines = analyze_panel_lines(
             &palette,
             &derived_signals,
             &inventory,
@@ -5263,6 +5295,7 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
             &analysis,
             manifest.rootfs_path.as_deref().unwrap_or(&project_dir),
         );
+        lines.extend(edge_summary);
         println!(
             "{}",
             palette.panel(&format!("fat analyze · {}", project.name), &lines)

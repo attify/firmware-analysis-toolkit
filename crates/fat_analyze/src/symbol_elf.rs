@@ -255,6 +255,87 @@ pub fn read_u64(bytes: &[u8], offset: usize, little: bool) -> Result<u64, String
     })
 }
 
+/// Bounded, section-indexed STT_OBJECT extents. Two aliases disagreeing about
+/// the length leave the extent unknown.
+pub(crate) fn object_sizes(bytes: &[u8]) -> std::collections::BTreeMap<usize, usize> {
+    let mut result = std::collections::BTreeMap::new();
+    let Ok(elf) = parse(bytes.to_vec()) else {
+        return result;
+    };
+    let mut remaining = 500_000;
+    for table in elf
+        .sections
+        .iter()
+        .filter(|s| matches!(s.section_type, SHT_SYMTAB | SHT_DYNSYM))
+    {
+        let Ok(stride) = usize::try_from(table.entry_size) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(table.size) else {
+            continue;
+        };
+        if stride < if elf.is_64 { 24 } else { 16 } {
+            continue;
+        }
+        let Ok(data) = slice(bytes, table.offset, len) else {
+            continue;
+        };
+        for entry in data.chunks_exact(stride) {
+            if remaining == 0 {
+                return result;
+            }
+            remaining -= 1;
+            let (info, index, addr, len) = if elf.is_64 {
+                (
+                    entry[4],
+                    read_u16(entry, 6, elf.little).unwrap(),
+                    read_u64(entry, 8, elf.little).unwrap(),
+                    read_u64(entry, 16, elf.little).unwrap(),
+                )
+            } else {
+                (
+                    entry[12],
+                    read_u16(entry, 14, elf.little).unwrap(),
+                    read_u32(entry, 4, elf.little).unwrap() as u64,
+                    read_u32(entry, 8, elf.little).unwrap() as u64,
+                )
+            };
+            if info & 15 != 1 || index == 0 || index >= SHN_LORESERVE || len < 8 {
+                continue;
+            }
+            let Some(section) = elf.section(index as u32) else {
+                continue;
+            };
+            let Some(delta) = addr.checked_sub(section.addr) else {
+                continue;
+            };
+            if section.section_type == SHT_NOBITS
+                || delta.checked_add(len).is_none_or(|end| end > section.size)
+            {
+                continue;
+            }
+            let Some(start) = section.offset.checked_add(delta) else {
+                continue;
+            };
+            if start
+                .checked_add(len)
+                .is_some_and(|end| end <= bytes.len() as u64)
+                && bytes.get(start as usize + 4..start as usize + 8) == Some(b"TFL3")
+            {
+                result
+                    .entry(start as usize)
+                    .and_modify(|old| {
+                        if *old != len as usize {
+                            *old = 0
+                        }
+                    })
+                    .or_insert(len as usize);
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

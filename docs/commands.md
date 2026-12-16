@@ -54,7 +54,7 @@ workflow and limits.
 | `source-map`, `startup-map` | Map inputs to consumers and startup metadata to binaries |
 | `trust-map`, `trust-boundary` | Identify governing update paths and trust boundaries |
 | `crypto-census`, `crypto`, `crypto-extract` | Locate reused crypto material and embedded keys, certificates, or blobs |
-| `edge-ai` | Discover Edge AI models and library filename hints |
+| `edge-ai` | [Inventory and compare models](guides/edge-ai-android.md#edge-ai-models) in files, directories and projects |
 | `android` | Analyze APK inventory, discovery leads, locality, and capability chains |
 
 See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and search profiles.
