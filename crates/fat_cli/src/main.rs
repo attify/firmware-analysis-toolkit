@@ -949,6 +949,12 @@ enum Command {
     /// Search firmware strings in extracted rootfs binaries or all files.
     #[command(name = "search")]
     Search {
+        /// Optional search preset: `scripts` finds shell scripts by .sh extension or first-line shell shebang.
+        #[arg(value_enum, value_name = "SUBJECT", conflicts_with_all = [
+            "include", "profiles", "case_insensitive", "exclude", "max", "min_len",
+            "context", "unique", "show_empty", "min_strength", "context_filter", "verbose",
+        ])]
+        subject: Option<search_cmd::SearchSubject>,
         #[arg(long)]
         rootfs: PathBuf,
         #[arg(short = 'i', long = "include")]
@@ -2944,6 +2950,7 @@ fn run() -> DynResult<()> {
             no_r2,
         }),
         Some(Command::Search {
+            subject,
             rootfs,
             include,
             profiles,
@@ -2965,29 +2972,45 @@ fn run() -> DynResult<()> {
             color,
             progress,
             json,
-        }) => search_cmd::run(search_cmd::SearchRequest {
-            rootfs: &rootfs,
-            include: include.as_deref(),
-            excludes: &exclude,
-            profiles: &profiles,
-            path: path.as_deref(),
-            max,
-            all_files,
-            min_len,
-            case_insensitive,
-            context,
-            unique,
-            discover_rootfs: !no_discover_rootfs,
-            show_empty,
-            min_strength: &min_strength,
-            context_filter: &context_filter,
-            verbose,
-            summary,
-            format: &format,
-            color: color.as_deref(),
-            progress: &progress,
-            json,
-        }),
+        }) => {
+            if let Some(search_cmd::SearchSubject::Scripts) = subject {
+                if format != "text" {
+                    return Err("fat search scripts supports --format text only".into());
+                }
+                search_cmd::run_scripts(search_cmd::ScriptSearchRequest {
+                    rootfs: &rootfs,
+                    path: path.as_deref(),
+                    color: color.as_deref(),
+                    progress: &progress,
+                    summary,
+                    json,
+                })
+            } else {
+                search_cmd::run(search_cmd::SearchRequest {
+                    rootfs: &rootfs,
+                    include: include.as_deref(),
+                    excludes: &exclude,
+                    profiles: &profiles,
+                    path: path.as_deref(),
+                    max,
+                    all_files,
+                    min_len,
+                    case_insensitive,
+                    context,
+                    unique,
+                    discover_rootfs: !no_discover_rootfs,
+                    show_empty,
+                    min_strength: &min_strength,
+                    context_filter: &context_filter,
+                    verbose,
+                    summary,
+                    format: &format,
+                    color: color.as_deref(),
+                    progress: &progress,
+                    json,
+                })
+            }
+        }
         Some(Command::XrefSearch {
             file,
             vaddr,

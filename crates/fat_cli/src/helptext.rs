@@ -686,13 +686,17 @@ pub fn apply(root: &mut Command) {
     if let Some(cmd) = root.find_subcommand_mut("search") {
         configure(
             cmd,
-            Some("Search extracted firmware strings across binaries or all regular files"),
+            Some("Search extracted firmware strings or list shell scripts"),
             Some(SEARCH_AFTER),
             false,
         );
         annotate_args(
             cmd,
             &[
+                (
+                    "subject",
+                    "Optional preset: scripts finds shell scripts by .sh extension or first-line shell shebang",
+                ),
                 ("rootfs", "Path to the extracted firmware rootfs directory"),
                 ("include", "Regex that matching strings must satisfy"),
                 (
@@ -739,7 +743,7 @@ pub fn apply(root: &mut Command) {
                     "verbose",
                     "Show full execution metadata instead of compact triage header",
                 ),
-                ("summary", "Print one ranked summary line per matching file"),
+                ("summary", "Print one line per script or one ranked line per matching file"),
                 ("format", "Output format for human modes: text or anchor"),
                 (
                     "color",
@@ -2411,6 +2415,16 @@ Examples:
   fat search --rootfs . --path firmware.bin -i 'ethernetif\.c' --all-files --json
   fat search --rootfs ./rootfs -i 'ota' --progress human | c++filt
   fat search --rootfs ./rootfs -i 'ota' --all-files --json
+  fat search scripts --rootfs ./rootfs --summary
+  fat search scripts --rootfs ./rootfs --path etc --json
+
+Scripts:
+  fat search scripts --rootfs DIR [--path FILE_OR_DIR] [--summary] [--json]
+  Scans every regular file under DIR, including siblings of nested filesystems.
+  Matches .sh files or a first-line sh, bash, ash, dash, hush, ksh, mksh or zsh
+  shebang, including env, BusyBox and ToyBox wrappers. No content guessing.
+  --summary escapes controls and prints one line per script. --json emits
+  script-search-report/v1. String filters, ranking and context flags do not apply.
 
 Tips:
   Start with the default ELF scope to keep noise low, then widen with --all-files when the firmware surface points at text assets.

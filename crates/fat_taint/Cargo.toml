@@ -22,6 +22,7 @@ fat-query = { version = "=2.1.0", path = "../fat_query", package = "fat-toolkit-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+shell-words = "1"
 tempfile = "3"
 walkdir = "2"
 regex = "1"

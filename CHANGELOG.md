@@ -4,6 +4,13 @@
 
 ### Added
 
+- `fat search scripts --rootfs` finds shell scripts by `.sh` extension or a
+  first-line shell shebang (`sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`,
+  `zsh`, including `env` and BusyBox/ToyBox wrappers). It scans the supplied
+  directory, including files alongside nested filesystems. Use `--path` to
+  narrow the scan, `--summary` for one line per script or `--json` for
+  `script-search-report/v1`.
+
 - `audit shell --rootfs` runs the built-in shell sink profile and the shell
   taint pass over the same tree, then joins every sink hit with the
   source-to-sink flows that end on its file, line, and family. Sink-only hits
@@ -60,6 +67,9 @@
 - `search --all-files` searches text files line by line and raw binary files as
   printable strings with byte offsets.
 
+- Shell audit, taint and script search recognize shebangs without a trailing
+  newline and distinguish `env` option arguments from the interpreter.
+  A `fish` shebang or a path containing `sh` alone no longer qualifies.
 - `fat taint` confirms Reaching Definitions flows on angr 10, reporting
   `confirmed-rd` instead of `co-occurrence-only`; primary-source findings return
   to High severity and command-execution flows can reach Critical.

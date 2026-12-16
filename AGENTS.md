@@ -87,6 +87,8 @@ Never execute LuaJIT bytecode in `inspect luajit`. Keep text and `--json` on one
 It uses only the embedded `shell-base` sources; target-specific sources remain a `--source-profile` overlay on `fat taint --lang shell`.
 Unknown `--family` names fail with the loaded profile's available family list instead of emitting an empty report.
 
+`fat_taint::shell_scan` classifies scripts by `.sh` extension or a first-line shell shebang. Search uses `read_script_evidence` to read a bounded first line and shares `script_evidence` with audit and taint. Keep the matched line with its evidence. Never infer scripts from body content or classify a truncated interpreter. `search scripts` walks the supplied directory or explicit `--path` without narrowing the inventory to nested rootfs candidates. Escape controls in text only.
+
 ## ESP-IDF partition inspection
 
 `fat_analyze::esp_partition` discovers and validates plaintext ESP-IDF partition tables; `fat_core::esp_partition` owns the shared evidence.

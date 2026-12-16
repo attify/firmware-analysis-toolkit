@@ -8,6 +8,7 @@ use std::path::Path;
 use fat_analyze::luajit::{self, LuaJitConstant, LuaJitNumber, LuaJitReport};
 
 use crate::report::Report;
+use crate::terminal_text::escape_controls;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -159,21 +160,6 @@ fn number_text(value: &LuaJitNumber) -> String {
         LuaJitNumber::Float(value) => value.to_string(),
         LuaJitNumber::Special(text) => text.clone(),
     }
-}
-
-fn escape_controls(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
