@@ -39,8 +39,8 @@ unverified stop makes it exit 1. It never reports a pass on a synthetic endpoint
 
 ## Why a pack, not `--port`
 
-`fat emulate --port N` only records `ports: [N]` and prints a synthetic
-`endpoint port-N: 127.0.0.1:N`; it creates **no** QEMU forward or host listener.
+`fat emulate --port N` requests a guest port. It creates no QEMU forward or
+host listener by itself.
 The real loopback forward comes from a rehosting pack `http` validator
 (`validators: [{goal: http-listener, kind: http, port: 80}]`), which FAT turns
 into `hostfwd=tcp:127.0.0.1:<ephemeral>-:80` and an `http-80` endpoint. The
@@ -74,9 +74,8 @@ if that artifact or forward is missing.
 - The pack is deliberately minimal (`match` mipsel + two signals and one `http`
   validator, with **no** `partitions` or `runtime`) so FAT keeps using
   `<project>/extracted/` as the rootfs and skips the substrate gate. The
-  combination of an explicit pack + a real external kernel +
-  `--substrate-policy system-first` has not been run end-to-end yet; no audit
-  has proven a live guest response through this forward.
+  fixture waits for QEMU to open its serial log and checks the boot marker
+  and both HTTP responses within the same readiness deadline.
 - Every run ends via `fat emulate --stop --session-id <owned id>` with a
   `stop: verified` check, followed by an exact-identity QEMU fallback that only
   matches processes whose argv contains this run's project path (SIGTERM, a
@@ -85,12 +84,9 @@ if that artifact or forward is missing.
 - No builds, package installs, credentials, public listeners, downloads,
   firmware images, or user data are involved.
 
-## Integration selectors for a later worker
+## Related checks
 
 - `crates/fat_emulate/tests/runner_blueprints.rs::native_system_networking_uses_loopback_forwards_and_deduplicates_guest_ports`
   — loopback-only `hostfwd` and `http-<port>` endpoint contract.
 - `tests/integration/test_cli_runtime_core.rs::native_system_partition_materialization_assembles_rootfs_and_app`
   — pack-driven native launch with `user,id=fatnet0,hostfwd=tcp:127.0.0.1:`.
-- Prior real-boot evidence from earlier local QA notes (kept outside this
-  repo): hash-pinned `vmlinux.mipsel.4`, static BusyBox marker boot, and
-  verified FAT `--stop` cleanup.

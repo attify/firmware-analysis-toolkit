@@ -44,6 +44,13 @@ KEEP=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --fat|--kernel-dir|--kernel-sha256|--busybox|--guest-port|--work-dir)
+      if [ "$#" -lt 2 ]; then
+        printf 'missing value for %s\n' "$1" >&2
+        exit 64
+      fi ;;
+  esac
+  case "$1" in
     --fat)            FAT_BIN="${2:-}";    shift 2 ;;
     --kernel-dir)     KERNEL_DIR="${2:-}"; shift 2 ;;
     --kernel-sha256)  KERNEL_SHA="${2:-}"; shift 2 ;;
@@ -299,11 +306,10 @@ LAUNCH_RC=$?
 printf 'launch_exit=%s\n' "$LAUNCH_RC" >> "$OUT/log"
 [ "$LAUNCH_RC" -eq 0 ] || fail "fat emulate launch failed (exit $LAUNCH_RC; see $OUT/launch.out)"
 
-SERIAL=$(find "$PROJECT/work/rehosting" -name serial.log -type f 2>/dev/null | head -1)
 QC=$(find "$PROJECT/work/rehosting" -name qemu-command.sh -type f 2>/dev/null | head -1)
-[ -n "$SERIAL" ] || fail "no serial.log artifact; launch did not reach QEMU (see $OUT/launch.out)"
 [ -n "$QC" ] || fail "no qemu-command.sh artifact; cannot prove a real forward (see $OUT/launch.out)"
-cp "$SERIAL" "$OUT/serial.log" 2>/dev/null || true
+# FAT writes the command before launch. QEMU opens the adjacent log asynchronously.
+SERIAL="$(dirname "$QC")/serial.log"
 cp "$QC" "$OUT/qemu-command.sh" 2>/dev/null || true
 
 grep -q '0\.0\.0\.0' "$QC" 2>/dev/null && fail "forward is not loopback-only in $QC"
@@ -316,9 +322,11 @@ log "loopback forward: 127.0.0.1:$HOST_PORT -> guest:$GUEST_PORT"
 DEADLINE=$(( $(date +%s) + 75 ))
 serial_ok=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  if grep -q "$MARKER" "$SERIAL" 2>/dev/null; then serial_ok=1; break; fi
+  if grep -Fq "$MARKER" "$SERIAL" 2>/dev/null; then serial_ok=1; break; fi
   sleep 1
 done
+[ -f "$SERIAL" ] || fail "QEMU did not create the serial log within the boot deadline (see $OUT/launch.out)"
+cp "$SERIAL" "$OUT/serial.log" || fail "could not preserve serial log"
 [ "$serial_ok" -eq 1 ] || fail "boot marker $MARKER not observed in serial log within deadline (see $OUT/serial.log)"
 log "serial boot marker observed: $MARKER"
 
