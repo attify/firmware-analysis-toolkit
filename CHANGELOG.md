@@ -54,6 +54,8 @@
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
 - `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
+- `emulate` prints a compact failure reason for each launch attempt, including
+  fallback and restart attempts, instead of a large generic run view.
 
 ### Fixed
 
