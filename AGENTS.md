@@ -32,6 +32,7 @@ Carved images and directory names alone do not establish rootfs recovery; unreso
 Explicit native selection must not invoke external filesystem fallback.
 JFFS2 reconstruction validates node and data CRCs, applies inode versions and dirent deletions, and queues reconstructed regular files for recursive inspection.
 Do not treat gzip signatures inside fragmented filesystem data as contiguous streams or suppress unresolved artifacts to improve aggregate status. Gzip output directories identify the artifact and compression format, not a kernel role.
+Keep `identify` member inspection bounded. Nested offsets are member-relative, and unresolved spans stay visible.
 
 ## MCU analysis and terminal reports
 
