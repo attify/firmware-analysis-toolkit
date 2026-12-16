@@ -5460,10 +5460,12 @@ fn cmd_preflight(
     let mut evidence = Vec::new();
     let has_project = project.is_some();
     let mut project_mode_summary = None;
+    let mut embedded_profile_ids: Vec<String> = Vec::new();
     if let Some(project_dir) = project {
         let saved = load_project_signals(project_dir)?;
         evidence = project_signal_evidence(project_dir, saved);
         project_mode_summary = Some(ProjectBootMode::load(project_dir)?);
+        embedded_profile_ids = crate::rehost_cmd::project_embedded_profile_ids(project_dir);
     }
     evidence.extend(
         signals
@@ -5482,6 +5484,7 @@ fn cmd_preflight(
             &effective_signals,
             &evidence,
             project_mode_summary.as_ref(),
+            &embedded_profile_ids,
         ));
     }
     let mut inputs = Vec::new();
@@ -5501,7 +5504,13 @@ fn cmd_preflight(
             "{}",
             palette.panel(
                 "fat preflight",
-                &preflight_panel_lines(&palette, &report, project_mode_summary.as_ref(), inputs),
+                &preflight_panel_lines(
+                    &palette,
+                    &report,
+                    project_mode_summary.as_ref(),
+                    &embedded_profile_ids,
+                    inputs,
+                ),
             )
         );
         println!(
@@ -5513,6 +5522,9 @@ fn cmd_preflight(
     if let Some(summary) = project_mode_summary {
         println!("{}", palette.kv("boot mode support", &summary.mode));
         println!("{}", palette.kv("boot mode detail", summary.reason()));
+    }
+    for id in &embedded_profile_ids {
+        println!("{}", preflight_embedded_profile_line(&palette, id));
     }
     for input in inputs {
         println!("{input}");
@@ -5526,6 +5538,7 @@ fn preflight_json(
     signals: &[String],
     evidence: &[DerivedSignal],
     boot_mode: Option<&ProjectBootMode>,
+    embedded_profile_ids: &[String],
 ) -> serde_json::Value {
     let backends: Vec<serde_json::Value> = report
         .backends
@@ -5552,6 +5565,7 @@ fn preflight_json(
                 "confidence": report.primary_family.confidence,
             },
             "backends": backends,
+            "embedded_bmc_profiles": embedded_profile_ids,
         }),
     );
     if let Some(summary) = boot_mode {
@@ -6900,6 +6914,7 @@ fn preflight_panel_lines(
     palette: &crate::style::Palette,
     report: &PreflightReport,
     project_mode_summary: Option<&ProjectBootMode>,
+    embedded_profile_ids: &[String],
     mut lines: Vec<String>,
 ) -> Vec<String> {
     if report.primary_family.family_id == "unknown" {
@@ -6930,6 +6945,14 @@ fn preflight_panel_lines(
         lines.push(format!(
             "{dot} boot mode: {mode}  {}",
             palette.muted(format!("— {}", summary.reason()))
+        ));
+    }
+
+    for id in embedded_profile_ids {
+        lines.push(format!(
+            "{} {}",
+            palette.dot_muted(),
+            preflight_embedded_profile_line(palette, id)
         ));
     }
 
@@ -6967,6 +6990,14 @@ fn preflight_panel_lines(
         }
     }
     lines
+}
+
+/// The explicit-selection hint shown when a project's input digest exactly
+/// matches a compiled-in BMC profile. Reporting a match never applies it.
+fn preflight_embedded_profile_line(palette: &crate::style::Palette, id: &str) -> String {
+    palette.info(format!(
+        "embedded BMC profile available: {id} (explicit --pack required)"
+    ))
 }
 
 /// The hand-off line after a preflight: name the best available backend when

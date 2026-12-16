@@ -87,13 +87,17 @@ See [LuaJIT bytecode](guides/binary-analysis.md#luajit-bytecode) for the reporte
 
 | Command | Purpose |
 | --- | --- |
-| `preflight` | Rank emulator backends and host readiness |
+| `preflight` | Rank emulator backends and host readiness and report embedded BMC profile IDs on exact input hash match |
 | `emulate` | Start, inspect, or stop a firmware runtime |
 | `rehost`, `experiment`, `rehosting-trace` | Match, validate, and explain rehosting recipes and experiments; record pinned external campaign replays |
 | `debug`, `observe` | Inspect runtime processes, services, networking, shells, maps, monitors, and GDB surfaces |
 | `instrument-hooks`, `trace-ingest`, `probe` | Configure QEMU hooks, ingest traces, and compare runtime events with static findings |
 | `discover`, `hsm` | Produce family-scoped leads and query derived state-machine models |
 | `benchmark` | Score and report analysis and emulation benchmarks |
+
+Preflight leaves backend ranking and profile selection unchanged. Pass a profile ID to `--pack` to apply an embedded BMC profile. See [BMC emulation](bmc-emulation.md#profiles-and-input-identities) for the preflight output and profile IDs.
+
+`fat rehost match <project> --include-embedded` is an opt-in that reports exact input matches against embedded profiles.
 
 `fat experiment external validate` checks the pinned setup, replay input,
 retained evidence, and cleanup contract for a campaign owned by another engine.

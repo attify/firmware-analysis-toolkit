@@ -103,6 +103,7 @@ Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 Derived AMI FMH partition mapping stays separate from the raw flash layout.
 
 `bootloader inspect` and project `preflight` share `ProjectBootMode`. Keep the plain, panel and JSON views aligned. Signal-only preflight omits `boot_mode`.
+Gate embedded BMC profile IDs on an exact input hash match. Keep preflight backend selection unchanged. Use an explicit `--pack` to select an embedded profile.
 
 Raw bootloader text analysis stores assignments in `BootloaderSnapshot.raw_env_hints`; these are unvalidated strings, not boot-policy findings or emulation inputs. Keep imported/legacy `env_variables` separate from those hints and from `BootEnvScan` CRC-validated regions. Older snapshots must remain readable.
 
