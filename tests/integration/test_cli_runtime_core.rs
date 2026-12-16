@@ -23,6 +23,51 @@ use fat_core::staging::{StagingManifest, StagingStrategy};
 use fat_core::target_model::TargetModel;
 use fat_core::targets::derive_target_id;
 
+// Keep both sockets alive for as long as the returned guard lives: the client's ephemeral
+// local port stays reserved with no listener on it, so the runtime probe gets connect-refused.
+struct NoListenerPort {
+    _listener: TcpListener,
+    _client: TcpStream,
+    port: u16,
+}
+
+fn no_listener_port() -> NoListenerPort {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
+    let client =
+        TcpStream::connect(listener.local_addr().expect("listener addr")).expect("loopback client");
+    let port = client.local_addr().expect("client addr").port();
+    NoListenerPort {
+        _listener: listener,
+        _client: client,
+        port,
+    }
+}
+
+fn service_launch_manifest(name: &str, pid: u32, command: &str, port: u16) -> String {
+    let uri = format!("http://127.0.0.1:{port}");
+    serde_json::json!({
+        "endpoints": [{
+            "kind": "service",
+            "name": name,
+            "host": "127.0.0.1",
+            "port": port,
+            "target_port": 80,
+            "uri": uri,
+        }],
+        "processes": [{
+            "pid": pid,
+            "command": command,
+            "source_kind": "service-launch-manifest",
+        }],
+        "services": [{
+            "name": name,
+            "endpoint": uri,
+            "source_kind": "service-launch-manifest",
+        }],
+    })
+    .to_string()
+}
+
 #[test]
 fn fat_cli_still_exposes_the_existing_top_level_command_family() {
     let output = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -589,9 +634,11 @@ fn fat_emulate_auto_persists_service_first_selection_trace_when_service_is_viabl
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest("uhttpd", 77, "/usr/sbin/uhttpd -f", no_listener.port);
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18080,\"target_port\":80,\"uri\":\"http://127.0.0.1:18080\"}],\"processes\":[{\"pid\":77,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18080\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!("#!/bin/sh\nprintf '%s\\n' '{manifest}'\nexit 0\n"),
     );
     let qemu_path = path_dir.path().join("qemu-system-arm");
     std::fs::write(
@@ -769,9 +816,11 @@ fn fat_rehosting_trace_reports_logical_selection_and_attempt_order() {
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest("uhttpd", 78, "/usr/sbin/uhttpd -f", no_listener.port);
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18080,\"target_port\":80,\"uri\":\"http://127.0.0.1:18080\"}],\"processes\":[{\"pid\":78,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18080\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!("#!/bin/sh\nprintf '%s\\n' '{manifest}'\nexit 0\n"),
     );
     let qemu_path = path_dir.path().join("qemu-system-arm");
     std::fs::write(
@@ -2459,9 +2508,11 @@ fn fat_emulate_persists_service_staging_and_confidence_records() {
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest("uhttpd", 79, "/usr/sbin/uhttpd -f", no_listener.port);
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18080,\"target_port\":80,\"uri\":\"http://127.0.0.1:18080\"}],\"processes\":[{\"pid\":79,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18080\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!("#!/bin/sh\nprintf '%s\\n' '{manifest}'\nexit 0\n"),
     );
     make_executable_with_contents(
         path_dir.path().join("qemu-system-arm"),
@@ -2982,19 +3033,16 @@ fn fat_emulate_system_trace_records_firmadyne_selection_detail_when_requested() 
 
 #[test]
 fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
-    // Retain the client socket: its bound ephemeral port stays reserved with no listener, so the probe gets connect-refused.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
-    let client =
-        TcpStream::connect(listener.local_addr().expect("listener addr")).expect("loopback client");
-    let host_port = client.local_addr().expect("client addr").port();
-    let endpoint_uri = format!("http://127.0.0.1:{host_port}");
+    let no_listener = no_listener_port();
+    let endpoint_uri = format!("http://127.0.0.1:{}", no_listener.port);
+    let manifest = service_launch_manifest("uhttpd", 77, "/usr/sbin/uhttpd -f", no_listener.port);
 
     let path_dir = tempdir().expect("path dir");
     let qemu_args_log = path_dir.path().join("qemu-user.args");
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{{\"endpoints\":[{{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":{host_port},\"target_port\":80,\"uri\":\"{endpoint_uri}\"}}],\"processes\":[{{\"pid\":77,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}}],\"services\":[{{\"name\":\"uhttpd\",\"endpoint\":\"{endpoint_uri}\",\"source_kind\":\"service-launch-manifest\"}}]}}'\nexit 0\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{manifest}'\nexit 0\n"
         ),
     );
 
@@ -3147,9 +3195,18 @@ fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
 fn fat_emulate_persists_process_chain_artifact_for_expected_service() {
     let path_dir = tempdir().expect("path dir");
     let qemu_args_log = path_dir.path().join("qemu-user-process-chain.args");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest(
+        "alphapd",
+        91,
+        "/usr/sbin/alphapd -f /etc/alphapd.conf",
+        no_listener.port,
+    );
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"alphapd\",\"host\":\"127.0.0.1\",\"port\":18081,\"target_port\":80,\"uri\":\"http://127.0.0.1:18081\"}],\"processes\":[{\"pid\":91,\"command\":\"/usr/sbin/alphapd -f /etc/alphapd.conf\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"alphapd\",\"endpoint\":\"http://127.0.0.1:18081\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{manifest}'\nexit 0\n"
+        ),
     );
 
     let projects_dir = tempdir().expect("projects dir");
@@ -3484,9 +3541,13 @@ fn fat_emulate_process_chain_requires_expected_process_role() {
 fn fat_emulate_repair_retry_creates_missing_device_node_and_retries_service_runner() {
     let path_dir = tempdir().expect("path dir");
     let qemu_args_log = path_dir.path().join("qemu-user-repair.args");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest("uhttpd", 88, "/usr/sbin/uhttpd -f", no_listener.port);
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprev=\"\"\nsysroot=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-L\" ]; then sysroot=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$@\" >> \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nif [ ! -e \"$sysroot/dev/ttyS0\" ]; then\n  printf 'missing /dev/ttyS0 while bootstrapping the guest\\n' >&2\n  exit 7\nfi\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18080,\"target_port\":80,\"uri\":\"http://127.0.0.1:18080\"}],\"processes\":[{\"pid\":88,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18080\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nprev=\"\"\nsysroot=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-L\" ]; then sysroot=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$@\" >> \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nif [ ! -e \"$sysroot/dev/ttyS0\" ]; then\n  printf 'missing /dev/ttyS0 while bootstrapping the guest\\n' >&2\n  exit 7\nfi\nprintf '%s\\n' '{manifest}'\nexit 0\n"
+        ),
     );
 
     let projects_dir = tempdir().expect("projects dir");
@@ -3629,9 +3690,13 @@ fn fat_emulate_repair_retry_creates_missing_device_node_and_retries_service_runn
 fn fat_emulate_repair_retry_materializes_config_patch_and_retries() {
     let path_dir = tempdir().expect("path dir");
     let qemu_args_log = path_dir.path().join("qemu-user-repair-config.args");
+    let no_listener = no_listener_port();
+    let manifest = service_launch_manifest("uhttpd", 89, "/usr/sbin/uhttpd -f", no_listener.port);
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprev=\"\"\nsysroot=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-L\" ]; then sysroot=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$@\" >> \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nif [ ! -e \"$sysroot/etc/fat/repair-init.sh\" ]; then\n  printf 'wrong init path /sbin/init; retry with /etc/init.d/rcS and materialize /etc/fat/repair-init.sh\\n' >&2\n  exit 9\nfi\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18081,\"target_port\":80,\"uri\":\"http://127.0.0.1:18081\"}],\"processes\":[{\"pid\":89,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18081\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nprev=\"\"\nsysroot=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-L\" ]; then sysroot=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$@\" >> \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nif [ ! -e \"$sysroot/etc/fat/repair-init.sh\" ]; then\n  printf 'wrong init path /sbin/init; retry with /etc/init.d/rcS and materialize /etc/fat/repair-init.sh\\n' >&2\n  exit 9\nfi\nprintf '%s\\n' '{manifest}'\nexit 0\n"
+        ),
     );
 
     let projects_dir = tempdir().expect("projects dir");
