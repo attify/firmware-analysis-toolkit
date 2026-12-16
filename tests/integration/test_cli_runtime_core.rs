@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
@@ -2982,11 +2982,20 @@ fn fat_emulate_system_trace_records_firmadyne_selection_detail_when_requested() 
 
 #[test]
 fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
+    // Retain the client socket: its bound ephemeral port stays reserved with no listener, so the probe gets connect-refused.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
+    let client =
+        TcpStream::connect(listener.local_addr().expect("listener addr")).expect("loopback client");
+    let host_port = client.local_addr().expect("client addr").port();
+    let endpoint_uri = format!("http://127.0.0.1:{host_port}");
+
     let path_dir = tempdir().expect("path dir");
     let qemu_args_log = path_dir.path().join("qemu-user.args");
     make_executable_with_contents(
         path_dir.path().join("qemu-arm"),
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{\"endpoints\":[{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":18080,\"target_port\":80,\"uri\":\"http://127.0.0.1:18080\"}],\"processes\":[{\"pid\":77,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}],\"services\":[{\"name\":\"uhttpd\",\"endpoint\":\"http://127.0.0.1:18080\",\"source_kind\":\"service-launch-manifest\"}]}'\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAT_TEST_QEMU_USER_ARGS_LOG\"\nprintf '%s\\n' '{{\"endpoints\":[{{\"kind\":\"service\",\"name\":\"uhttpd\",\"host\":\"127.0.0.1\",\"port\":{host_port},\"target_port\":80,\"uri\":\"{endpoint_uri}\"}}],\"processes\":[{{\"pid\":77,\"command\":\"/usr/sbin/uhttpd -f\",\"source_kind\":\"service-launch-manifest\"}}],\"services\":[{{\"name\":\"uhttpd\",\"endpoint\":\"{endpoint_uri}\",\"source_kind\":\"service-launch-manifest\"}}]}}'\nexit 0\n"
+        ),
     );
 
     let projects_dir = tempdir().expect("projects dir");
@@ -3046,7 +3055,7 @@ fn fat_emulate_service_runner_executes_qemu_user_against_extracted_rootfs() {
         run.active_endpoints
             .iter()
             .any(|endpoint| endpoint.name == "uhttpd"
-                && endpoint.uri.as_deref() == Some("http://127.0.0.1:18080")),
+                && endpoint.uri.as_deref() == Some(endpoint_uri.as_str())),
         "expected persisted service endpoint, got {:?}",
         run.active_endpoints
     );
