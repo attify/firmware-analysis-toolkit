@@ -261,7 +261,7 @@ fn load_diagnostics_for_run(
     Ok(diagnostics)
 }
 
-fn run_status_label(status: fat_core::runs::RunStatus) -> &'static str {
+pub(crate) fn run_status_label(status: fat_core::runs::RunStatus) -> &'static str {
     match status {
         fat_core::runs::RunStatus::Created => "created",
         fat_core::runs::RunStatus::Queued => "queued",

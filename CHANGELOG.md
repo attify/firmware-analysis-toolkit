@@ -95,6 +95,9 @@
   runs and a structured terminal report; `--full` expands capped rows and is
   now supported on `crypto-extract`.
 
+- `emulate` prints a compact failure reason for each launch attempt, including
+  fallback and restart attempts, instead of a large generic run view.
+
 ### Fixed
 
 - `search --all-files` searches text files line by line and raw binary files as

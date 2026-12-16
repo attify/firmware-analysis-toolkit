@@ -1980,18 +1980,57 @@ fn persist_failed_launch(
         failed.session_record().session_id.as_str(),
         failed.run_record().run_id.as_str(),
     )?;
-    println!(
-        "{}diagnostics: 1",
-        render_runtime_view(
-            "",
-            &crate::run_cmd::RuntimeView {
-                session: failed.session_record().clone(),
-                run: failed.run_record().clone(),
-                diagnostics: vec![bound_diagnostic],
-            }
-        )
-    );
+    let view = crate::run_cmd::RuntimeView {
+        session: failed.session_record().clone(),
+        run: failed.run_record().clone(),
+        diagnostics: vec![bound_diagnostic],
+    };
+    print!("{}", render_failed_launch_attempt(&view));
     Ok(())
+}
+
+/// Render one failed launch attempt for the terminal: the persisted identity
+/// and selected backend/substrate, then the first diagnostic's reason, bounded
+/// by blank lines so consecutive attempts stay readable. Status, stop and
+/// success keep the full runtime view; no JSON or machine output changes.
+fn render_failed_launch_attempt(view: &crate::run_cmd::RuntimeView) -> String {
+    let session = &view.session;
+    let run = &view.run;
+    let mut output = String::new();
+    output.push_str(&format!("session: {}\n", session.session_id));
+    output.push_str(&format!("run: {}\n", run.run_id));
+    output.push_str(&format!("recipe: {}\n", run.recipe_id));
+    output.push_str(&format!("backend: {}\n", run.backend_driver));
+    output.push_str(&format!("substrate: {}\n", run.substrate_kind.as_str()));
+    output.push_str(&format!("status: {}\n", session.status.as_str()));
+    output.push_str(&format!("session status: {}\n", session.status.as_str()));
+    output.push_str(&format!(
+        "run status: {}\n",
+        crate::run_cmd::run_status_label(run.status)
+    ));
+    output.push_str(&format!("diagnostics: {}\n", view.diagnostics.len()));
+    if let Some(reason) = view
+        .diagnostics
+        .first()
+        .map(|diagnostic| diagnostic.summary.trim())
+        .filter(|reason| !reason.is_empty())
+    {
+        output.push('\n');
+        for (index, line) in crate::terminal_text::wrap(reason, 80, false)
+            .iter()
+            .enumerate()
+        {
+            if index == 0 {
+                output.push_str("failure reason: ");
+            } else {
+                output.push_str("                ");
+            }
+            output.push_str(line);
+            output.push('\n');
+        }
+        output.push('\n');
+    }
+    output
 }
 
 fn rebind_diagnostic_to_run(diagnostic: &DiagnosticRecord, run_id: &str) -> DiagnosticRecord {
@@ -4878,6 +4917,151 @@ mod tests {
             .contains(plan.requested_session_id.as_str()));
         assert!(diagnostic.summary.contains("--session-id"));
         assert!(diagnostic.summary.contains("--gc"));
+    }
+
+    fn failed_attempt_view(
+        backend: &str,
+        substrate: fat_core::runs::SubstrateKind,
+        reason: &str,
+    ) -> crate::run_cmd::RuntimeView {
+        let session = fat_core::sessions::SessionRecord::new(
+            "project",
+            "target",
+            "goal",
+            "emulate",
+            fat_core::sessions::SessionOrigin::Manual,
+            "2026-01-01T00:00:00Z",
+        )
+        .with_status(SessionStatus::Degraded);
+        let run = fat_core::runs::RunRecord::new(
+            session.session_id.clone(),
+            "recipe",
+            backend,
+            substrate,
+            1,
+            fat_core::runs::RunOrigin::Manual,
+        )
+        .with_status(fat_core::runs::RunStatus::Failed);
+        let diagnostic = fat_core::diagnostics::DiagnosticRecord::new(
+            run.run_id.clone(),
+            fat_core::diagnostics::DiagnosticPhase::Launch,
+            fat_core::diagnostics::DiagnosticOwner::BackendDriver,
+            fat_core::diagnostics::DiagnosticClass::LaunchFailed,
+            None,
+            fat_core::diagnostics::DiagnosticSeverity::High,
+            fat_core::diagnostics::DiagnosticConfidence::High,
+            fat_core::diagnostics::DiagnosticActionability::RequiresBackendFix,
+            reason,
+            vec![],
+            vec![],
+            vec![],
+        );
+        crate::run_cmd::RuntimeView {
+            session,
+            run,
+            diagnostics: vec![diagnostic],
+        }
+    }
+
+    #[test]
+    fn failed_launch_attempt_is_compact_and_states_reason_once() {
+        let view = failed_attempt_view(
+            "qemu-direct",
+            fat_core::runs::SubstrateKind::NativeHost,
+            "no executable service or fat-qemu-direct wrapper for linux-router-mips",
+        );
+        let output = super::render_failed_launch_attempt(&view);
+        for label in [
+            "session:",
+            "run:",
+            "recipe:",
+            "backend: qemu-direct",
+            "substrate: native-host",
+            "status: degraded",
+            "session status: degraded",
+            "run status: failed",
+        ] {
+            assert!(output.contains(label), "{output}");
+        }
+        let reason_text =
+            "failure reason: no executable service or fat-qemu-direct wrapper for linux-router-mips";
+        assert_eq!(output.matches(reason_text).count(), 1, "{output}");
+        assert_eq!(output.matches("diagnostics:").count(), 1, "{output}");
+        assert!(!output.contains("supervision mode:"), "{output}");
+        assert!(!output.contains("active endpoints:"), "{output}");
+    }
+
+    #[test]
+    fn multiple_failed_launch_attempts_keep_backend_reason_order() {
+        let first = failed_attempt_view(
+            "qemu-direct",
+            fat_core::runs::SubstrateKind::NativeHost,
+            "no executable service or fat-qemu-direct wrapper",
+        );
+        let second = failed_attempt_view(
+            "emux",
+            fat_core::runs::SubstrateKind::DockerEngine,
+            "EMUX reference recipe unavailable: missing FAT_EMUX_DIR",
+        );
+        let combined = format!(
+            "{}{}",
+            super::render_failed_launch_attempt(&first),
+            super::render_failed_launch_attempt(&second),
+        );
+        let first_backend = combined
+            .find("backend: qemu-direct")
+            .expect("first backend");
+        let first_reason = combined
+            .find("failure reason: no executable service")
+            .expect("first reason");
+        let second_backend = combined.find("backend: emux").expect("second backend");
+        let second_reason = combined
+            .find("failure reason: EMUX reference recipe unavailable")
+            .expect("second reason");
+        assert!(
+            first_backend < first_reason
+                && first_reason < second_backend
+                && second_backend < second_reason,
+            "{combined}"
+        );
+        assert_eq!(combined.matches("session:").count(), 2, "{combined}");
+        assert_eq!(combined.matches("diagnostics:").count(), 2, "{combined}");
+    }
+
+    #[test]
+    fn failed_launch_attempt_ignores_blank_reason_and_wraps_long_one() {
+        let blank = failed_attempt_view(
+            "firmae",
+            fat_core::runs::SubstrateKind::ManagedLinuxVm,
+            "  \n ",
+        );
+        let output = super::render_failed_launch_attempt(&blank);
+        assert!(!output.contains("failure reason:"), "{output}");
+        assert!(!output.contains("\n\n"), "{output}");
+        assert_eq!(output.lines().count(), 9, "{output}");
+
+        let padded = failed_attempt_view(
+            "firmae",
+            fat_core::runs::SubstrateKind::ManagedLinuxVm,
+            "  FirmAE upstream recipe unavailable: missing FAT_FIRMAE_UPSTREAM_BRAND  ",
+        );
+        let output = super::render_failed_launch_attempt(&padded);
+        let reason_text =
+            "failure reason: FirmAE upstream recipe unavailable: missing FAT_FIRMAE_UPSTREAM_BRAND\n";
+        assert_eq!(output.matches(reason_text).count(), 1, "{output}");
+
+        let long = failed_attempt_view(
+            "firmae",
+            fat_core::runs::SubstrateKind::ManagedLinuxVm,
+            &format!("fat-emulate: {}", "x".repeat(100)),
+        );
+        let output = super::render_failed_launch_attempt(&long);
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("                x")),
+            "wrapped continuation is indented: {output}"
+        );
     }
 
     #[test]
