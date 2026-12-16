@@ -25,6 +25,9 @@
 
 - `inspect symbols` lists ELF symbols with byte sizes, section and region filters, batched name input, bounded hex previews, demangling, and two-file symbol diffs. The default table shows the 25 largest symbols and hides zero-size, absolute, and undefined entries. Use `--all` to see every match or `--limit N` to set the row count. CSV, JSONL, and JSON include every match by default. Totals count shared bytes once per section and exclude absolute and undefined entries. Text diffs list only changed, added, and removed symbols.
 
+- `fat inspect luajit <file> [--json]` statically inspects LuaJIT version-1
+  bytecode dumps without executing them. `--file` is also accepted.
+
 ### Changed
 
 - Shared width-aware terminal report presentation (`Report`, bordered tables,

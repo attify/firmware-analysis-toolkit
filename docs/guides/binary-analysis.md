@@ -44,6 +44,36 @@ CSV, JSONL and `--json` include every matching entry by default. An explicit `--
 
 Text diffs list changed, added and removed symbols. JSON diffs keep unchanged rows and use `elf-symbol-diff/v1`.
 
+## LuaJIT bytecode
+
+```bash
+fat inspect luajit ./usr/lib/lua/web.ljbc
+fat inspect luajit ./usr/lib/lua/web.ljbc --json
+```
+
+`--file <path>` is accepted as an alternative to the positional path, matching the other `inspect` commands.
+
+`inspect luajit` is a read-only parser for LuaJIT version-1 dumps (`1b 4c 4a 01`, as written by LuaJIT 2.0 `string.dump`). It reports the chunk name when present, dump flags, prototype count, and for each prototype the record offset and size, parameter count, frame size, upvalue and stored-instruction counts, plus string and numeric constants with their file offsets. Instruction counts are the exact `numbcU` values stored in the file. The CLI labels them "Stored instructions" and adds no synthetic function header.
+
+Integer constants use their signed 32-bit value. Doubles are reconstructed from the two stored ULEB128 words. Template tables, child-prototype references, FFI cdata, and debug data are skipped structurally. Child references must resolve to exactly one root prototype.
+
+Text tables show up to 25 constants per prototype and note how many rows were omitted. `--json` stays complete.
+
+No bytecode instruction is decoded, loaded, or executed. Other versions are rejected with `unsupported_version`. Truncated, corrupt, or trailing data exits non-zero. The `--json` error looks like this.
+
+```json
+{
+  "schema_version": "luajit-inspect/v1",
+  "error": {
+    "kind": "unsupported_version",
+    "message": "LuaJIT bytecode version 2; only version 1 is supported",
+    "offset": 3
+  }
+}
+```
+
+Offsets are byte offsets into the inspected file. Non-UTF8 string bytes render as U+FFFD in JSON. Control bytes stay escaped in the terminal view.
+
 ## Decompile one function
 
 ```bash

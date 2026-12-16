@@ -86,6 +86,7 @@ mod kernel_cmd;
 mod known_container;
 mod launch_guard;
 mod list_cmd;
+mod luajit_report;
 mod mcu_report;
 mod observe_cmd;
 mod patch_check_cmd;
@@ -2365,6 +2366,16 @@ enum InspectCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Statically inspect a LuaJIT version-1 bytecode dump without executing it.
+    Luajit {
+        /// Path to the LuaJIT version-1 bytecode dump
+        file: Option<PathBuf>,
+        /// Same input as the positional argument, for consistency with other inspect commands
+        #[arg(long = "file", conflicts_with = "file", value_name = "FILE")]
+        file_flag: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
@@ -3285,6 +3296,14 @@ fn run() -> DynResult<()> {
                 max_results,
                 json,
             } => inspect_cmd::run_svd_rank(&file, &svd_corpus, max_results, json),
+            InspectCommand::Luajit {
+                file,
+                file_flag,
+                json,
+            } => luajit_report::run(
+                &file.or(file_flag).ok_or("a LuaJIT dump path is required")?,
+                json,
+            ),
         },
         Some(Command::InspectHandoff { file, json }) => inspect_handoff_cmd::run(&file, json),
         Some(Command::BundleReality { file, json }) => bundle_reality_cmd::run(&file, json),

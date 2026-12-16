@@ -160,6 +160,10 @@ name = "test_inspect_svd_rank_cli"
 path = "../../tests/integration/test_inspect_svd_rank_cli.rs"
 
 [[test]]
+name = "test_inspect_luajit_cli"
+path = "../../tests/integration/test_inspect_luajit_cli.rs"
+
+[[test]]
 name = "test_bundle_reality_cli"
 path = "../../tests/integration/test_bundle_reality_cli.rs"
 

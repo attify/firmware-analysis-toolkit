@@ -14,6 +14,7 @@ pub mod fit;
 pub mod image_measurements;
 pub mod inventory;
 pub mod loader;
+pub mod luajit;
 pub mod mcu;
 pub mod mcu_code;
 pub mod mcu_family;
