@@ -41,6 +41,7 @@
 - `observe net` and `debug suggest` show UTC times and keep IDs in JSON.
   Network reports label recorded readiness in text and include each matched
   endpoint's `recorded_state` in JSON.
+- `inspect bmc` reports static AMI FMH partition names, offsets, sizes, and derived MTD mapping.
 - `inspect bmc` groups matching environment values and puts the FIT
   configuration and components together. `rehost profiles list` labels
   profile names, boot modes and machines.

@@ -50,6 +50,18 @@ A supplied region that has no valid environment is reported in JSON diagnostics.
 
 Existing snapshots still load. Their `env_variables` remain available for imported emulation settings; the inspector labels these as imported/legacy values with CRC not checked. Rerun `fat analyze` to replace an older raw-string-derived snapshot with the separated hint model.
 
+## FMH partition map
+
+Some AMI SP-X images store `$MODULE$` flash module headers (FMHs) at erase-block boundaries. When FAT finds at least one valid header describing a file-system or cache module, `fat inspect bmc` reports a derived partition map in a separate **FMH partition map (derived)** text section and in `fmh_partitions.partitions` in JSON. The raw offset layout in `layout` is unchanged.
+
+Each JSON partition records `name`, `offset` (flash byte offset), `size` (bytes), `mtd_block` (derived MTD block index) and `module_type`. For this AMI SP-X layout, `mtdblock0` represents the full flash, so the derived map starts modules at `mtdblock1` and follows image order. Only module types `0x07`, `0x10`, `0x11`, `0x12`, `0x60`, `0x61` and `0x70` are mapped. Other modules, such as kernels, are skipped.
+
+A normal FMH is a packed 64-byte little-endian structure holding the `$MODULE$` signature, version, declared header size, allocated size, module name, type, location and size, an additive byte checksum that sums to zero, and a `0x55aa` terminator. The layout follows AMI's [`003-mtd_spx_fmh_parser.patch`](https://github.com/ami-megarac/OSSW-v12-update-7.01/blob/main/Core/Modified_OpenSource/Kernel_5_amiext-src/003-mtd_spx_fmh_parser.patch) and its `fmh.h` / `fmhcore.c` counterparts. FAT accepts headers with a declared size of 64 bytes, major version 1, and an allocation of at least 64 bytes that ends inside the image. The module payload must be nonempty and lie within that allocation.
+
+For version 1.8 and newer, `Module_Location` is an image-absolute offset. For earlier versions it is relative to the sector holding the header. FAT treats a signature inside an allocation already claimed by an accepted header as module data. Names have raw terminal control characters removed. The mapping is static. No boot argument, environment value, or firmware selection selects an active image, and the input is never modified.
+
+Headers that fail signature, terminator, checksum, size, version, allocation, or bounds checks are skipped and recorded as bounded, non-fatal notes in `diagnostics` (also in SARIF properties). A malformed table never fails the command or produces a warning finding. When an image has no `$MODULE$` header at all, text and JSON output are unchanged and no diagnostic is added.
+
 ## Platform and trust markers
 
 OpenBMC/MegaRAC strings and ASPEED compatible strings are independently located evidence. Generic `fwmap`, `sig_table`, and `AdaptiveModules` markers do not establish a vulnerable parser, a reachable update path, or a specific CVE. Raw-string matches are labeled as markers, including their offsets.

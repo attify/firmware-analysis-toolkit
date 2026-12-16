@@ -97,6 +97,8 @@ Legacy tables may lack MD5; a valid MD5 is table integrity, not authenticity.
 
 `fat_analyze::boot_env` owns bounded, CRC-validated raw environment discovery. Region sizes include their headers; preserve offsets, CRC byte order, and redundant flags without selecting an active environment. `fat_analyze::bmc` assembles layout, FIT, environment and located marker evidence. `fat_cli::bmc_cmd` renders text, JSON and SARIF from the same model; presentation flags never change analysis.
 
+Derived AMI FMH partition mapping stays separate from the raw flash layout.
+
 `bootloader inspect` and project `preflight` share `ProjectBootMode`. Keep the plain, panel and JSON views aligned. Signal-only preflight omits `boot_mode`.
 
 Raw bootloader text analysis stores assignments in `BootloaderSnapshot.raw_env_hints`; these are unvalidated strings, not boot-policy findings or emulation inputs. Keep imported/legacy `env_variables` separate from those hints and from `BootEnvScan` CRC-validated regions. Older snapshots must remain readable.

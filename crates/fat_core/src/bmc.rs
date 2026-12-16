@@ -16,6 +16,8 @@ pub struct BmcInspectionReport {
     pub trust_markers: Vec<LocatedMarker>,
     pub findings: Vec<BmcFinding>,
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmh_partitions: Option<FmhPartitionTable>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,4 +45,18 @@ pub struct BmcFinding {
     pub offset: u64,
     pub length: u64,
     pub node_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FmhPartitionTable {
+    pub partitions: Vec<FmhPartition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FmhPartition {
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+    pub mtd_block: u32,
+    pub module_type: u16,
 }

@@ -25,13 +25,13 @@ For firmware with case-distinct names, create the project on a case-sensitive vo
 | Command | Purpose |
 | --- | --- |
 | `inspect` | Inspect headers, layout, carved artifacts, BMC flash, or bare-metal metadata |
-| `inspect bmc` | Report FIT authentication metadata, located platform markers, and CRC-valid U-Boot environments from raw flash |
+| `inspect bmc` | Report FIT authentication metadata, located platform markers, CRC-valid U-Boot environments, and static AMI FMH partitions with derived MTD mapping from raw flash |
 | `inspect update`, `inspect envelope` | Build update-envelope and trust-path evidence |
 | `detect-encryption`, `compare` | Measure opaque wrappers and compare envelope boundaries |
 | `diff role`, `diff firmware` | Compare binaries by role or projects across filesystem, configuration, and binary layers |
 | `bootloader` | Inspect bootloader images, environments, handoff, and sessions |
 
-`fat inspect bmc --file flash.mtd --details` expands the text report. Use `--json` or `--sarif` for structured output and `--fail-on-warning` to emit the report before returning a failing status for warning/error findings. Both `--env-offset` and `--env-size` are required for an explicit environment region. See [BMC inspection](bmc-inspection.md) for search bounds and the distinction between signature metadata and boot enforcement.
+`fat inspect bmc --file flash.mtd --details` expands the text report. Use `--json` or `--sarif` for structured output and `--fail-on-warning` to emit the report before returning a failing status for warning/error findings. Both `--env-offset` and `--env-size` are required for an explicit environment region. See [BMC inspection](bmc-inspection.md) for search bounds, the FMH partition map, and the distinction between signature metadata and boot enforcement.
 
 ### ESP-IDF partition tables
 

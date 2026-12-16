@@ -11,6 +11,7 @@ pub mod engine;
 pub mod esp_partition;
 pub mod firmware_formats;
 pub mod fit;
+pub mod fmh;
 pub mod image_measurements;
 pub mod inventory;
 pub mod loader;
