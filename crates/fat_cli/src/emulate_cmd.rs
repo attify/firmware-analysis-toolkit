@@ -4789,8 +4789,8 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("cannot read"), "{error}");
-        assert!(error.contains(session_id.as_str()), "{error}");
+        assert!(error.contains("cannot read"));
+        assert!(error.contains(session_id.as_str()));
     }
 
     #[test]
@@ -4815,7 +4815,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("overflow"), "{error}");
+        assert!(error.contains("overflow"));
     }
 
     #[test]
