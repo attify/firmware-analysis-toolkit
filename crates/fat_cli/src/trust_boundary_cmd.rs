@@ -99,6 +99,7 @@ fn render_report(report: &TrustBoundaryReport) {
         let rows = dependency_chain_rows(&report.dependency_chains, palette);
         view.table(&["Binary", "Library", "Symbols"], &rows);
     }
+
     println!("{}", view.finish());
 }
 
@@ -349,6 +350,7 @@ fn render_trust_map_report(report: &TrustBoundaryReport) {
         let rows = dependency_chain_rows(&trust_map.dependency_chains, palette);
         view.table(&["Binary", "Library", "Symbols"], &rows);
     }
+
     println!("{}", view.finish());
 }
 

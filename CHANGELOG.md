@@ -64,7 +64,6 @@
 
 ### Fixed
 
-- `trust-map` and `trust-boundary` print their text reports again.
 - `search --all-files` searches text files line by line and raw binary files as
   printable strings with byte offsets.
 
@@ -133,6 +132,8 @@
 
 - A native BMC session restarted after `--stop` with the same `--session-id`
   uses a new run and staging.
+- `trust-map`, `update-path`, and `trust-boundary` now print their text reports
+  to stdout.
 
 ## [2.1.0]
 
