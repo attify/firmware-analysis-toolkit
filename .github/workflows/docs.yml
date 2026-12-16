@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - "book.toml"
+      - "crates/fat_plugin_api/README.md"
       - "docs/**"
       - "theme/**"
       - "INSTALL.md"
@@ -22,6 +23,7 @@ on:
   pull_request:
     paths:
       - "book.toml"
+      - "crates/fat_plugin_api/README.md"
       - "docs/**"
       - "theme/**"
       - "INSTALL.md"
