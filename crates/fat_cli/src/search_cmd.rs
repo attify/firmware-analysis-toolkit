@@ -1,14 +1,15 @@
 use crate::report::Report;
 use crate::schema_versions;
 use crate::style::Palette;
+use crate::terminal_text::escape_controls;
 use clap::ValueEnum;
-use fat_taint::shell_scan::{script_evidence, shell_shebang_line, ScriptEvidence};
+use fat_taint::shell_scan::{read_script_evidence, ScriptEvidence};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
@@ -33,7 +34,6 @@ const TEXT_DETECTION_SAMPLE_BYTES: usize = 8192;
 const TEXT_DETECTION_MIN_RATIO: f64 = 0.85;
 const TEXT_SNIPPET_LIMIT: usize = 160;
 const SEARCH_SECTION_DIVIDER: &str = "────────────────────────────────────────────────────────────";
-const SHEBANG_PREFIX_BYTES: usize = 256;
 const BUILTIN_PROFILES: &[(&str, &str)] = &[
     (
         "credentials",
@@ -91,7 +91,6 @@ pub enum SearchSubject {
 pub struct ScriptSearchRequest<'a> {
     pub rootfs: &'a Path,
     pub path: Option<&'a Path>,
-    pub discover_rootfs: bool,
     pub color: Option<&'a str>,
     pub progress: &'a str,
     pub summary: bool,
@@ -146,10 +145,9 @@ pub struct ScriptSearchReport {
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct ScriptMatch {
     pub path: String,
+    #[serde(flatten)]
     pub evidence: ScriptEvidence,
     pub size_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shebang: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -444,12 +442,9 @@ pub fn search_scripts(request: &ScriptSearchRequest<'_>) -> DynResult<ScriptSear
         )
     })?;
 
-    let (search_roots, mut files_skipped, path_filter, rootfs_candidates) = collect_search_roots(
-        &canonical_rootfs,
-        request.path,
-        true,
-        request.discover_rootfs,
-    )?;
+    // A nested filesystem must not hide scripts in sibling directories.
+    let (search_roots, mut files_skipped, path_filter, rootfs_candidates) =
+        collect_search_roots(&canonical_rootfs, request.path, true, false)?;
     let total_files = search_roots.len();
     let mut progress = SearchProgress::new(request.progress);
     progress.candidates(total_files);
@@ -458,40 +453,12 @@ pub fn search_scripts(request: &ScriptSearchRequest<'_>) -> DynResult<ScriptSear
 
     for (index, candidate) in search_roots.into_iter().enumerate() {
         let processed = index + 1;
-        let metadata = match fs::metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                files_skipped += 1;
-                progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
-                continue;
+        match inspect_script(&canonical_rootfs, &candidate) {
+            Ok(found) => {
+                files_scanned += 1;
+                scripts.extend(found);
             }
-        };
-        let classified = if candidate.extension().is_some_and(|ext| ext == "sh") {
-            Some((ScriptEvidence::Extension, None))
-        } else {
-            match read_prefix(&candidate) {
-                Ok(prefix) => script_evidence(&candidate, &prefix).map(|evidence| {
-                    let shebang = (evidence == ScriptEvidence::Shebang)
-                        .then(|| shell_shebang_line(&prefix))
-                        .flatten()
-                        .map(|line| String::from_utf8_lossy(line).into_owned());
-                    (evidence, shebang)
-                }),
-                Err(_) => {
-                    files_skipped += 1;
-                    progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
-                    continue;
-                }
-            }
-        };
-        files_scanned += 1;
-        if let Some((evidence, shebang)) = classified {
-            scripts.push(ScriptMatch {
-                path: rootfs_relative(&canonical_rootfs, &candidate),
-                evidence,
-                size_bytes: metadata.len(),
-                shebang,
-            });
+            Err(_) => files_skipped += 1,
         }
         progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
     }
@@ -504,7 +471,7 @@ pub fn search_scripts(request: &ScriptSearchRequest<'_>) -> DynResult<ScriptSear
         schema_version: schema_versions::SCRIPT_SEARCH_REPORT_V1,
         rootfs_path: request.rootfs.display().to_string(),
         rootfs_candidates,
-        discover_rootfs: request.discover_rootfs,
+        discover_rootfs: false,
         path_filter,
         files_scanned,
         files_skipped,
@@ -513,12 +480,15 @@ pub fn search_scripts(request: &ScriptSearchRequest<'_>) -> DynResult<ScriptSear
     })
 }
 
-fn read_prefix(path: &Path) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
-    let mut prefix = Vec::with_capacity(SHEBANG_PREFIX_BYTES);
-    file.take(SHEBANG_PREFIX_BYTES as u64)
-        .read_to_end(&mut prefix)?;
-    Ok(prefix)
+fn inspect_script(rootfs: &Path, path: &Path) -> io::Result<Option<ScriptMatch>> {
+    let Some(evidence) = read_script_evidence(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(ScriptMatch {
+        path: rootfs_relative(rootfs, path),
+        size_bytes: fs::metadata(path)?.len(),
+        evidence,
+    }))
 }
 
 pub fn search(request: &SearchRequest<'_>) -> DynResult<SearchReport> {
@@ -2120,15 +2090,12 @@ fn render_anchor_report(report: &SearchReport) {
 }
 
 fn render_scripts_report(report: &ScriptSearchReport, palette: Palette) -> String {
-    let name = crate::terminal_text::file_label(&report.rootfs_path);
+    let name = escape_controls(crate::terminal_text::file_label(&report.rootfs_path));
     let mut view = Report::with_palette(&format!("Shell scripts · {name}"), palette);
     let palette = view.palette();
-    view.kv("Root", &report.rootfs_path);
-    if !report.rootfs_candidates.is_empty() {
-        view.kv("Rootfs candidates", report.rootfs_candidates.join(", "));
-    }
+    view.kv("Root", escape_controls(&report.rootfs_path));
     if let Some(path_filter) = &report.path_filter {
-        view.kv("Path filter", path_filter);
+        view.kv("Path filter", escape_controls(path_filter));
     }
     view.kv(
         "Scanned",
@@ -2146,19 +2113,13 @@ fn render_scripts_report(report: &ScriptSearchReport, palette: Palette) -> Strin
         .scripts
         .iter()
         .map(|script| {
-            let evidence = match script.evidence {
-                ScriptEvidence::Extension => palette.info(ScriptEvidence::Extension.as_str()),
-                ScriptEvidence::Shebang => match script.shebang.as_deref() {
-                    Some(shebang) => format!(
-                        "{} {}",
-                        palette.info(ScriptEvidence::Shebang.as_str()),
-                        palette.code(shebang)
-                    ),
-                    None => palette.info(ScriptEvidence::Shebang.as_str()),
-                },
-            };
+            let mut evidence = palette.info(script.evidence.as_str());
+            if let ScriptEvidence::Shebang { shebang } = &script.evidence {
+                evidence.push(' ');
+                evidence.push_str(&palette.code(escape_controls(shebang)));
+            }
             vec![
-                palette.key(&script.path),
+                palette.key(escape_controls(&script.path)),
                 evidence,
                 palette.muted(format_size(script.size_bytes)),
             ]
@@ -2170,9 +2131,13 @@ fn render_scripts_report(report: &ScriptSearchReport, palette: Palette) -> Strin
 
 fn render_scripts_summary(report: &ScriptSearchReport) {
     for script in &report.scripts {
-        match &script.shebang {
-            Some(shebang) => println!("{}  {}  {}", script.path, script.evidence.as_str(), shebang),
-            None => println!("{}  {}", script.path, script.evidence.as_str()),
+        let path = escape_controls(&script.path);
+        let label = script.evidence.as_str();
+        match &script.evidence {
+            ScriptEvidence::Shebang { shebang } => {
+                println!("{path}  {label}  {}", escape_controls(shebang))
+            }
+            ScriptEvidence::Extension => println!("{path}  {label}"),
         }
     }
 }

@@ -950,7 +950,10 @@ enum Command {
     #[command(name = "search")]
     Search {
         /// Optional search preset: `scripts` finds shell scripts by .sh extension or first-line shell shebang.
-        #[arg(value_enum, value_name = "SUBJECT")]
+        #[arg(value_enum, value_name = "SUBJECT", conflicts_with_all = [
+            "include", "profiles", "case_insensitive", "exclude", "max", "min_len",
+            "context", "unique", "show_empty", "min_strength", "context_filter", "verbose",
+        ])]
         subject: Option<search_cmd::SearchSubject>,
         #[arg(long)]
         rootfs: PathBuf,
@@ -2971,19 +2974,12 @@ fn run() -> DynResult<()> {
             json,
         }) => {
             if let Some(search_cmd::SearchSubject::Scripts) = subject {
-                if include.is_some() || !profiles.is_empty() || !exclude.is_empty() {
-                    return Err(
-                        "fat search scripts classifies files by .sh extension or shell shebang and does not accept --include, --profile, or --exclude"
-                            .into(),
-                    );
-                }
                 if format != "text" {
                     return Err("fat search scripts supports --format text only".into());
                 }
                 search_cmd::run_scripts(search_cmd::ScriptSearchRequest {
                     rootfs: &rootfs,
                     path: path.as_deref(),
-                    discover_rootfs: !no_discover_rootfs,
                     color: color.as_deref(),
                     progress: &progress,
                     summary,

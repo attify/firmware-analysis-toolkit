@@ -24,15 +24,25 @@ fat graph export --rootfs "$rootfs" --profile inventory --format json > inventor
 fat search --rootfs "$rootfs" --profile credentials -I --context 2
 fat search --rootfs "$rootfs" --profile urls --json
 fat search --rootfs "$rootfs" --all-files --profile sinks
-fat search scripts --rootfs "$rootfs" --summary
 fat xref-search --rootfs "$rootfs" --help
 ```
 
 By default `search` inspects ELF binaries under discovered filesystem candidates. Add `--all-files` to scan every regular file, including scripts, configuration, and unknown binary containers such as LuaJIT bytecode. Text files are searched line by line while binary files are searched as printable strings with byte offsets. `-I` enables case-insensitive matching and `--context N` shows nearby strings. Built-in profiles include `credentials`, `urls`, `crypto`, `sinks`, and `debug`. JSON uses `search-report/v2`.
 
-Use `fat search scripts` to list shell scripts by `.sh` extension or first-line shell shebang without composing `--all-files` with a shebang regex. It accepts `--summary` for one line per script and `--json` for `script-search-report/v1`.
-
 `xref-search` resolves pointer or code references to the strings you found, which is usually the fastest route from a credential or URL to the binary that uses it.
+
+## Shell script inventory
+
+```bash
+fat search scripts --rootfs "$rootfs" --summary
+fat search scripts --rootfs "$rootfs" --path etc/init.d --json
+```
+
+The inventory visits every regular file under the supplied directory. If an extraction contains a nested system filesystem, a sibling app directory and a top-level update script, all three locations are in scope. Use `--path` to narrow the walk to one file or directory. String filters, context options and ranking flags are rejected.
+
+A `.sh` extension takes precedence. Other files need a first-line shell shebang, including forms such as `#!/usr/bin/env -S -u HOME bash` and `#!/bin/busybox ash`. Search reads up to 512 KiB of the first line and counts longer shebangs as skipped. It can list scripts with larger bodies. Shell audit and taint use the same classifier and limit the entire file to 512 KiB.
+
+The default table shows path, evidence and size. `--summary` escapes control characters to keep one line per script. `--json` uses `script-search-report/v1` and preserves the underlying path and shebang values.
 
 ## Startup intent
 

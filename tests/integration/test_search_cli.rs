@@ -1936,7 +1936,10 @@ fn fat_search_scripts_rejects_content_filters() {
     let output = run_search_scripts(temp.path(), &["--include", "boot"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("does not accept --include"), "{stderr}");
+    assert!(
+        stderr.contains("--include") && stderr.contains("cannot be used with"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1953,4 +1956,200 @@ fn fat_search_help_mentions_scripts_subject() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("SUBJECT"), "{stdout}");
     assert!(stdout.contains("scripts"), "{stdout}");
+}
+
+fn script_inventory(rootfs: &Path, args: &[&str]) -> Value {
+    let mut options = vec!["--json"];
+    options.extend_from_slice(args);
+    let output = run_search_scripts(rootfs, &options);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("script search JSON")
+}
+
+#[test]
+fn fat_search_scripts_scans_siblings_of_nested_roots_and_matches_shell_passes() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_script_fixture_file(root, "system/etc/version", "1");
+    for (path, first_line) in [
+        ("system/bin/boot", "#!/bin/sh"),
+        ("app/init/app.sh", "# no interpreter"),
+        ("update.sh", "# no interpreter"),
+        ("app/env", "#!/usr/bin/env -S -u HOME bash"),
+        ("app/busybox", "#!/usr/bin/env -S busybox ash"),
+        ("app/python", "#!/usr/bin/env -S -u sh python3"),
+    ] {
+        write_script_fixture_file(
+            root,
+            path,
+            &format!("{first_line}\nmode=$1\nsed -i \"s/x/$mode/g\" /etc/f.conf\n"),
+        );
+    }
+    let expected = [
+        "app/busybox",
+        "app/env",
+        "app/init/app.sh",
+        "system/bin/boot",
+        "update.sh",
+    ];
+    let inventory = script_inventory(root, &[]);
+    let paths: Vec<_> = inventory["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap().trim_start_matches('/'))
+        .collect();
+    assert_eq!(paths, expected);
+    assert_eq!(inventory["files_scanned"], 7);
+    assert_eq!(inventory["files_skipped"], 0);
+    assert_eq!(inventory["rootfs_candidates"], serde_json::json!(["/"]));
+    assert_eq!(inventory["discover_rootfs"], false);
+    assert_eq!(
+        inventory,
+        script_inventory(
+            root,
+            &["--all-files", "--no-discover-rootfs", "--format", "text"]
+        )
+    );
+    let scoped = script_inventory(root, &["--path", "app/init"]);
+    assert_eq!(scoped["script_count"], 1);
+    assert_eq!(scoped["scripts"][0]["path"], "/app/init/app.sh");
+
+    for args in [&["audit", "shell"][..], &["taint", "--lang", "shell"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args(args)
+            .args(["--json", "--rootfs"])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut scanned: Vec<_> = if args[0] == "audit" {
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["file"].as_str().unwrap())
+                .collect()
+        } else {
+            report
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["chain"][0]["binary"].as_str().unwrap())
+                .collect()
+        };
+        scanned.sort_unstable();
+        assert_eq!(scanned, expected, "{args:?}");
+    }
+}
+
+#[test]
+fn fat_search_scripts_distinguishes_eof_from_a_partial_interpreter() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let prefix = format!("#!{}/bin/sh", " ".repeat(247));
+    assert_eq!(prefix.len(), 256);
+    write_script_fixture_file(root, "at-eof", &prefix);
+    write_script_fixture_file(root, "not-shell", &format!("{prefix}ell\n"));
+    let long = format!("#!/usr/bin/env -S X={} bash", "a".repeat(280));
+    write_script_fixture_file(root, "long", &format!("{long}\nbody\n"));
+    let report = script_inventory(root, &[]);
+    assert_eq!(report["script_count"], 2, "{report}");
+    assert_eq!(report["scripts"][0]["path"], "/at-eof");
+    assert_eq!(report["scripts"][0]["shebang"], prefix);
+    assert_eq!(report["scripts"][1]["path"], "/long");
+    assert_eq!(report["scripts"][1]["shebang"], long);
+}
+
+#[cfg(unix)]
+#[test]
+fn fat_search_scripts_escapes_controls_only_for_display() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let shebang = "#!/bin/sh -e\r -x\t\x1b[31m";
+    write_script_fixture_file(root, "init", &format!("{shebang}\n"));
+    write_script_fixture_file(root, "my\nfile.sh", "echo hello");
+    let report = script_inventory(root, &[]);
+    assert_eq!(report["scripts"][0]["shebang"], shebang);
+    assert_eq!(report["scripts"][1]["path"], "/my\nfile.sh");
+    let output = run_search_scripts(root, &["--summary", "--color", "never"]);
+    assert!(output.status.success());
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(summary.lines().count(), 2, "{summary:?}");
+    assert!(summary.contains(r"/my\nfile.sh  extension"), "{summary:?}");
+    assert!(
+        summary.contains(r"#!/bin/sh -e\r -x\t\u{1b}[31m"),
+        "{summary:?}"
+    );
+    assert!(!summary.chars().any(|ch| ch.is_control() && ch != '\n'));
+    let panel = run_search_scripts(root, &["--color", "never"]);
+    assert!(panel.status.success());
+    let text = String::from_utf8(panel.stdout).unwrap();
+    assert!(text.contains(r"/my\nfile.sh"), "{text:?}");
+    assert!(!text.contains(['\r', '\t', '\x1b']), "{text:?}");
+}
+
+#[test]
+fn fat_search_scripts_rejects_ignored_options_even_with_explicit_defaults() {
+    let temp = tempdir().unwrap();
+    for flags in [
+        &["--profile", "sinks"][..],
+        &["--exclude", "app"],
+        &["--format", "anchor"],
+        &["--case-insensitive"],
+        &["--max", "20"],
+        &["--min-len", "4"],
+        &["--context", "0"],
+        &["--context", "2"],
+        &["--unique"],
+        &["--show-empty"],
+        &["--min-strength", "weak"],
+        &["--min-strength", "strong"],
+        &["--context-filter", "boilerplate"],
+        &["--verbose"],
+    ] {
+        let output = run_search_scripts(temp.path(), flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "accepted {flags:?}");
+        assert!(stderr.contains(flags[0]), "{flags:?}: {stderr}");
+    }
+}
+
+#[test]
+fn fat_search_scripts_bounds_only_the_shebang_and_counts_truncated_lines_as_skipped() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let limit = fat_taint::shell_scan::MAX_SCRIPT_BYTES as usize;
+    let at_limit = format!("#!{}/bin/sh", " ".repeat(limit - 9));
+    assert_eq!(at_limit.len(), limit);
+    write_script_fixture_file(root, "eof", &at_limit);
+    write_script_fixture_file(root, "newline", &format!("{at_limit}\nnext"));
+    write_script_fixture_file(root, "truncated", &format!("{at_limit}ell"));
+    write_script_fixture_file(
+        root,
+        "large-body",
+        &format!("#!/bin/sh\n{}", "x".repeat(limit)),
+    );
+    write_script_fixture_file(root, "large.sh", &"x".repeat(limit + 1));
+    let report = script_inventory(root, &[]);
+    assert_eq!(report["files_skipped"], 1);
+    assert_eq!(report["files_scanned"], 4);
+    let scripts = report["scripts"].as_array().unwrap();
+    let paths: Vec<_> = scripts
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/eof", "/large-body", "/large.sh", "/newline"]);
+    for i in [0, 3] {
+        assert_eq!(scripts[i]["shebang"].as_str().unwrap().len(), limit);
+    }
 }

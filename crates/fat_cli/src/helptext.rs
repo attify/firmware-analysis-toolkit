@@ -686,7 +686,7 @@ pub fn apply(root: &mut Command) {
     if let Some(cmd) = root.find_subcommand_mut("search") {
         configure(
             cmd,
-            Some("Search extracted firmware strings across binaries or all regular files"),
+            Some("Search extracted firmware strings or list shell scripts"),
             Some(SEARCH_AFTER),
             false,
         );
@@ -743,7 +743,7 @@ pub fn apply(root: &mut Command) {
                     "verbose",
                     "Show full execution metadata instead of compact triage header",
                 ),
-                ("summary", "Print one ranked summary line per matching file"),
+                ("summary", "Print one line per script or one ranked line per matching file"),
                 ("format", "Output format for human modes: text or anchor"),
                 (
                     "color",
@@ -2419,7 +2419,12 @@ Examples:
   fat search scripts --rootfs ./rootfs --path etc --json
 
 Scripts:
-  `fat search scripts` finds shell scripts by .sh extension or a shell shebang on the first line (sh, bash, ash, dash, hush, ksh, mksh, zsh, including env and BusyBox/ToyBox wrappers). It scans all regular files without requiring --include or --all-files. Extensionless files without a shebang are not inferred from content. JSON output uses script-search-report/v1.
+  fat search scripts --rootfs DIR [--path FILE_OR_DIR] [--summary] [--json]
+  Scans every regular file under DIR, including siblings of nested filesystems.
+  Matches .sh files or a first-line sh, bash, ash, dash, hush, ksh, mksh or zsh
+  shebang, including env, BusyBox and ToyBox wrappers. No content guessing.
+  --summary escapes controls and prints one line per script. --json emits
+  script-search-report/v1. String filters, ranking and context flags do not apply.
 
 Tips:
   Start with the default ELF scope to keep noise low, then widen with --all-files when the firmware surface points at text assets.
@@ -2430,7 +2435,6 @@ Tips:
   Use --progress human for realtime stderr scan updates while stdout remains pipe- and JSON-safe.
   Use --verbose when you need full scan metadata such as rootfs candidates, defaults, and skipped-file counts.
   Use --context-filter none if you need unfiltered string-table adjacency instead of boilerplate-filtered context.
-  Use `fat search scripts` to inventory shell scripts without composing --all-files with a shebang regex.
 "#;
 
 const EMULATE_AFTER: &str = r#"Syntax:

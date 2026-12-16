@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use regex::Regex;
@@ -154,85 +155,135 @@ pub fn scan_rootfs(root: &Path, profiles: &[&SinkProfile]) -> Result<ShellScanRe
     })
 }
 
-/// Why a file is treated as a shell script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The matched line travels with shebang evidence so callers never reparse it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "evidence", rename_all = "lowercase")]
 pub enum ScriptEvidence {
-    /// The path ends in `.sh`.
     Extension,
-    /// The first line is a shell shebang.
-    Shebang,
+    Shebang { shebang: String },
 }
 
 impl ScriptEvidence {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
-            ScriptEvidence::Extension => "extension",
-            ScriptEvidence::Shebang => "shebang",
+            Self::Extension => "extension",
+            Self::Shebang { .. } => "shebang",
         }
     }
 }
 
-/// Classify a file as a shell script from its path and content prefix.
-///
-/// Extension evidence wins first. Otherwise the first line must be a shell
-/// shebang naming `sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`, or `zsh`,
-/// including `env` and BusyBox/ToyBox wrappers such as
-/// `#!/usr/bin/env bash` and `#!/bin/busybox sh`.
-pub fn script_evidence(path: &Path, bytes: &[u8]) -> Option<ScriptEvidence> {
-    if path.extension().is_some_and(|ext| ext == "sh") {
-        return Some(ScriptEvidence::Extension);
-    }
-    shell_shebang_line(bytes).map(|_| ScriptEvidence::Shebang)
+fn has_shell_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "sh")
 }
 
-/// Return the first line when it is a shell shebang.
-pub fn shell_shebang_line(bytes: &[u8]) -> Option<&[u8]> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let first_line_end = bytes
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .unwrap_or(bytes.len());
-    let mut end = first_line_end;
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
+/// Inventory only needs the first line. Avoid reading script bodies or scanning
+/// through large binaries that cannot start with a shebang.
+pub fn read_script_evidence(path: &Path) -> io::Result<Option<ScriptEvidence>> {
+    let mut line = Vec::new();
+    if !has_shell_extension(path) {
+        let mut reader =
+            BufReader::with_capacity(512, fs::File::open(path)?.take(MAX_SCRIPT_BYTES + 1));
+        // Five bytes cover the optional UTF-8 BOM and "#!".
+        reader.by_ref().take(5).read_until(b'\n', &mut line)?;
+        if !without_bom(&line).starts_with(b"#!") {
+            return Ok(None);
+        }
+        if !line.ends_with(b"\n") {
+            reader.read_until(b'\n', &mut line)?;
+        }
+        // A newline at limit + 1 terminates a complete line exactly at the limit.
+        if line.len() as u64 > MAX_SCRIPT_BYTES && !line.ends_with(b"\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shell shebang exceeds scan limit",
+            ));
+        }
     }
-    let first_line = &bytes[..end];
-    let body = first_line.strip_prefix(b"#!")?;
-    let mut tokens = body
-        .split(|byte: &u8| byte.is_ascii_whitespace())
-        .filter(|token| !token.is_empty());
-    let program = shell_basename(tokens.next()?);
-    let is_shell = if program == b"env" {
-        tokens
-            .find(|token| !token.starts_with(b"-") && !token.contains(&b'='))
-            .map(shell_basename)
-            .is_some_and(is_shell_interpreter)
-    } else if program == b"busybox" || program == b"toybox" {
-        tokens
-            .find(|token| !token.starts_with(b"-"))
-            .map(shell_basename)
-            .is_some_and(is_shell_interpreter)
+    Ok(script_evidence(path, &line))
+}
+
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+/// Classify from the path and a complete first line or the whole file.
+pub fn script_evidence(path: &Path, bytes: &[u8]) -> Option<ScriptEvidence> {
+    if has_shell_extension(path) {
+        return Some(ScriptEvidence::Extension);
+    }
+    shell_shebang_line(bytes).map(|line| ScriptEvidence::Shebang {
+        shebang: String::from_utf8_lossy(line).into_owned(),
+    })
+}
+
+fn shell_shebang_line(bytes: &[u8]) -> Option<&[u8]> {
+    if !without_bom(bytes).starts_with(b"#!") {
+        return None;
+    }
+    let line = bytes.split(|&b| b == b'\n').next()?;
+    if line.len() as u64 > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    let line = without_bom(line).trim_ascii_end();
+    let body = line.strip_prefix(b"#!")?.trim_ascii_start();
+    let end = body
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(body.len());
+    let (program, args) = body.split_at(end);
+    let is_shell = if shell_basename(program) == b"env" {
+        env_shell(args)
     } else {
-        is_shell_interpreter(program)
+        let applet = args
+            .trim_ascii_start()
+            .split(|b| b.is_ascii_whitespace())
+            .next();
+        shell_command(program, applet)
     };
-    is_shell.then_some(first_line)
+    is_shell.then_some(line)
 }
 
 fn shell_basename(token: &[u8]) -> &[u8] {
-    let token = strip_matching_quotes(token);
     token.rsplit(|byte| *byte == b'/').next().unwrap_or(token)
 }
 
-fn strip_matching_quotes(token: &[u8]) -> &[u8] {
-    let token = token
-        .strip_prefix(b"\"")
-        .or_else(|| token.strip_prefix(b"'"))
-        .unwrap_or(token);
-    token
-        .strip_suffix(b"\"")
-        .or_else(|| token.strip_suffix(b"'"))
-        .unwrap_or(token)
+fn shell_command(program: &[u8], applet: Option<&[u8]>) -> bool {
+    match shell_basename(program) {
+        b"busybox" | b"toybox" => applet.is_some_and(is_shell_interpreter),
+        name => is_shell_interpreter(name),
+    }
+}
+
+// Parse argv as data only. The variable after -u or directory after -C
+// can itself be named "sh", so consume option operands before the command.
+fn env_shell(args: &[u8]) -> bool {
+    let args = String::from_utf8_lossy(args);
+    let args = args.trim_start();
+    let args = args
+        .strip_prefix("-S")
+        .or_else(|| args.strip_prefix("--split-string="))
+        .unwrap_or(args);
+    let Ok(words) = shell_words::split(args) else {
+        return false;
+    };
+    let mut words = words.iter().map(String::as_str).peekable();
+    while let Some(option) = words.next_if(|word| word.starts_with('-')) {
+        match option {
+            "--" => break,
+            "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" => {
+                words.next();
+            }
+            "-S" | "--split-string" | "-i" | "--ignore-environment" | "-" | "-v" | "--debug" => {}
+            _ if ["-u", "-C", "-a", "--unset=", "--chdir=", "--argv0="]
+                .iter()
+                .any(|prefix| option.starts_with(prefix)) => {}
+            _ => return false,
+        }
+    }
+    let Some(command) = words.find(|word| !word.contains('=')) else {
+        return false;
+    };
+    shell_command(command.as_bytes(), words.next().map(str::as_bytes))
 }
 
 fn is_shell_interpreter(name: &[u8]) -> bool {
@@ -531,26 +582,21 @@ mod tests {
             script_evidence(&root.join("bin/format_sd.sh"), b"#!/usr/bin/python\n"),
             Some(ScriptEvidence::Extension)
         );
-        assert_eq!(
-            script_evidence(&root.join("etc/rcS"), b"#!/bin/sh\n"),
-            Some(ScriptEvidence::Shebang)
-        );
-        assert_eq!(
-            script_evidence(
-                &root.join("etc/init.d/S01setup"),
-                b"#!/usr/bin/env bash -e\n"
-            ),
-            Some(ScriptEvidence::Shebang)
-        );
-        assert_eq!(
-            script_evidence(&root.join("etc/busybox-link"), b"#!/bin/busybox ash\n"),
-            Some(ScriptEvidence::Shebang)
-        );
-        assert_eq!(
-            script_evidence(&root.join("etc/ash-link"), b"#!/bin/ash"),
-            Some(ScriptEvidence::Shebang),
-            "a shebang-only file without a trailing newline is still a script"
-        );
+        for line in [
+            "#!/bin/sh",
+            "#!/usr/bin/env bash -e",
+            "#!/bin/busybox ash",
+            "#!/bin/ash",
+        ] {
+            for ending in ["", "\n"] {
+                assert_eq!(
+                    script_evidence(&root.join("etc/rcS"), format!("{line}{ending}").as_bytes()),
+                    Some(ScriptEvidence::Shebang {
+                        shebang: line.to_owned()
+                    })
+                );
+            }
+        }
     }
 
     #[test]
@@ -583,5 +629,39 @@ mod tests {
             shell_shebang_line(b"\xEF\xBB\xBF#!/bin/bash\r\nset -e\n"),
             Some(&b"#!/bin/bash"[..])
         );
+    }
+
+    #[test]
+    fn env_options_consume_their_operands_before_selecting_the_command() {
+        for line in [
+            "#!/usr/bin/env -S -u HOME bash",
+            "#!/usr/bin/env -S -C /tmp sh",
+            "#!/usr/bin/env -S --unset HOME --chdir /tmp /bin/bash",
+            "#!/usr/bin/env -S -i FOO=bar /bin/busybox ash",
+            "#!/usr/bin/env -S -- toybox sh",
+            "#!/usr/bin/env -S -uHOME mksh",
+            "#!/usr/bin/env --split-string=--unset=HOME zsh",
+            "#!/usr/bin/env -S -C '/tmp/a b' toybox sh",
+        ] {
+            assert!(
+                is_shell_script(Path::new("init"), line.as_bytes()),
+                "{line}"
+            );
+        }
+        for line in [
+            "#!/usr/bin/env -S -u sh python3",
+            "#!/usr/bin/env -S --unset bash python3",
+            "#!/usr/bin/env -S -C /bin/sh python3",
+            "#!/usr/bin/env -S -u sh",
+            "#!/usr/bin/env -S busybox echo sh",
+            "#!/usr/bin/env -S python3 bash",
+            "#!/usr/bin/env --help sh",
+            "#!/usr/bin/env -S -C 'unterminated sh",
+        ] {
+            assert!(
+                !is_shell_script(Path::new("init"), line.as_bytes()),
+                "{line}"
+            );
+        }
     }
 }
