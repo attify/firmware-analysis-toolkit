@@ -101,7 +101,8 @@ pub fn run(
             pal.info(format!("{}:{}", file.display(), address_text))
         );
         eprintln!("raw output: {}", raw_path.display());
-        println!("{raw_output}");
+        let code_pal = Palette::stdout();
+        println!("{}", highlight_c_pseudocode(&raw_output, &code_pal));
     }
     Ok(())
 }
@@ -262,6 +263,254 @@ fn invalid_base_error(base: &str) -> Box<dyn Error> {
     format!("invalid --base value '{base}' (expected decimal or 0x-prefixed hex)").into()
 }
 
+/// Colorize r2ghidra C pseudocode for terminal display. The source text is
+/// preserved byte-for-byte between ANSI sequences, and styling is disabled
+/// (returning the input unchanged) when stdout is not a terminal.
+fn highlight_c_pseudocode(source: &str, pal: &Palette) -> String {
+    if !pal.enabled() {
+        return source.to_string();
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + len / 3);
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let end = source[i..].find('\n').map_or(len, |offset| i + offset);
+            out.push_str(&pal.muted(&source[i..end]));
+            i = end;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = source[i + 2..]
+                .find("*/")
+                .map_or(len, |offset| i + 2 + offset + 2);
+            out.push_str(&pal.muted(&source[i..end]));
+            i = end;
+            continue;
+        }
+        if b == b'#' && at_line_start(source, i) {
+            let end = source[i..].find('\n').map_or(len, |offset| i + offset);
+            out.push_str(&highlight_preprocessor_line(&source[i..end], pal));
+            i = end;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let mut j = i + 1;
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(len);
+                    continue;
+                }
+                if bytes[j] == quote {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            out.push_str(&pal.good(&source[i..j]));
+            i = j;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let mut j = i;
+            if b == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
+                j = i + 2;
+                while j < len && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            } else {
+                while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'.') && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                    while j < len && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+            }
+            while j < len && matches!(bytes[j], b'u' | b'U' | b'l' | b'L' | b'f' | b'F') {
+                j += 1;
+            }
+            out.push_str(&pal.accent(&source[i..j]));
+            i = j;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            loop {
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'.')
+                    && bytes
+                        .get(j + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let ident = &source[i..j];
+            let mut k = j;
+            while k < len && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            let next = bytes.get(k).copied();
+            let styled = if is_c_keyword(ident) {
+                Some(pal.key(ident))
+            } else if is_c_type(ident) {
+                Some(pal.info(ident))
+            } else if next == Some(b'(') {
+                Some(pal.code(ident))
+            } else if bytes.get(j) == Some(&b':') && bytes.get(j + 1) != Some(&b':') {
+                Some(pal.warn(ident))
+            } else {
+                None
+            };
+            match styled {
+                Some(text) => out.push_str(&text),
+                None => out.push_str(ident),
+            }
+            i = j;
+            continue;
+        }
+        let char_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&source[i..i + char_len]);
+        i += char_len;
+    }
+
+    out
+}
+
+fn at_line_start(source: &str, index: usize) -> bool {
+    source[..index]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|prefix| prefix.chars().all(|c| c == ' ' || c == '\t'))
+}
+
+fn highlight_preprocessor_line(line: &str, pal: &Palette) -> String {
+    let mut out = String::new();
+    let hash = line.find('#').unwrap_or(0);
+    out.push_str(&line[..hash]);
+    out.push_str(&pal.warn("#"));
+    let after = &line[hash + 1..];
+    let leading = after.len() - after.trim_start().len();
+    out.push_str(&after[..leading]);
+    let rest = &after[leading..];
+    let directive_end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    out.push_str(&pal.warn(&rest[..directive_end]));
+    let tail = &rest[directive_end..];
+    let target_start = tail.find(['<', '"']);
+    if let Some(start) = target_start {
+        let closer = if tail[start..].starts_with('<') {
+            '>'
+        } else {
+            '"'
+        };
+        if let Some(rel_end) = tail[start + 1..].find(closer) {
+            let end = start + 1 + rel_end + 1;
+            out.push_str(&tail[..start]);
+            out.push_str(&pal.good(&tail[start..end]));
+            out.push_str(&tail[end..]);
+            return out;
+        }
+    }
+    out.push_str(tail);
+    out
+}
+
+fn is_c_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "auto"
+            | "break"
+            | "case"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "else"
+            | "enum"
+            | "extern"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "register"
+            | "restrict"
+            | "return"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "volatile"
+            | "while"
+            | "NULL"
+            | "true"
+            | "false"
+    )
+}
+
+fn is_c_type(ident: &str) -> bool {
+    matches!(
+        ident,
+        "bool"
+            | "_Bool"
+            | "char"
+            | "signed"
+            | "unsigned"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "void"
+            | "byte"
+            | "sbyte"
+            | "uchar"
+            | "ushort"
+            | "uint"
+            | "ulong"
+            | "word"
+            | "dword"
+            | "qword"
+            | "code"
+            | "size_t"
+            | "ssize_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "FILE"
+    ) || ident.ends_with("_t")
+        || ident
+            .strip_prefix("undefined")
+            .is_some_and(|suffix| suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +572,64 @@ mod tests {
         .to_string();
         assert!(error.contains("could not decompile"), "{error}");
         assert!(ensure_pseudocode(0x4200_abd0, "undefined4 alarm_update(void) {}").is_ok());
+    }
+
+    #[test]
+    fn highlight_preserves_source_and_styles_tokens() {
+        let source = "\
+undefined4 sym.cpld_start_update(int32_t arg1)
+{
+    // comment
+    uint32_t value = 0x1d20;
+    uchar buffer [32];
+    /* block
+       comment */
+    memset(buffer, 0, sizeof(buffer));
+    value = value + 1;
+    iVar1 = arg1 ? iVar2 : 0;
+code_r0x00001e2c:
+    return value;
+}
+";
+        assert_eq!(
+            highlight_c_pseudocode(source, &Palette::forced(false)),
+            source
+        );
+        let pal = Palette::forced(true);
+        let styled = highlight_c_pseudocode(source, &pal);
+        assert!(styled.contains("\u{1b}["), "expected ANSI styling");
+        assert_eq!(crate::style::strip_ansi(&styled), source);
+        for expected in [
+            pal.info("undefined4"),
+            pal.info("int32_t"),
+            pal.key("return"),
+            pal.muted("// comment"),
+            pal.muted("/* block\n       comment */"),
+            pal.accent("0x1d20"),
+            pal.code("memset"),
+            pal.warn("code_r0x00001e2c"),
+        ] {
+            assert!(
+                expected.starts_with('\u{1b}'),
+                "test fixture should produce ANSI"
+            );
+            assert!(styled.contains(&expected), "missing styled {expected:?}");
+        }
+        assert!(!styled.contains(&pal.warn("iVar2")));
+        assert!(styled.contains(" iVar2 :"), "ternary operand stays plain");
+    }
+
+    #[test]
+    fn highlight_handles_preprocessor_and_escaped_literals() {
+        let source = "#include <stdio.h>\n    const char *s = \"a\\\"b\";\n    char c = '\\n';\n";
+        let pal = Palette::forced(true);
+        let styled = highlight_c_pseudocode(source, &pal);
+        assert_eq!(crate::style::strip_ansi(&styled), source);
+        assert!(styled.contains(&pal.warn("#")));
+        assert!(styled.contains(&pal.warn("include")));
+        assert!(styled.contains(&pal.good("<stdio.h>")));
+        assert!(styled.contains(&pal.good("\"a\\\"b\"")));
+        assert!(styled.contains(&pal.good("'\\n'")));
     }
 
     #[test]
