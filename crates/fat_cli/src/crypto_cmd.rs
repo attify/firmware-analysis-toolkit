@@ -3,6 +3,8 @@
 //! Drives rabin2 to extract imports, exports, and linked libraries, then classifies
 //! crypto usage, detects weaknesses, and extracts embedded key material.
 
+use crate::crypto_progress::CryptoProgress;
+use crate::crypto_report::{render_report_pretty, trust_relevance_label};
 use crate::schema_versions;
 use crate::style::Palette;
 use crate::trust_boundary_cmd::{
@@ -10,7 +12,9 @@ use crate::trust_boundary_cmd::{
 };
 use fat_package::keys::{find_ascii_hex_aes_keys, find_ms_publickeyblob_base64_blobs};
 use fat_taint::recon::r2;
-use fat_taint::recon::trust_boundary::{analyze_rootfs, TrustBoundaryReport};
+use fat_taint::recon::trust_boundary::{
+    analyze_rootfs_with_progress, TrustBoundaryReport, ROOTFS_ELF_DIRS,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -142,6 +146,7 @@ struct DecompileTarget {
 
 const CRYPTO_PATTERNS: &[(&str, &str)] = &[
     // OpenSSL
+    ("RSA_public_decrypt", "asymmetric"),
     ("RSA_private_decrypt", "asymmetric"),
     ("RSA_public_encrypt", "asymmetric"),
     ("RSA_verify", "asymmetric"),
@@ -156,8 +161,16 @@ const CRYPTO_PATTERNS: &[(&str, &str)] = &[
     ("EVP_EncryptInit_ex", "symmetric"),
     ("EVP_DigestInit_ex", "hash"),
     ("EVP_DigestUpdate", "hash"),
+    ("EVP_DigestFinal_ex", "hash"),
     ("EVP_PKEY_sign", "asymmetric"),
+    ("EVP_PKEY_verify", "asymmetric"),
+    ("EVP_DigestVerifyInit", "asymmetric"),
+    ("EVP_DigestVerifyUpdate", "asymmetric"),
+    ("EVP_DigestVerifyFinal", "asymmetric"),
     ("EVP_VerifyFinal", "asymmetric"),
+    ("PEM_read_bio_PUBKEY", "asymmetric"),
+    ("PEM_read_PUBKEY", "asymmetric"),
+    ("PEM_read_bio_RSA_PUBKEY", "asymmetric"),
     ("DES_set_key", "symmetric"),
     ("DES_ecb_encrypt", "symmetric"),
     ("MD5_Init", "hash"),
@@ -259,12 +272,12 @@ fn classify_crypto(
 ) -> CryptoClassification {
     let mut evidence = Vec::new();
 
-    let has_verify = imports
-        .iter()
-        .any(|i| i.name.contains("Verify") || i.name.contains("verify"));
-    let has_decrypt = imports
-        .iter()
-        .any(|i| i.name.contains("decrypt") || i.name.contains("Decrypt"));
+    let has_verify = imports.iter().any(|i| {
+        i.name.contains("Verify") || i.name.contains("verify") || i.name == "RSA_public_decrypt"
+    });
+    let has_decrypt = imports.iter().any(|i| {
+        (i.name.contains("decrypt") || i.name.contains("Decrypt")) && i.name != "RSA_public_decrypt"
+    });
     let has_bulk_crypto = imports.iter().any(|i| i.category == "symmetric");
     let has_rsa = imports
         .iter()
@@ -649,17 +662,34 @@ fn detect_decompiled_weak_prng_weakness(
     None
 }
 
-fn detect_decompilation_weaknesses(
+fn detect_decompilation_weaknesses_with_progress(
     file: &Path,
     raw_imports: &[r2::Import],
     raw_exports: &[r2::Export],
+    progress: &mut CryptoProgress,
+    stage_total: usize,
 ) -> Vec<CryptoWeakness> {
+    progress.start_stage(2, stage_total, "Static decompile", "r2 function list (aaa)");
     let functions = match r2::function_list(file) {
         Ok(functions) => functions,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            progress.finish_stage("r2 function list unavailable");
+            return Vec::new();
+        }
     };
 
     let targets = select_decompile_targets(raw_imports, raw_exports, &functions);
+    if targets.is_empty() {
+        progress.finish_stage(&format!(
+            "{} function{} · 0 decompile targets",
+            functions.len(),
+            if functions.len() == 1 { "" } else { "s" }
+        ));
+        return Vec::new();
+    }
+
+    progress.update_detail(&format!("r2ghidra pdg ({} targets)", targets.len()));
+    let target_count = targets.len();
     let decomp_map = decompile_functions(file, &targets);
     let mut weaknesses = Vec::new();
 
@@ -676,6 +706,13 @@ fn detect_decompilation_weaknesses(
         }
     }
 
+    progress.finish_stage(&format!(
+        "{} target{} · {} weakness{}",
+        target_count,
+        if target_count == 1 { "" } else { "s" },
+        weaknesses.len(),
+        if weaknesses.len() == 1 { "" } else { "es" }
+    ));
     weaknesses
 }
 
@@ -941,87 +978,136 @@ fn validate_key_with_openssl(pem: &str, key_type: &str) -> bool {
     }
 }
 
+fn should_skip_rootfs_ancestor(ancestor: &Path) -> bool {
+    let basename = ancestor.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(basename, "bin" | "sbin" | "usr" | "lib") {
+        return true;
+    }
+    basename == "local"
+        && ancestor
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("usr")
+}
+
 pub(crate) fn infer_rootfs_context(file: &Path) -> Option<(PathBuf, String)> {
     let parent = file.parent()?;
+    // Canonicalize the target once so symlinked rootfs roots and symlinked
+    // binaries resolve to the real file when it exists on disk. Pure path
+    // callers (non-existent test paths) cleanly fall back to the lexical path.
+    let canonical_file = fs::canonicalize(file).ok();
     for ancestor in parent.ancestors() {
-        let basename = ancestor.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(basename, "bin" | "sbin" | "usr" | "lib") {
+        if ancestor == Path::new("/") {
+            continue;
+        }
+        if should_skip_rootfs_ancestor(ancestor) {
             continue;
         }
         let relative = file.strip_prefix(ancestor).ok()?;
-        let normalized = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+        let lexical = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+        let normalized = canonical_file
+            .as_deref()
+            .and_then(|canonical| canonical_rootfs_relative(canonical, ancestor))
+            .unwrap_or(lexical);
         if is_rootfs_binary_path(&normalized) {
-            return Some((ancestor.to_path_buf(), normalized));
+            let rootfs = if ancestor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                ancestor.to_path_buf()
+            };
+            return Some((rootfs, normalized));
         }
     }
     None
 }
 
-fn is_rootfs_binary_path(path: &str) -> bool {
-    [
-        "/bin/",
-        "/sbin/",
-        "/usr/bin/",
-        "/usr/sbin/",
-        "/usr/lib/",
-        "/lib/",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
+/// Resolve a canonicalized binary path against the canonicalized rootfs
+/// ancestor, returning a rootfs-relative path when the target stays inside it.
+fn canonical_rootfs_relative(canonical_file: &Path, ancestor: &Path) -> Option<String> {
+    let rootfs = if ancestor.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ancestor
+    };
+    let canonical_rootfs = fs::canonicalize(rootfs).ok()?;
+    let relative = canonical_file.strip_prefix(&canonical_rootfs).ok()?;
+    Some(format!(
+        "/{}",
+        relative.to_string_lossy().replace('\\', "/")
+    ))
 }
 
-fn is_elf(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+fn is_rootfs_binary_path(path: &str) -> bool {
+    let Some(relative) = path.strip_prefix('/') else {
         return false;
     };
-    use std::io::Read;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && magic == [0x7f, b'E', b'L', b'F']
+    ROOTFS_ELF_DIRS.iter().any(|dir| {
+        relative
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 pub(crate) fn collect_rootfs_elfs(rootfs: &Path) -> Vec<PathBuf> {
-    let mut elfs = Vec::new();
-    for dir in ["bin", "sbin", "usr/bin", "usr/sbin", "usr/lib", "lib"] {
-        let full = rootfs.join(dir);
-        if !full.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(full)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if path.is_file() && is_elf(path) {
-                elfs.push(path.to_path_buf());
-            }
-        }
-    }
-    elfs
+    fat_taint::recon::trust_boundary::collect_rootfs_elfs(rootfs)
 }
 
-fn scan_rootfs_key_reuse(
+fn scan_rootfs_key_reuse_with_progress(
     rootfs: &Path,
     binary_path: &str,
     current_keys: &[EmbeddedKey],
-) -> BTreeMap<String, Vec<String>> {
+    progress: &mut CryptoProgress,
+) -> (BTreeMap<String, Vec<String>>, usize) {
     let fingerprints: HashSet<String> = current_keys
         .iter()
         .filter_map(|key| key.fingerprint.clone())
         .collect();
     if fingerprints.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), 0);
     }
 
+    let elfs = collect_rootfs_elfs(rootfs);
+    let total = elfs.len();
+    #[cfg(unix)]
+    let target_inode = {
+        use std::os::unix::fs::MetadataExt;
+        let target = rootfs.join(binary_path.trim_start_matches('/'));
+        std::fs::metadata(&target)
+            .ok()
+            .map(|metadata| metadata.ino())
+    };
     let mut seen_in: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for elf in collect_rootfs_elfs(rootfs) {
-        let Ok(relative) = elf.strip_prefix(rootfs) else {
-            continue;
+    for (index, elf) in elfs.iter().enumerate() {
+        let relative = match elf.strip_prefix(rootfs) {
+            Ok(relative) => format!("/{}", relative.to_string_lossy().replace('\\', "/")),
+            Err(_) => elf.to_string_lossy().into_owned(),
         };
-        let relative = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+        let reuse_note = if seen_in.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{} shared key{}",
+                seen_in.len(),
+                if seen_in.len() == 1 { "" } else { "s" }
+            ))
+        };
+        progress.update_counter(index + 1, total, &relative, reuse_note.as_deref());
         if relative == binary_path {
             continue;
         }
-        let Ok(data) = std::fs::read(&elf) else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if target_inode.is_some_and(|target| {
+                std::fs::metadata(elf)
+                    .ok()
+                    .is_some_and(|metadata| metadata.ino() == target)
+            }) {
+                continue;
+            }
+        }
+        let Ok(data) = std::fs::read(elf) else {
             continue;
         };
         for key in extract_keys(&data) {
@@ -1040,7 +1126,7 @@ fn scan_rootfs_key_reuse(
         values.sort();
         values.dedup();
     }
-    seen_in
+    (seen_in, total)
 }
 
 pub(crate) fn build_trust_context_for_binary(
@@ -1161,10 +1247,68 @@ pub(crate) fn build_trust_context_for_binary(
     })
 }
 
-fn trust_context_for_file(file: &Path) -> Option<CryptoTrustContext> {
-    let (rootfs, binary_path) = infer_rootfs_context(file)?;
-    let report = analyze_rootfs(&rootfs).ok()?;
-    build_trust_context_for_binary(&report, &binary_path)
+fn trust_context_for_file_with_progress(
+    inferred_rootfs: Option<&(PathBuf, String)>,
+    progress: &mut CryptoProgress,
+    stage_index: usize,
+    stage_total: usize,
+) -> Option<CryptoTrustContext> {
+    let (rootfs, binary_path) = inferred_rootfs?;
+    progress.start_stage(
+        stage_index,
+        stage_total,
+        "Rootfs trust map",
+        &format!("scanning ELFs under {}", rootfs.display()),
+    );
+    match analyze_rootfs_with_progress(rootfs, |snapshot| {
+        let note = if snapshot.update_candidates == 0 && snapshot.crypto_candidates == 0 {
+            None
+        } else {
+            Some(format!(
+                "{} updater{} · {} crypto",
+                snapshot.update_candidates,
+                if snapshot.update_candidates == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                snapshot.crypto_candidates
+            ))
+        };
+        progress.update_counter(
+            snapshot.current,
+            snapshot.total,
+            snapshot.binary_path,
+            note.as_deref(),
+        );
+    }) {
+        Ok(report) => {
+            let context = build_trust_context_for_binary(&report, binary_path);
+            let relevance = context
+                .as_ref()
+                .map(|context| context.trust_path_relevance.as_str())
+                .unwrap_or("none");
+            let updater_count = report.update_binaries.len();
+            progress.finish_stage(&format!(
+                "{} ELF{} · {} updater{} · {} crypto · relevance {}",
+                report.binaries_scanned,
+                if report.binaries_scanned == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                updater_count,
+                if updater_count == 1 { "" } else { "s" },
+                report.crypto_binaries.len(),
+                relevance,
+            ));
+            context
+        }
+        Err(_) => {
+            progress.finish_stage("trust map unavailable");
+            None
+        }
+    }
 }
 
 fn annotate_keys_with_trust_context(
@@ -1197,7 +1341,49 @@ fn annotate_keys_with_trust_context(
 
 // ── Public entry point ─────────────────────────────────────────────────────
 
-pub fn run(file: &Path, json_output: bool, output_dir: Option<&Path>, full: bool) -> DynResult<()> {
+/// Command flavor used to label progress and the final report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CryptoCommandMode {
+    Analyze,
+    Extract,
+}
+
+impl CryptoCommandMode {
+    fn progress_label(self) -> &'static str {
+        match self {
+            Self::Analyze => "fat crypto",
+            Self::Extract => "fat crypto-extract",
+        }
+    }
+
+    fn report_title(self) -> &'static str {
+        match self {
+            Self::Analyze => "Crypto analysis",
+            Self::Extract => "Crypto extract",
+        }
+    }
+}
+
+fn inferred_rootfs_for_cli(file: &Path, no_rootfs: bool) -> Option<(PathBuf, String)> {
+    if no_rootfs {
+        None
+    } else {
+        infer_rootfs_context(file)
+    }
+}
+
+fn crypto_stage_total(has_rootfs: bool, has_export: bool) -> usize {
+    3 + if has_rootfs { 2 } else { 0 } + if has_export { 1 } else { 0 }
+}
+
+pub fn run(
+    file: &Path,
+    json_output: bool,
+    output_dir: Option<&Path>,
+    full: bool,
+    no_rootfs: bool,
+    mode: CryptoCommandMode,
+) -> DynResult<()> {
     if !file.is_file() {
         return Err(format!("file does not exist or is not a file: {}", file.display()).into());
     }
@@ -1206,29 +1392,71 @@ pub fn run(file: &Path, json_output: bool, output_dir: Option<&Path>, full: bool
         eprintln!("Crypto analysis: {}", file.display());
     }
 
-    let report = analyze_crypto(file)?;
-    let written_artifacts = output_dir
-        .map(|dir| write_embedded_key_artifacts(&report, dir))
-        .transpose()?;
+    let inferred_rootfs = inferred_rootfs_for_cli(file, no_rootfs);
+    let stage_total = crypto_stage_total(inferred_rootfs.is_some(), output_dir.is_some());
+    let mut progress = CryptoProgress::new(mode.progress_label(), file, json_output);
+    let report = analyze_crypto_with_progress_inner(
+        file,
+        &mut progress,
+        inferred_rootfs,
+        output_dir.is_some(),
+    )?;
+
+    let written_artifacts = match output_dir {
+        Some(dir) => {
+            progress.start_stage(
+                stage_total,
+                stage_total,
+                "Export artifacts",
+                &format!("writing to {}", dir.display()),
+            );
+            let written = write_embedded_key_artifacts(&report, dir)?;
+            progress.finish_stage(&format!(
+                "{} file{} → {}",
+                written.artifacts.len(),
+                if written.artifacts.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                dir.display()
+            ));
+            Some(written)
+        }
+        None => None,
+    };
+
+    progress.finish();
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);
-        if let Some(written) = written_artifacts {
+        if let Some(written) = written_artifacts.as_ref() {
             eprintln!(
                 "wrote key artifacts: {} to {}",
                 written.artifacts.len(),
                 written.output_dir.display()
             );
         }
+    } else if Palette::stdout().enabled() {
+        println!(
+            "{}",
+            render_report_pretty(
+                mode.report_title(),
+                &report,
+                written_artifacts.as_ref(),
+                full,
+                matches!(mode, CryptoCommandMode::Extract),
+            )
+        );
     } else {
-        render_report(&report, full);
-        if let Some(written) = written_artifacts {
+        render_report_plain(&report);
+        if let Some(written) = written_artifacts.as_ref() {
             println!();
             println!("Key artifact export");
             println!("  output_dir: {}", written.output_dir.display());
             println!("  wrote key artifacts: {}", written.artifacts.len());
             println!("  manifest: {}", written.manifest_path.display());
-            for artifact in written.artifacts {
+            for artifact in &written.artifacts {
                 println!(
                     "    {}  {}  validated: {}",
                     artifact.key_type,
@@ -1242,16 +1470,16 @@ pub fn run(file: &Path, json_output: bool, output_dir: Option<&Path>, full: bool
     Ok(())
 }
 
-struct WrittenKeyArtifacts {
-    output_dir: PathBuf,
-    manifest_path: PathBuf,
-    artifacts: Vec<WrittenKeyArtifact>,
+pub(crate) struct WrittenKeyArtifacts {
+    pub(crate) output_dir: PathBuf,
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) artifacts: Vec<WrittenKeyArtifact>,
 }
 
-struct WrittenKeyArtifact {
-    path: PathBuf,
-    key_type: String,
-    validated: bool,
+pub(crate) struct WrittenKeyArtifact {
+    pub(crate) path: PathBuf,
+    pub(crate) key_type: String,
+    pub(crate) validated: bool,
 }
 
 fn write_embedded_key_artifacts(
@@ -1361,19 +1589,66 @@ fn artifact_basename(key_type: &str) -> String {
 
 /// Run the full crypto analysis pipeline.
 pub(crate) fn analyze_crypto(file: &Path) -> DynResult<CryptoReport> {
-    let mut report = analyze_crypto_shallow(file)?;
+    let mut progress = CryptoProgress::new("fat crypto", file, true);
+    analyze_crypto_with_progress(file, &mut progress)
+}
+
+pub(crate) fn analyze_crypto_with_progress(
+    file: &Path,
+    progress: &mut CryptoProgress,
+) -> DynResult<CryptoReport> {
     let inferred_rootfs = infer_rootfs_context(file);
-    let trust_context = trust_context_for_file(file);
+    analyze_crypto_with_progress_inner(file, progress, inferred_rootfs, false)
+}
+
+fn analyze_crypto_with_progress_inner(
+    file: &Path,
+    progress: &mut CryptoProgress,
+    inferred_rootfs: Option<(PathBuf, String)>,
+    has_export: bool,
+) -> DynResult<CryptoReport> {
+    let stage_total = crypto_stage_total(inferred_rootfs.is_some(), has_export);
+    let mut report = analyze_crypto_shallow_with_progress(file, progress, stage_total)?;
+    let trust_context =
+        trust_context_for_file_with_progress(inferred_rootfs.as_ref(), progress, 4, stage_total);
+
+    let mut key_reuse = BTreeMap::new();
+    if let Some((rootfs, binary_path)) = inferred_rootfs.as_ref() {
+        let has_fingerprints = report
+            .embedded_keys
+            .iter()
+            .any(|key| key.fingerprint.is_some());
+        if has_fingerprints {
+            progress.start_stage(
+                5,
+                stage_total,
+                "Key reuse scan",
+                "scanning rootfs ELFs for shared keys",
+            );
+            let (reuse, elf_count) = scan_rootfs_key_reuse_with_progress(
+                rootfs,
+                binary_path,
+                &report.embedded_keys,
+                progress,
+            );
+            let shared = reuse.len();
+            progress.finish_stage(&format!(
+                "{} ELF{} · {} shared key{}",
+                elf_count,
+                if elf_count == 1 { "" } else { "s" },
+                shared,
+                if shared == 1 { "" } else { "s" }
+            ));
+            key_reuse = reuse;
+        } else {
+            progress.skip_stage("Key reuse scan", "no embedded keys");
+        }
+    }
+
     let key_reference = trust_context
         .as_ref()
         .map(|context| context.binary_path.as_str())
         .unwrap_or(&report.binary);
-    let key_reuse = inferred_rootfs
-        .as_ref()
-        .map(|(rootfs, binary_path)| {
-            scan_rootfs_key_reuse(rootfs, binary_path, &report.embedded_keys)
-        })
-        .unwrap_or_default();
     annotate_keys_with_trust_context(
         &mut report.embedded_keys,
         trust_context.as_ref(),
@@ -1386,6 +1661,21 @@ pub(crate) fn analyze_crypto(file: &Path) -> DynResult<CryptoReport> {
 }
 
 pub(crate) fn analyze_crypto_shallow(file: &Path) -> DynResult<CryptoReport> {
+    let mut progress = CryptoProgress::new("fat crypto", file, true);
+    analyze_crypto_shallow_with_progress(file, &mut progress, 3)
+}
+
+pub(crate) fn analyze_crypto_shallow_with_progress(
+    file: &Path,
+    progress: &mut CryptoProgress,
+    stage_total: usize,
+) -> DynResult<CryptoReport> {
+    progress.start_stage(
+        1,
+        stage_total,
+        "Target binary",
+        "rabin2 imports · exports · libs",
+    );
     let raw_imports = r2::imports(file).map_err(|e| -> Box<dyn Error> { e.into() })?;
     let raw_exports = r2::exports(file).map_err(|e| -> Box<dyn Error> { e.into() })?;
     let libs = r2::linked_libraries(file).map_err(|e| -> Box<dyn Error> { e.into() })?;
@@ -1397,14 +1687,38 @@ pub(crate) fn analyze_crypto_shallow(file: &Path) -> DynResult<CryptoReport> {
         classify_crypto(&crypto_imports, &crypto_exports, &external_crypto_library);
     let mut weaknesses =
         detect_weaknesses(&crypto_imports, &crypto_exports, &external_crypto_library);
-    weaknesses.extend(detect_decompilation_weaknesses(
+    progress.finish_stage(&surface_summary(
+        &crypto_imports,
+        &crypto_exports,
+        &external_crypto_library,
+    ));
+    weaknesses.extend(detect_decompilation_weaknesses_with_progress(
         file,
         &raw_imports,
         &raw_exports,
+        progress,
+        stage_total,
     ));
 
+    progress.start_stage(3, stage_total, "Embedded keys", "reading target binary");
     let data = std::fs::read(file).unwrap_or_default();
+    progress.update_detail(&format!(
+        "scanning {}",
+        crate::crypto_progress::format_bytes(data.len() as u64)
+    ));
     let embedded_keys = extract_keys_for_crypto_context(&data, &crypto_imports);
+    let key_summary = if embedded_keys.is_empty() {
+        "none found".to_string()
+    } else {
+        let validated = embedded_keys.iter().filter(|key| key.validated).count();
+        format!(
+            "{} key{} ({} validated)",
+            embedded_keys.len(),
+            if embedded_keys.len() == 1 { "" } else { "s" },
+            validated
+        )
+    };
+    progress.finish_stage(&key_summary);
 
     let binary = file
         .file_name()
@@ -1427,6 +1741,25 @@ pub(crate) fn analyze_crypto_shallow(file: &Path) -> DynResult<CryptoReport> {
     };
     refresh_crypto_contract_fields(&mut report);
     Ok(report)
+}
+
+fn surface_summary(
+    imports: &[CryptoImport],
+    exports: &[CryptoExport],
+    external_lib: &Option<String>,
+) -> String {
+    let library = external_lib.as_deref().unwrap_or("no external crypto lib");
+    if imports.is_empty() && exports.is_empty() {
+        format!("0 crypto symbols · {library}")
+    } else {
+        format!(
+            "{} import{} · {} export{} · {library}",
+            imports.len(),
+            if imports.len() == 1 { "" } else { "s" },
+            exports.len(),
+            if exports.len() == 1 { "" } else { "s" },
+        )
+    }
 }
 
 fn refresh_crypto_contract_fields(report: &mut CryptoReport) {
@@ -1508,15 +1841,6 @@ fn confidence_label(rank: u8) -> String {
 
 // ── Text rendering ─────────────────────────────────────────────────────────
 
-fn render_report(report: &CryptoReport, full: bool) {
-    let palette = Palette::stdout();
-    if !palette.enabled() {
-        render_report_plain(report);
-        return;
-    }
-    render_report_panel(report, &palette, full);
-}
-
 /// Legacy plain renderer (piped output, `NO_COLOR`, JSON paths). Kept
 /// verbatim so redirected output stays byte-identical and uncapped.
 fn render_report_plain(report: &CryptoReport) {
@@ -1592,7 +1916,7 @@ fn render_report_plain(report: &CryptoReport) {
             "  {}",
             palette.kv(
                 "relevance",
-                trust_relevance_label(&palette, &context.trust_path_relevance)
+                trust_relevance_label(palette, &context.trust_path_relevance)
             )
         );
         println!("  {}", palette.kv("reason", &context.reason));
@@ -1724,7 +2048,7 @@ fn render_report_plain(report: &CryptoReport) {
                     "    {}",
                     palette.kv(
                         "trust_path_relevance",
-                        trust_relevance_label(&palette, relevance)
+                        trust_relevance_label(palette, relevance)
                     )
                 );
             }
@@ -1741,270 +2065,12 @@ fn render_report_plain(report: &CryptoReport) {
     }
 }
 
-/// Panel-mode cap for list-like sections. `--full` disables capping; plain
-/// piped output is never capped.
-const PANEL_CAP: usize = 12;
-
-/// Append `items` to `lines`, capped at `PANEL_CAP` unless `full`; the
-/// overflow becomes a dimmed `… N more` pointer at `--full`.
-fn push_capped(lines: &mut Vec<String>, palette: &Palette, full: bool, items: Vec<String>) {
-    if full || items.len() <= PANEL_CAP {
-        lines.extend(items);
-        return;
-    }
-    let overflow = items.len() - PANEL_CAP;
-    lines.extend(items.into_iter().take(PANEL_CAP));
-    lines.push(palette.muted(format!("… {overflow} more — use --full to expand")));
-}
-
-/// Decode rabin2's escaped demangled-Rust form for display: `$LT$`→`<`,
-/// `$GT$`→`>`, `$u20$`→space, `$u7b$`/`$u7d$`→braces, `..`→`::`.
-fn decode_r2_escapes(name: &str) -> String {
-    name.replace("$LT$", "<")
-        .replace("$GT$", ">")
-        .replace("$u20$", " ")
-        .replace("$u7b$", "{")
-        .replace("$u7d$", "}")
-        .replace("..", "::")
-}
-
-/// Demangled, length-limited display form for a (possibly mangled) symbol.
-/// Mach-O prefixes one extra underscore (`__ZN...`); legacy Rust hash tails
-/// (`::h<16hex>()`) are dropped, and un-demangleable names are truncated.
-fn display_symbol(name: &str) -> String {
-    const MAX: usize = 72;
-    let candidate = name
-        .strip_prefix("__Z")
-        .map(|rest| format!("_Z{rest}"))
-        .unwrap_or_else(|| name.to_string());
-    let demangled = crate::r2_triage_cmd::demangle_cpp_symbol(&candidate);
-    let mut text = if demangled == candidate {
-        name.to_string()
-    } else {
-        demangled
-    };
-    if text.contains('$') || text.contains("..") {
-        text = decode_r2_escapes(&text);
-    }
-    if let Some(pos) = text.rfind("::") {
-        let after = &text[pos + 2..];
-        let tail = after.strip_suffix("()").unwrap_or(after);
-        if tail.len() == 17
-            && tail.starts_with('h')
-            && tail[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            text = format!("{}()", &text[..pos]);
-        }
-    }
-    if text.chars().count() > MAX {
-        let truncated: String = text.chars().take(MAX).collect();
-        format!("{truncated}…")
-    } else {
-        text
-    }
-}
-
-/// Shared design-language severity tag (CRIT/HIGH/MED/LOW/INFO) for a
-/// plain-string weakness severity.
-fn severity_tag_label(palette: &Palette, severity: &str) -> String {
-    use fat_core::finding::FindingSeverity;
-    let severity = match severity.to_ascii_lowercase().as_str() {
-        "critical" => FindingSeverity::Critical,
-        "high" => FindingSeverity::High,
-        "medium" => FindingSeverity::Medium,
-        "low" => FindingSeverity::Low,
-        _ => FindingSeverity::Info,
-    };
-    palette.severity_tag(&severity)
-}
-
-/// Panel-mode report body (colored TTY only; plain output stays verbatim).
-fn render_report_panel(report: &CryptoReport, palette: &Palette, full: bool) {
-    // Header block followed by the first surface heading.
-    let mut lines = vec![
-        palette.kv("confidence", palette.status_word(&report.confidence)),
-        palette.kv("role", palette.info(&report.classification.role)),
-        palette.kv(
-            "library",
-            report
-                .external_crypto_library
-                .as_deref()
-                .map(|lib| palette.good(lib))
-                .unwrap_or_else(|| palette.muted("none")),
-        ),
-        palette.kv("reason", palette.info(&report.reason)),
-        String::new(),
-        palette.heading("Crypto surface"),
-    ];
-    if report.crypto_imports.is_empty() {
-        lines.push(palette.muted("imports: none"));
-    } else {
-        lines.push(palette.muted(format!("imports ({}):", report.crypto_imports.len())));
-        let items = report
-            .crypto_imports
-            .iter()
-            .map(|imp| {
-                format!(
-                    "  {} {} {}",
-                    palette.dot_ok(),
-                    palette.muted(format!("[{:<9}]", imp.category)),
-                    palette.code(display_symbol(&imp.name)),
-                )
-            })
-            .collect();
-        push_capped(&mut lines, palette, full, items);
-    }
-    if report.crypto_exports.is_empty() {
-        lines.push(palette.muted("exports: none"));
-    } else {
-        lines.push(palette.muted(format!("exports ({}):", report.crypto_exports.len())));
-        let items = report
-            .crypto_exports
-            .iter()
-            .map(|exp| {
-                format!(
-                    "  {} {} {} {}",
-                    palette.dot_ok(),
-                    palette.muted(format!("[{:<9}]", exp.category)),
-                    palette.code(display_symbol(&exp.name)),
-                    palette.muted(format!("size={}", exp.size)),
-                )
-            })
-            .collect();
-        push_capped(&mut lines, palette, full, items);
-    }
-    lines.push(String::new());
-
-    // Trust context
-    if let Some(context) = &report.trust_context {
-        lines.push(palette.heading("Trust context"));
-        lines.push(palette.kv("binary path", &context.binary_path));
-        if let Some(governing) = &context.governing_update_binary {
-            lines.push(palette.kv("governing path", governing));
-        }
-        if let Some(role) = &context.candidate_role {
-            lines.push(palette.kv("candidate role", role));
-        }
-        if let Some(classification) = &context.candidate_classification {
-            lines.push(palette.kv("classification", classification));
-        }
-        lines.push(palette.kv(
-            "relevance",
-            trust_relevance_label(palette, &context.trust_path_relevance),
-        ));
-        lines.push(palette.kv("reason", palette.info(&context.reason)));
-        if let Some(score) = context.score {
-            lines.push(palette.kv("score", format!("{score:.2}")));
-        }
-        if let Some(score) = context.update_path_score {
-            lines.push(palette.kv("update-path score", format!("{score:.2}")));
-        }
-        if let Some(path_confidence) = &context.path_confidence {
-            lines.push(palette.kv("path confidence", path_confidence));
-        }
-        for item in context.negative_evidence.iter().take(3) {
-            lines.push(palette.muted(format!("  - {item}")));
-        }
-        for evidence in context.evidence.iter().take(3) {
-            lines.push(palette.muted(format!("  [{}] {}", evidence.tier, evidence.detail)));
-        }
-        lines.push(String::new());
-    }
-
-    // Weaknesses
-    if report.weaknesses.is_empty() {
-        lines.push(palette.heading("Weaknesses"));
-        lines.push(palette.good("none detected"));
-    } else {
-        lines.push(palette.heading(format!("Weaknesses ({})", report.weaknesses.len())));
-        let items = report
-            .weaknesses
-            .iter()
-            .map(|w| {
-                let detail = match w.function.as_deref() {
-                    Some(function) => {
-                        format!("({}) — {}", display_symbol(function), w.evidence)
-                    }
-                    None => w.evidence.clone(),
-                };
-                format!(
-                    "  {} {} {}",
-                    severity_tag_label(palette, &w.severity),
-                    palette.warn(&w.weakness),
-                    palette.muted(&detail),
-                )
-            })
-            .collect();
-        push_capped(&mut lines, palette, full, items);
-        lines.push(String::new());
-    }
-
-    // Embedded keys
-    if report.embedded_keys.is_empty() {
-        lines.push(palette.heading("Embedded keys"));
-        lines.push(palette.muted("none found"));
-    } else {
-        lines.push(palette.heading(format!("Embedded keys ({})", report.embedded_keys.len())));
-        let items = report
-            .embedded_keys
-            .iter()
-            .map(|key| {
-                let mut line = format!(
-                    "  {} {} at {}",
-                    if key.validated {
-                        palette.dot_ok()
-                    } else {
-                        palette.dot_warn()
-                    },
-                    palette.code(&key.key_type),
-                    palette.muted(&key.offset),
-                );
-                line.push_str(&palette.muted(format!(
-                    "  bits={} validated={} confidence={}",
-                    key.bit_length
-                        .map(|bit_length| bit_length.to_string())
-                        .unwrap_or_else(|| "unknown".into()),
-                    if key.validated { "yes" } else { "no" },
-                    key.confidence,
-                )));
-                if !key.also_seen_in.is_empty() {
-                    line.push_str(&palette.muted(format!(
-                        "  reuse: {} other binary{}",
-                        key.also_seen_in.len(),
-                        if key.also_seen_in.len() == 1 {
-                            ""
-                        } else {
-                            "ies"
-                        },
-                    )));
-                }
-                line
-            })
-            .collect();
-        push_capped(&mut lines, palette, full, items);
-    }
-
-    println!(
-        "{}",
-        palette.panel(&format!("fat crypto · {}", report.binary), &lines)
-    );
-}
-
 fn severity_label(palette: &Palette, severity: &str) -> String {
     match severity.to_ascii_lowercase().as_str() {
         "critical" | "high" => palette.bad(severity.to_ascii_uppercase()),
         "medium" => palette.warn("MEDIUM"),
         "low" => palette.info("LOW"),
         _ => palette.muted(severity.to_ascii_uppercase()),
-    }
-}
-
-fn trust_relevance_label(palette: &Palette, relevance: &str) -> String {
-    match relevance.to_ascii_lowercase().as_str() {
-        "high" => palette.good(relevance),
-        "medium" => palette.warn(relevance),
-        "low" => palette.muted(relevance),
-        _ => palette.info(relevance),
     }
 }
 
@@ -2791,5 +2857,258 @@ return var_ah;
             "expected linked-path rationale: {:?}",
             context.why
         );
+    }
+
+    // ── infer_rootfs_context / collect_rootfs_elfs ─────────────────────
+
+    #[test]
+    fn test_infer_rootfs_context_for_usr_local_bin() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("/tmp/asus-rootfs/usr/local/bin/flasher")),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/bin/flasher".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_for_usr_local_lib_nested() {
+        assert_eq!(
+            infer_rootfs_context(Path::new(
+                "/tmp/asus-rootfs/usr/local/lib/compmanager/libcompcpld.so.13.15.0"
+            )),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/lib/compmanager/libcompcpld.so.13.15.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_keeps_rootfs_named_local() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("/tmp/local/bin/httpd")),
+            Some((PathBuf::from("/tmp/local"), "/bin/httpd".into()))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_for_relative_usr_local_path() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("usr/local/bin/flasher")),
+            Some((PathBuf::from("."), "/usr/local/bin/flasher".into()))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_skips_host_root() {
+        assert!(infer_rootfs_context(Path::new("/usr/local/bin/brew")).is_none());
+        assert!(infer_rootfs_context(Path::new("/usr/bin/ls")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_infer_rootfs_context_resolves_symlink_within_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let real = rootfs.join("usr/local/lib/libcompcpld.so.13.15.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        let nested = rootfs.join("usr/local/lib/compmanager");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = nested.join("libcompcpld.so.13.15.0");
+        std::os::unix::fs::symlink("../libcompcpld.so.13.15.0", &link).unwrap();
+
+        assert_eq!(
+            infer_rootfs_context(&link),
+            Some((
+                rootfs.to_path_buf(),
+                "/usr/local/lib/libcompcpld.so.13.15.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_no_rootfs_disables_rootfs_inference() {
+        let file = Path::new("/tmp/asus-rootfs/usr/local/bin/flasher");
+        assert!(inferred_rootfs_for_cli(file, true).is_none());
+        assert_eq!(
+            inferred_rootfs_for_cli(file, false),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/bin/flasher".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_collect_rootfs_elfs_includes_usr_local_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let expected = [
+            "usr/local/bin/flasher",
+            "usr/local/sbin/helper",
+            "usr/local/lib/libflash.so.13.37.0",
+            "usr/local/lib/compmanager/libcompcpld.so.13.15.0",
+        ];
+        for relative in expected {
+            let path = rootfs.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        }
+        std::fs::write(rootfs.join("usr/local/bin/script.sh"), b"#!/bin/sh\n").unwrap();
+
+        let elfs = collect_rootfs_elfs(rootfs);
+        let found: std::collections::HashSet<String> = elfs
+            .iter()
+            .map(|path| {
+                path.strip_prefix(rootfs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        for relative in expected {
+            assert!(
+                found.contains(relative),
+                "expected {relative} in collected elfs: {found:?}"
+            );
+        }
+        assert!(!found.contains("usr/local/bin/script.sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_rootfs_elfs_prefers_real_file_over_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let real = rootfs.join("usr/local/lib/libflash.so.13.37.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        let bin_dir = rootfs.join("usr/local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink("../lib/libflash.so.13.37.0", bin_dir.join("alias")).unwrap();
+
+        let elfs = collect_rootfs_elfs(rootfs);
+        let found: std::collections::HashSet<String> = elfs
+            .iter()
+            .map(|path| {
+                path.strip_prefix(rootfs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(found.contains("usr/local/lib/libflash.so.13.37.0"));
+        assert!(!found.contains("usr/local/bin/alias"));
+    }
+
+    // ── OpenSSL verification patterns ──────────────────────────────────
+
+    #[test]
+    fn test_classify_imports_openssl_verify_and_public_decrypt_symbols() {
+        let imports = vec![
+            Import {
+                name: "RSA_public_decrypt".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify_init".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyInit".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyUpdate".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyFinal".into(),
+            },
+            Import {
+                name: "EVP_DigestFinal_ex".into(),
+            },
+            Import {
+                name: "PEM_read_bio_PUBKEY".into(),
+            },
+            Import {
+                name: "PEM_read_PUBKEY".into(),
+            },
+            Import {
+                name: "PEM_read_bio_RSA_PUBKEY".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 10);
+        let category_of = |name: &str| {
+            classified
+                .iter()
+                .find(|item| item.name == name)
+                .map(|item| item.category.as_str())
+        };
+        for name in [
+            "RSA_public_decrypt",
+            "EVP_PKEY_verify_init",
+            "EVP_PKEY_verify",
+            "EVP_DigestVerifyInit",
+            "EVP_DigestVerifyUpdate",
+            "EVP_DigestVerifyFinal",
+            "PEM_read_bio_PUBKEY",
+            "PEM_read_PUBKEY",
+            "PEM_read_bio_RSA_PUBKEY",
+        ] {
+            assert_eq!(category_of(name), Some("asymmetric"), "symbol {name}");
+        }
+        assert_eq!(category_of("EVP_DigestFinal_ex"), Some("hash"));
+    }
+
+    #[test]
+    fn test_classify_crypto_libflash_signature_verifier() {
+        let imports = vec![
+            Import {
+                name: "EVP_PKEY_verify_init".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify".into(),
+            },
+            Import {
+                name: "PEM_read_bio_PUBKEY".into(),
+            },
+            Import {
+                name: "EVP_DigestInit_ex".into(),
+            },
+            Import {
+                name: "EVP_DigestUpdate".into(),
+            },
+            Import {
+                name: "EVP_DigestFinal_ex".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 6);
+        let class = classify_crypto(&classified, &[], &Some("OpenSSL".into()));
+        assert_eq!(class.role, "signature-verifier");
+    }
+
+    #[test]
+    fn test_classify_crypto_flasher_public_decrypt_role() {
+        let imports = vec![
+            Import {
+                name: "RSA_public_decrypt".into(),
+            },
+            Import {
+                name: "SHA1_Init".into(),
+            },
+            Import {
+                name: "RSA_size".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 3);
+        let class = classify_crypto(&classified, &[], &Some("OpenSSL".into()));
+        assert_eq!(class.role, "signature-verifier");
+        assert!(class.evidence[0].contains("verification but no decryption"));
     }
 }

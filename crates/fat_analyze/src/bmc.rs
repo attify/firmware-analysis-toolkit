@@ -151,7 +151,7 @@ pub fn inspect_bytes(
             report.findings.push(finding(
                 "BOOT-FIT-HASH-ONLY",
                 "warning",
-                "FIT contains image hash metadata and no image or configuration signature nodes"
+                "FIT contains image hash metadata and no image or configuration signature nodes; this is stored metadata and bootloader enforcement is untested"
                     .into(),
                 blob.offset,
                 4,

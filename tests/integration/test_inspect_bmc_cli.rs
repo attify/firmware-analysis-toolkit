@@ -44,7 +44,11 @@ fn bmc_json_tracks_fit_offsets_and_details_never_change_analysis() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|f| f["rule_id"] == "BOOT-FIT-HASH-ONLY"));
+        .any(|f| f["rule_id"] == "BOOT-FIT-HASH-ONLY"
+            && f["message"]
+                .as_str()
+                .unwrap()
+                .contains("bootloader enforcement is untested")));
     let text = run(&file, &["--details"]);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
@@ -95,7 +99,11 @@ fn sarif_has_rules_byte_locations_and_explicit_warning_gate() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|r| r["id"] == "BOOT-FIT-HASH-ONLY"));
+        .any(|r| r["id"] == "BOOT-FIT-HASH-ONLY"
+            && r["shortDescription"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("bootloader enforcement is untested")));
     assert!(
         result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
             .as_str()

@@ -118,6 +118,7 @@ where
         self.analyzer.analyze(&NormalizedAnalysisRequest {
             request: request.clone(),
             snapshot: None,
+            edge_ai_findings: Vec::new(),
             artifact_documents: Vec::new(),
             diagnostics: Vec::new(),
             historical_diagnostics: Vec::new(),

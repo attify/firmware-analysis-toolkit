@@ -1,3 +1,7 @@
+#[path = "../support/port.rs"]
+mod port;
+use port::no_listener_port;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,6 +14,8 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     let firmware_dir = tempdir().expect("firmware dir");
     let emux_dir = tempdir().expect("emux dir");
     let path_dir = tempdir().expect("path dir");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
 
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"firmware-bytes").expect("firmware file");
@@ -53,7 +59,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
             "--backend",
             "emux",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "emux-ref-1",
         ])
@@ -88,7 +94,7 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
     );
     let debug_surfaces_stdout = String::from_utf8_lossy(&debug_surfaces_output.stdout);
     assert!(debug_surfaces_stdout.contains("surface count: 4"));
-    assert!(debug_surfaces_stdout.contains("surface port-8080 [forwarded-port]"));
+    assert!(debug_surfaces_stdout.contains(&format!("surface port-{port} [forwarded-port]")));
     assert!(debug_surfaces_stdout.contains("surface emux-userspace [shell]"));
     assert!(debug_surfaces_stdout.contains("surface emux-monitor [monitor]"));
     assert!(debug_surfaces_stdout.contains("surface emux-gdb [debugger]"));

@@ -3,6 +3,22 @@ use std::path::Path;
 
 use crate::style::Palette;
 
+/// Render control characters as visible text without changing the report model.
+pub(super) fn escape_controls(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(super) fn key_value(key: &str, value: &str, width: usize, palette: Palette) -> Vec<String> {
     let mut lines = Vec::new();
     let key_width = 22.min(width / 3);
