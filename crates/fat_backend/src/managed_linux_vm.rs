@@ -1449,6 +1449,37 @@ fn validate_bundle(
         });
     }
 
+    // A present-but-empty asset is a placeholder, not a runnable bundle.
+    // Executability of the guest agent is deliberately not checked here:
+    // operators may invoke it through an interpreter, and the launch path
+    // reports unexecutable helpers when it actually needs them.
+    let mut unusable = Vec::new();
+    for (name, path) in [
+        (BASE_IMAGE_NAME, &base_image),
+        (GUEST_AGENT_NAME, &guest_agent),
+    ] {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+                unusable.push(format!("{name} is empty"))
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                unusable.push(format!("{name} is not a regular file"))
+            }
+            Err(error) => unusable.push(format!("{name} is unreadable: {error}")),
+            Ok(_) => {}
+        }
+    }
+    if !unusable.is_empty() {
+        return Err(ManagedLinuxVmPreparationError {
+            contract: BackendSubstrateContract::unavailable(
+                BackendSubstrateKind::ManagedLinuxVm,
+                "managed-linux-vm",
+                "managed Linux VM bundle assets are unusable",
+                format!("unusable bundle inputs: {}", unusable.join(", ")),
+            ),
+        });
+    }
+
     Ok(ManagedLinuxVmBundle {
         bundle_version: request.bundle_version.clone(),
         base_image,

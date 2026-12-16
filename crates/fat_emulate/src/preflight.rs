@@ -320,6 +320,14 @@ fn doctor_diagnostics_from_backend_summaries(
         .iter()
         .filter(|summary| !summary.is_available)
         .map(|summary| {
+            // A reachable Docker daemon cannot be "made available" as a launch
+            // path: there is no CLI adapter. Keep the action precise without
+            // adding a second subclass or repeating the backend summary.
+            let action = if summary.backend_id == "docker-native" {
+                "no CLI launch adapter: use qemu-direct with a verified kernel or a matching qemu-<arch> user-mode tool".to_string()
+            } else {
+                format!("make {} available or choose a fallback backend", summary.backend_id)
+            };
             ReportDiagnosticRecord::new(
                 report_id.to_string(),
                 DiagnosticPhase::SubstrateProvisioning,
@@ -330,10 +338,7 @@ fn doctor_diagnostics_from_backend_summaries(
                 DiagnosticConfidence::High,
                 DiagnosticActionability::FallbackRecommended,
                 summary.stable_summary.clone(),
-                vec![format!(
-                    "make {} available or choose a fallback backend",
-                    summary.backend_id
-                )],
+                vec![action],
             )
         })
         .collect();
@@ -494,5 +499,41 @@ mod doctor_tests {
         assert_eq!(value["host_arch"], std::env::consts::ARCH);
         assert!(value["backend_summaries"].is_array());
         assert!(value["diagnostics"].is_array());
+    }
+
+    #[test]
+    fn doctor_states_docker_native_adapter_without_extra_subclasses() {
+        let report = doctor_report_with_probe(&PathCommandProbe);
+        let docker = report
+            .backend_summaries
+            .iter()
+            .find(|summary| summary.backend_id == "docker-native")
+            .expect("docker-native summary");
+        assert!(!docker.is_available);
+        assert!(docker
+            .checks
+            .iter()
+            .any(|check| check.check_type == "adapter" && !check.passed));
+
+        let notes: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|record| record.subclass.as_deref() == Some("docker-native"))
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0]
+            .suggested_next_actions
+            .iter()
+            .any(|action| action.contains("no CLI launch adapter")));
+        assert!(!report.diagnostics.iter().any(|record| {
+            record
+                .suggested_next_actions
+                .iter()
+                .any(|action| action.contains("make docker-native available"))
+        }));
+        assert!(!report
+            .diagnostics
+            .iter()
+            .any(|record| record.subclass.as_deref() == Some("bmc-profile-inputs")));
     }
 }

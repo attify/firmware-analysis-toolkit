@@ -1,10 +1,12 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use fat_core::kernel_system::{verify_bundle_directory, KernelArtifactBundleManifest};
 use fat_core::rehosting_policy::SubstrateKind as LogicalSubstrateKind;
 
 use crate::driver::{BackendDriverContract, BackendDriverPhase};
@@ -24,6 +26,19 @@ const EMUX_DIR_ENV: &str = "FAT_EMUX_DIR";
 const EMUX_TUN_DEVICE_ENV: &str = "FAT_EMUX_TUN_DEVICE";
 pub const EMUX_ROOTFUL_PODMAN_ENV: &str = "FAT_EMUX_ROOTFUL_PODMAN";
 const EMUX_DEFAULT_TUN_DEVICE: &str = "/dev/net/tun";
+// Mirrors the environment contract in fat_emulate::kernel_catalog and
+// emulate_cmd. Kept local so the backend crate stays independent of the CLI.
+const SYSTEM_KERNEL_DIR_ENV: &str = "FAT_SYSTEM_KERNEL_DIR";
+const SYSTEM_KERNEL_SHA256_ENV: &str = "FAT_SYSTEM_KERNEL_SHA256";
+const MANAGED_KERNEL_STORE_ENV: &str = "FAT_KERNEL_STORE";
+/// User-mode emulators by guest architecture, mirroring the CLI's candidate
+/// set. These are distinct from the legacy `fat-qemu-direct` wrapper protocol.
+const QEMU_USER_EMULATORS: &[(&str, &[&str])] = &[
+    ("arm", &["qemu-arm"]),
+    ("aarch64", &["qemu-aarch64"]),
+    ("mipsel", &["qemu-mipsel"]),
+    ("mips", &["qemu-mips", "qemu-mipseb"]),
+];
 const EMUX_REQUIRED_SCRIPTS: &[&str] = &[
     "run-emux-docker",
     "emux-docker-shell",
@@ -697,6 +712,10 @@ fn health_summary_for_backend<P: CommandProbe + ?Sized>(
         return managed_linux_vm_health_summary_for_backend(backend);
     }
 
+    if backend.backend_id() == "qemu-direct" {
+        return qemu_direct_health_summary_for_backend(backend, probe);
+    }
+
     let required_commands = required_commands_for_host(backend.backend_id());
     let checks = command_checks(&required_commands, probe);
     let available_commands: Vec<String> = checks
@@ -1168,37 +1187,288 @@ fn docker_native_health_summary_for_backend<P: CommandProbe + ?Sized>(
     backend: &dyn Backend,
     probe: &P,
 ) -> BackendHealthSummary {
-    let check = docker_daemon_check(probe);
-    let is_available = check.passed;
-    let available_commands = if is_available {
-        vec![check.detail.clone()]
-    } else {
-        Vec::new()
+    let daemon = docker_daemon_check(probe);
+    // A reachable daemon is a host capability, not a launch path: preflight
+    // already refuses this backend because fat emulate has no adapter. Doctor
+    // must agree instead of advertising a backend no CLI command can use.
+    let adapter = BackendCheckRecord {
+        check_type: "adapter".to_string(),
+        subject: "docker-native".to_string(),
+        passed: false,
+        detail: "no CLI launch adapter in fat emulate".to_string(),
     };
-    let stable_summary = if is_available {
-        format!(
-            "{} [{}]: available via {}",
-            backend.display_name(),
-            backend.backend_id(),
-            check.detail
-        )
+    let daemon_state = if daemon.passed {
+        format!("daemon reachable via {}", daemon.detail)
     } else {
-        format!(
-            "{} [{}]: unavailable ({})",
-            backend.display_name(),
-            backend.backend_id(),
-            check.detail
-        )
+        daemon.detail.clone()
     };
 
     BackendHealthSummary {
         backend_id: backend.backend_id().to_string(),
         display_name: backend.display_name().to_string(),
         required_commands: vec!["docker".to_string()],
+        available_commands: Vec::new(),
+        is_available: false,
+        stable_summary: format!(
+            "{} [{}]: unavailable ({daemon_state}; no emulation launch adapter)",
+            backend.display_name(),
+            backend.backend_id()
+        ),
+        checks: vec![daemon, adapter],
+    }
+}
+
+/// Minimal catalog facts needed to check native system-mode kernel inputs.
+/// The CLI supplies these from its verified kernel catalog so this crate stays
+/// independent of the CLI and emulate crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelAssetProfile {
+    pub image_hint: String,
+    pub managed_bundle_id: Option<String>,
+    pub artifact_digest: Option<String>,
+}
+
+fn valid_sha256_hex(raw: &str) -> Option<String> {
+    let value = raw.trim().to_ascii_lowercase();
+    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(value)
+}
+
+/// Only a catalog-pinned bundle whose manifest and declared files pass the
+/// shared verifier counts as a verified managed kernel. No unrelated file is
+/// read and no store-wide scan is performed.
+fn verified_managed_bundle(profiles: &[KernelAssetProfile], store: &Path) -> Option<String> {
+    profiles.iter().find_map(|profile| {
+        let bundle_id = profile.managed_bundle_id.as_deref()?;
+        let pinned = profile.artifact_digest.as_deref()?;
+        let dir = store.join("bundles").join(bundle_id);
+        let bytes = fs::read(dir.join("manifest.json")).ok()?;
+        let manifest: KernelArtifactBundleManifest = serde_json::from_slice(&bytes).ok()?;
+        if manifest.id != bundle_id
+            || manifest.kernel_image.digest != pinned
+            || manifest.kernel_image.path != profile.image_hint
+            || verify_bundle_directory(&dir, &manifest).is_err()
+        {
+            return None;
+        }
+        Some(profile.image_hint.clone())
+    })
+}
+
+/// Report kernel inputs for native system mode, separate from backend tool
+/// inventory. Presence is configuration only: an external file and a
+/// syntactically valid operator digest are never presented as a verified
+/// kernel. The one verified state is a catalog-pinned managed bundle.
+pub fn system_kernel_prerequisites(profiles: &[KernelAssetProfile]) -> Vec<BackendCheckRecord> {
+    let mut checks = Vec::new();
+    let mut hints = BTreeSet::new();
+    for profile in profiles {
+        hints.insert(profile.image_hint.as_str());
+    }
+    let hints: Vec<&str> = hints.into_iter().collect();
+
+    match env::var_os(SYSTEM_KERNEL_DIR_ENV).map(PathBuf::from) {
+        None => checks.push(BackendCheckRecord {
+            check_type: "configuration".to_string(),
+            subject: "external-kernel-dir".to_string(),
+            passed: true,
+            detail: "not configured (optional when a managed bundle is verified)".to_string(),
+        }),
+        Some(dir) if !dir.is_dir() => checks.push(BackendCheckRecord {
+            check_type: "configuration".to_string(),
+            subject: "external-kernel-dir".to_string(),
+            passed: false,
+            detail: format!("configured but not a directory: {}", dir.display()),
+        }),
+        Some(dir) => {
+            checks.push(BackendCheckRecord {
+                check_type: "configuration".to_string(),
+                subject: "external-kernel-dir".to_string(),
+                passed: true,
+                detail: dir.display().to_string(),
+            });
+            let asset = hints.iter().find_map(|hint| {
+                fs::metadata(dir.join(hint))
+                    .ok()
+                    .filter(|meta| meta.is_file() && meta.len() > 0)
+                    .map(|_| *hint)
+            });
+            checks.push(BackendCheckRecord {
+                check_type: "configuration".to_string(),
+                subject: "kernel-asset".to_string(),
+                passed: asset.is_some(),
+                detail: match asset {
+                    Some(hint) => format!("catalog kernel image {hint} in {}", dir.display()),
+                    None if hints.is_empty() => "no catalog profiles to match against".to_string(),
+                    None => format!(
+                        "none of the catalog kernel images ({}) in {}",
+                        hints.join(", "),
+                        dir.display()
+                    ),
+                },
+            });
+
+            let digest = env::var(SYSTEM_KERNEL_SHA256_ENV).ok();
+            let valid = digest.as_deref().and_then(valid_sha256_hex);
+            let pinned = valid.as_deref().is_some_and(|value| {
+                profiles.iter().any(|profile| {
+                    profile
+                        .artifact_digest
+                        .as_deref()
+                        .and_then(|digest| digest.strip_prefix("sha256:"))
+                        == Some(value)
+                })
+            });
+            let (passed, detail) = match (valid, digest.as_deref()) {
+                (_, None) => (
+                    false,
+                    format!("{SYSTEM_KERNEL_SHA256_ENV} unset; launch cannot verify an external kernel"),
+                ),
+                (None, Some(_)) => (
+                    false,
+                    format!("{SYSTEM_KERNEL_SHA256_ENV} is not 64 hexadecimal characters"),
+                ),
+                (Some(value), Some(_)) if pinned => (
+                    true,
+                    format!("operator digest matches a catalog-pinned kernel artifact ({value}); bytes verified at launch"),
+                ),
+                (Some(value), Some(_)) => (
+                    true,
+                    format!("operator digest configured ({value}); not pinned to a catalog artifact and not verified by doctor — launch verifies the selected kernel"),
+                ),
+            };
+            checks.push(BackendCheckRecord {
+                check_type: "configuration".to_string(),
+                subject: "kernel-digest".to_string(),
+                passed,
+                detail,
+            });
+        }
+    }
+
+    match env::var_os(MANAGED_KERNEL_STORE_ENV).map(PathBuf::from) {
+        None => checks.push(BackendCheckRecord {
+            check_type: "configuration".to_string(),
+            subject: "managed-kernel-store".to_string(),
+            passed: true,
+            detail: "not configured (optional when an external kernel is configured)".to_string(),
+        }),
+        Some(store) if !store.is_dir() => checks.push(BackendCheckRecord {
+            check_type: "configuration".to_string(),
+            subject: "managed-kernel-store".to_string(),
+            passed: false,
+            detail: format!("configured but not a directory: {}", store.display()),
+        }),
+        Some(store) => {
+            checks.push(BackendCheckRecord {
+                check_type: "configuration".to_string(),
+                subject: "managed-kernel-store".to_string(),
+                passed: true,
+                detail: store.display().to_string(),
+            });
+            let verified = verified_managed_bundle(profiles, &store);
+            checks.push(BackendCheckRecord {
+                check_type: "verified".to_string(),
+                subject: "managed-kernel-bundle".to_string(),
+                passed: verified.is_some(),
+                detail: match verified {
+                    Some(hint) => format!(
+                        "catalog-pinned bundle verified for {hint} in {}",
+                        store.display()
+                    ),
+                    None => format!(
+                        "no catalog-pinned bundle with a verified manifest in {}",
+                        store.display()
+                    ),
+                },
+            });
+        }
+    }
+    checks
+}
+
+/// QEMU backend health is tool inventory only. Mode readiness (a verified
+/// kernel, wrapper protocol, or a working user-mode emulator) cannot be
+/// established from a path, so it is reported separately by `fat doctor`.
+fn qemu_direct_health_summary_for_backend<P: CommandProbe + ?Sized>(
+    backend: &dyn Backend,
+    probe: &P,
+) -> BackendHealthSummary {
+    let command_names = required_commands_for_host("qemu-direct");
+    let mut checks = command_checks(&command_names, probe);
+    let mut detected: Vec<String> = checks
+        .iter()
+        .filter(|check| check.passed)
+        .map(|check| check.subject.clone())
+        .collect();
+    let wrapper = probe.command_path("fat-qemu-direct");
+    checks.push(BackendCheckRecord {
+        check_type: "wrapper".to_string(),
+        subject: "fat-qemu-direct".to_string(),
+        passed: wrapper.is_some(),
+        detail: wrapper.as_ref().map_or_else(
+            || "not detected — legacy service mode needs this wrapper".to_string(),
+            |path| {
+                format!(
+                    "{} detected (presence only, not a launch check)",
+                    path.display()
+                )
+            },
+        ),
+    });
+    if wrapper.is_some() {
+        detected.push("fat-qemu-direct wrapper".to_string());
+    }
+    for (architecture, candidates) in QEMU_USER_EMULATORS {
+        let found = candidates
+            .iter()
+            .find_map(|command| probe.command_path(command).map(|path| (*command, path)));
+        let passed = found.is_some();
+        let detail = match found {
+            Some((command, path)) => {
+                detected.push(command.to_string());
+                format!("{command} at {}", path.display())
+            }
+            None => format!("missing one of {}", candidates.join(", ")),
+        };
+        checks.push(BackendCheckRecord {
+            check_type: "user-mode".to_string(),
+            subject: format!("{architecture} user emulator"),
+            passed,
+            detail,
+        });
+    }
+    let is_available = !detected.is_empty();
+    let available_commands = checks
+        .iter()
+        .filter(|check| check.check_type == "command" && check.passed)
+        .map(|check| check.detail.clone())
+        .collect();
+    let stable_summary = if is_available {
+        format!(
+            "{} [{}]: launch tools detected ({}) — kernel/digest readiness is reported separately by fat doctor; tool presence alone does not boot a guest",
+            backend.display_name(),
+            backend.backend_id(),
+            detected.join(", ")
+        )
+    } else {
+        format!(
+            "{} [{}]: no QEMU launch tools detected (checked qemu-system-*, fat-qemu-direct and qemu-<arch>)",
+            backend.display_name(),
+            backend.backend_id()
+        )
+    };
+
+    BackendHealthSummary {
+        backend_id: backend.backend_id().to_string(),
+        display_name: backend.display_name().to_string(),
+        required_commands: command_names
+            .iter()
+            .map(|command| (*command).to_string())
+            .collect(),
         available_commands,
         is_available,
         stable_summary,
-        checks: vec![check],
+        checks,
     }
 }
 
