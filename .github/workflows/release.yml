@@ -143,7 +143,7 @@ jobs:
       - name: "Stage runtime data and dependency licenses"
         run: |
           python3 scripts/prepare-release-resources.py
-          bash scripts/generate-third-party-licenses.sh dist/release-resources/third-party-licenses.json
+          bash scripts/generate-third-party-licenses.sh target/release-resources/third-party-licenses.json
         shell: "bash"
       - uses: swatinem/rust-cache@v2
         with:

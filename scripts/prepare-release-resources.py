@@ -14,8 +14,7 @@ version = manifest["data_version"]
 archive = REPO / "dist" / f"fat-data-{version}.zip"
 builder["build"](archive, manifest, entries)
 Path(f"{archive}.sha256").write_text(builder["sha256"](archive) + "\n", encoding="ascii")
-# A partial Rust cache restore cleans target/ after the CI staging step.
-stage = REPO / "dist/release-resources"
+stage = REPO / "target/release-resources"
 data = stage / "share/fat"
 if data.exists():
     shutil.rmtree(data)
