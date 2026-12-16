@@ -51,6 +51,8 @@ mod carve_cmd;
 mod chain_query_cmd;
 mod crypto_census_cmd;
 mod crypto_cmd;
+mod crypto_progress;
+mod crypto_report;
 mod data_cmd;
 mod debug_cmd;
 mod decompile_cmd;
@@ -1594,9 +1596,12 @@ enum Command {
         /// Output as JSON instead of structured text
         #[arg(long)]
         json: bool,
-        /// Show the full uncapped report instead of the compact panel
+        /// Show the full uncapped report without compact row limits
         #[arg(long)]
         full: bool,
+        /// Skip rootfs trust-map and key-reuse scans; analyze only the target binary
+        #[arg(long)]
+        no_rootfs: bool,
     },
     /// Extract embedded key material and crypto evidence from a firmware binary.
     ///
@@ -1621,6 +1626,12 @@ enum Command {
         /// Write extracted PEM/raw key artifacts and a manifest to this directory
         #[arg(long)]
         output_dir: Option<PathBuf>,
+        /// Show the full uncapped report without compact row limits
+        #[arg(long)]
+        full: bool,
+        /// Skip rootfs trust-map and key-reuse scans; analyze only the target binary
+        #[arg(long)]
+        no_rootfs: bool,
     },
     /// Test whether a firmware byte window behaves like a signature for a public key.
     ///
@@ -2386,7 +2397,32 @@ fn require_research_profile(profile: Option<String>) -> DynResult<String> {
     })
 }
 
+fn is_broken_stdout_pipe_panic(message: &str) -> bool {
+    message.starts_with("failed printing to stdout:")
+        && (message.contains("Broken pipe") || message.contains("os error 32"))
+}
+
 fn main() {
+    // Rust's std runtime ignores SIGPIPE on Unix, so `println!` panics when
+    // stdout closes early (e.g. `fat ... | head`). Exit cleanly for that one
+    // panic instead of restoring SIG_DFL: fat also writes to child stdin pipes
+    // and Unix/TCP sockets, where SIG_DFL would kill the process instead of
+    // returning an `ErrorKind::BrokenPipe` error. All other panics keep the
+    // default hook.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        if is_broken_stdout_pipe_panic(message) {
+            std::process::exit(0);
+        }
+        default_panic_hook(info);
+    }));
+
     // Keep piped child-tool output plain; FAT applies its own styling.
     // SAFETY: This is the first work at the executable entry point, before
     // starting threads or initializing libraries that may read the environment.
@@ -3325,12 +3361,33 @@ fn run() -> DynResult<()> {
         Some(Command::InspectHandoff { file, json }) => inspect_handoff_cmd::run(&file, json),
         Some(Command::BundleReality { file, json }) => bundle_reality_cmd::run(&file, json),
         Some(Command::RuntimePlane { file, json }) => runtime_plane_cmd::run(&file, json),
-        Some(Command::Crypto { file, json, full }) => crypto_cmd::run(&file, json, None, full),
+        Some(Command::Crypto {
+            file,
+            json,
+            full,
+            no_rootfs,
+        }) => crypto_cmd::run(
+            &file,
+            json,
+            None,
+            full,
+            no_rootfs,
+            crypto_cmd::CryptoCommandMode::Analyze,
+        ),
         Some(Command::CryptoExtract {
             file,
             json,
             output_dir,
-        }) => crypto_cmd::run(&file, json, output_dir.as_deref(), false),
+            full,
+            no_rootfs,
+        }) => crypto_cmd::run(
+            &file,
+            json,
+            output_dir.as_deref(),
+            full,
+            no_rootfs,
+            crypto_cmd::CryptoCommandMode::Extract,
+        ),
         Some(Command::SignatureFit {
             firmware,
             key_blob,
@@ -7302,5 +7359,21 @@ mod tests {
             OsString::from_vec(vec![b'-', b'f', b'w', 0xFF, b'.', b'b', b'i', b'n'])
         );
         assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn broken_stdout_pipe_panic_detection_is_specific_to_stdout_broken_pipe() {
+        assert!(super::is_broken_stdout_pipe_panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "failed printing to stdout: other error"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "assertion failed: x > 0"
+        ));
     }
 }

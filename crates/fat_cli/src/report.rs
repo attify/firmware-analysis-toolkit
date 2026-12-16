@@ -40,7 +40,7 @@ impl Report {
         Self::with_layout(title, palette, terminal_width())
     }
 
-    fn with_layout(title: &str, palette: Palette, width: usize) -> Self {
+    pub(crate) fn with_layout(title: &str, palette: Palette, width: usize) -> Self {
         let mut report = Self {
             palette,
             width: width.clamp(1, MAX_WIDTH),

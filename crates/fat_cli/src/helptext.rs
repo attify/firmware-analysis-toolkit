@@ -1468,6 +1468,14 @@ pub fn apply(root: &mut Command) {
             &[
                 ("file", "Path to a firmware binary to analyze"),
                 ("json", "Emit machine-readable JSON instead of text"),
+                (
+                    "full",
+                    "Show the full uncapped report without compact row limits",
+                ),
+                (
+                    "no_rootfs",
+                    "Skip rootfs trust-map and key-reuse scans; analyze only the target binary",
+                ),
             ],
         );
     }
@@ -1486,6 +1494,14 @@ pub fn apply(root: &mut Command) {
                 (
                     "output_dir",
                     "Write extracted PEM key artifacts and a JSON manifest to this directory",
+                ),
+                (
+                    "full",
+                    "Show the full uncapped report without compact row limits",
+                ),
+                (
+                    "no_rootfs",
+                    "Skip rootfs trust-map and key-reuse scans; analyze only the target binary",
                 ),
             ],
         );
@@ -2609,8 +2625,8 @@ const INSPECT_BMC_AFTER: &str = r#"Syntax:
 What it does:
   Inspects raw BMC flash without executing firmware or contacting a controller.
   Reports layout, FIT hash/signature metadata, located platform markers, and
-  CRC-valid U-Boot environments. Signature nodes are stored metadata;
-  cryptographic verification and bootloader enforcement are not tested.
+  CRC-valid U-Boot environments. FIT hash and signature metadata are stored
+  metadata; cryptographic verification and bootloader enforcement are not tested.
 
   --details expands text tables without changing analysis or structured output.
   --json includes scan bounds and diagnostics; --sarif emits SARIF 2.1.0.
@@ -3066,7 +3082,7 @@ Tips:
 "#;
 
 const CRYPTO_AFTER: &str = r#"Syntax:
-  fat crypto --file <binary> [--json]
+  fat crypto --file <binary> [--json] [--full] [--no-rootfs]
 
 What it does:
   Profiles crypto-related functions, extracts likely key material, and flags
@@ -3079,15 +3095,18 @@ What it does:
 Examples:
   fat crypto --file ./usr/lib/libdecrypt.so
   fat crypto --file ./usr/lib/libdecrypt.so --json
+  fat crypto --file ./usr/local/bin/flasher --no-rootfs
 
 Tips:
   - Use this when you want both crypto role classification and embedded key extraction in one pass.
   - If the immediate question is just “what key material is embedded here?”, `fat crypto-extract` is the extraction-focused alias.
+  - Use `--no-rootfs` to skip rootfs trust-map and key-reuse scans and analyze only the target binary.
+  - `--full` shows the full uncapped report without compact row limits.
   - AES hex validation proves that the literal decodes to 16, 24, or 32 bytes; it does not prove the key is used at runtime.
 "#;
 
 const CRYPTO_EXTRACT_AFTER: &str = r#"Syntax:
-  fat crypto-extract --file <binary> [--json] [--output-dir <dir>]
+  fat crypto-extract --file <binary> [--json] [--full] [--output-dir <dir>] [--no-rootfs]
 
 What it does:
   Extraction-focused alias for `fat crypto`. It surfaces embedded key material,
@@ -3115,16 +3134,20 @@ What it does:
   OpenSSL, and reported with `validated: true` when it parses as a valid key.
   `--output-dir` writes those PEM artifacts plus `crypto_extract_manifest.json`
   so notebook workflows do not need a custom Python PEM extraction step.
+  `--full` shows the full uncapped report without compact row limits.
 
 Examples:
   fat crypto-extract --file ./usr/lib/libdecrypter.so
   fat crypto-extract --file ./usr/lib/libdecrypter.so --json
+  fat crypto-extract --file ./usr/lib/libdecrypter.so --full
   fat crypto-extract --file ./usr/lib/libdecrypter.so --output-dir ./keys
   fat crypto-extract --file ./usr/bin/btgatt-server --json
+  fat crypto-extract --file ./usr/local/bin/flasher --no-rootfs
 
 Tips:
   - Use this after `fat trust-map` when a helper library still deserves forensic key extraction.
   - Key presence alone does not prove that the binary governs updates; pair this with `fat trust-map`.
+  - Use `--no-rootfs` to skip rootfs trust-map and key-reuse scans and analyze only the target binary.
   - If the same key material also appears in the governing updater path, FAT reports that explicitly as stronger relevance than a helper-only copy.
   - Use offsets such as 0x30C30 from the report to pivot into disassembly, xrefs, or a debugger.
 "#;

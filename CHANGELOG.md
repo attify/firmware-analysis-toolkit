@@ -64,12 +64,16 @@
   Network reports label recorded readiness in text and include each matched
   endpoint's `recorded_state` in JSON.
 - `inspect bmc` reports static AMI FMH partition names, offsets, sizes, and derived MTD mapping.
+- `inspect bmc` qualifies `BOOT-FIT-HASH-ONLY` as stored metadata with untested bootloader enforcement and documents that a hash-only FIT is not proof of an unsigned boot chain.
 - `inspect bmc` groups matching environment values and puts the FIT
   configuration and components together. `rehost profiles list` labels
   profile names, boot modes and machines.
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
 - `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
+- `fat crypto` and `fat crypto-extract` show live progress stages on interactive
+  runs and a structured terminal report; `--full` expands capped rows and is
+  now supported on `crypto-extract`.
 
 ### Fixed
 

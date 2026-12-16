@@ -8790,8 +8790,10 @@ fn render_launch_output(
 /// Supports both YAML (line-oriented parser) and JSON (serde_json).
 /// Resolves the plugin .so from well-known locations:
 ///   1. FAT_HOOK_PLUGIN_PATH env var
-///   2. scripts/fat-hook.so relative to the repo root
-///   3. fat-hook.so in the same directory as the config file
+///   2. ~/.fat/fat-hook.so (default user location)
+///   3. scripts/fat-hook.so relative to the repo root (walking up from the executable)
+///   4. fat-hook.so in the same directory as the config file
+///   5. fat-hook.so in the current working directory
 fn build_instrumentation_config(
     config_path: &Path,
 ) -> DynResult<fat_core::rehosting_recipe::InstrumentationConfig> {
@@ -8940,19 +8942,53 @@ fn parse_hooks_yaml(content: &str) -> DynResult<Vec<fat_core::rehosting_recipe::
     Ok(hooks)
 }
 
+/// Default user location for the fat-hook.so plugin: `~/.fat/fat-hook.so`.
+fn default_hook_plugin_path(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|h| h.join(".fat").join("fat-hook.so"))
+}
+
 /// Resolve the fat-hook.so plugin path from well-known locations.
 fn resolve_plugin_path(config_path: &Path) -> DynResult<PathBuf> {
+    let env_override = std::env::var("FAT_HOOK_PLUGIN_PATH").ok();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_plugin_path_with(
+        config_path,
+        env_override.as_deref(),
+        home.as_deref(),
+        exe.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+fn resolve_plugin_path_with(
+    config_path: &Path,
+    env_override: Option<&str>,
+    home_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> DynResult<PathBuf> {
     // 1. Environment variable override
-    if let Ok(env_path) = std::env::var("FAT_HOOK_PLUGIN_PATH") {
-        let p = PathBuf::from(&env_path);
+    if let Some(env_path) = env_override.filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(env_path);
         if p.exists() {
             return Ok(p);
         }
         return Err(format!("FAT_HOOK_PLUGIN_PATH={env_path} does not exist").into());
     }
 
-    // 2. scripts/fat-hook.so relative to the binary's location
-    if let Ok(exe) = std::env::current_exe() {
+    // 2. Default user location: ~/.fat/fat-hook.so
+    if let Some(default_path) = default_hook_plugin_path(home_dir)
+        && default_path.exists()
+    {
+        return Ok(default_path);
+    }
+
+    // 3. scripts/fat-hook.so relative to the binary's location
+    if let Some(exe) = exe_path {
         // Walk up from the binary to find the repo root
         for ancestor in exe.ancestors().skip(1) {
             let candidate = ancestor.join("scripts").join("fat-hook.so");
@@ -8962,7 +8998,7 @@ fn resolve_plugin_path(config_path: &Path) -> DynResult<PathBuf> {
         }
     }
 
-    // 3. Same directory as the config file
+    // 4. Same directory as the config file
     if let Some(config_dir) = config_path.parent() {
         let candidate = config_dir.join("fat-hook.so");
         if candidate.exists() {
@@ -8970,16 +9006,17 @@ fn resolve_plugin_path(config_path: &Path) -> DynResult<PathBuf> {
         }
     }
 
-    // 4. Current working directory
-    let cwd_candidate = PathBuf::from("fat-hook.so");
-    if cwd_candidate.exists() {
-        return Ok(cwd_candidate.canonicalize()?);
+    // 5. Current working directory
+    if let Some(cwd) = cwd {
+        let cwd_candidate = cwd.join("fat-hook.so");
+        if cwd_candidate.exists() {
+            return Ok(cwd_candidate.canonicalize().unwrap_or(cwd_candidate));
+        }
     }
 
     Err(
-        "cannot locate fat-hook.so plugin — set FAT_HOOK_PLUGIN_PATH or \
-         build it with: cc -shared -fPIC -o fat-hook.so scripts/fat-hook-plugin.c \
-         $(pkg-config --cflags glib-2.0) -I$(brew --prefix)/include -undefined dynamic_lookup"
+        "cannot locate fat-hook.so plugin (default: ~/.fat/fat-hook.so) — set FAT_HOOK_PLUGIN_PATH or \
+         build it with: mkdir -p ~/.fat && cc -shared -fPIC -o ~/.fat/fat-hook.so scripts/fat-hook-plugin.c $(pkg-config --cflags glib-2.0) -I$(brew --prefix)/include -undefined dynamic_lookup"
             .into(),
     )
 }
@@ -9317,6 +9354,112 @@ hooks:
         assert!(script.contains("'-plugin'"));
         assert!(script.contains("fat-hook.so,hook=0x00448784:system:m2"));
         assert!(script.contains("instrument-trace.jsonl"));
+    }
+
+    // -- Plugin path resolution tests --
+
+    fn touch_plugin_file(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"stub").unwrap();
+    }
+
+    #[test]
+    fn resolve_plugin_path_prefers_env_override_over_default() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let default_plugin = home.join(".fat").join("fat-hook.so");
+        touch_plugin_file(&default_plugin);
+
+        let override_plugin = root.path().join("custom").join("fat-hook.so");
+        touch_plugin_file(&override_plugin);
+
+        let resolved = resolve_plugin_path_with(
+            &root.path().join("config").join("hooks.yaml"),
+            Some(override_plugin.to_str().unwrap()),
+            Some(&home),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved, override_plugin);
+    }
+
+    #[test]
+    fn resolve_plugin_path_uses_default_dot_fat_location() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let default_plugin = home.join(".fat").join("fat-hook.so");
+        touch_plugin_file(&default_plugin);
+
+        // Lowest-priority candidates are all present and must lose to ~/.fat/fat-hook.so.
+        let repo = root.path().join("repo");
+        let exe = repo.join("target").join("debug").join("fat");
+        touch_plugin_file(&repo.join("scripts").join("fat-hook.so"));
+
+        let config_dir = root.path().join("config");
+        let config_path = config_dir.join("hooks.yaml");
+        touch_plugin_file(&config_dir.join("fat-hook.so"));
+
+        let cwd = root.path().join("cwd");
+        touch_plugin_file(&cwd.join("fat-hook.so"));
+
+        let resolved =
+            resolve_plugin_path_with(&config_path, None, Some(&home), Some(&exe), Some(&cwd))
+                .unwrap();
+
+        assert_eq!(resolved, default_plugin);
+    }
+
+    #[test]
+    fn resolve_plugin_path_falls_back_to_scripts_config_dir_and_cwd() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+
+        let repo = root.path().join("repo");
+        let exe = repo.join("target").join("debug").join("fat");
+        let scripts_plugin = repo.join("scripts").join("fat-hook.so");
+        touch_plugin_file(&scripts_plugin);
+
+        let config_dir = root.path().join("config");
+        let config_path = config_dir.join("hooks.yaml");
+        let config_plugin = config_dir.join("fat-hook.so");
+        touch_plugin_file(&config_plugin);
+
+        let cwd = root.path().join("cwd");
+        let cwd_plugin = cwd.join("fat-hook.so");
+        touch_plugin_file(&cwd_plugin);
+
+        let resolve = |exe_path: Option<&Path>| {
+            resolve_plugin_path_with(&config_path, None, Some(&home), exe_path, Some(&cwd)).unwrap()
+        };
+
+        // 3. scripts/fat-hook.so from the binary's ancestors wins when present
+        assert_eq!(resolve(Some(&exe)), scripts_plugin);
+
+        // 4. Config directory wins once the scripts candidate is gone
+        fs::remove_file(&scripts_plugin).unwrap();
+        assert_eq!(resolve(Some(&exe)), config_plugin);
+
+        // 5. CWD wins once the config-dir candidate is gone
+        fs::remove_file(&config_plugin).unwrap();
+        assert_eq!(resolve(Some(&exe)), cwd_plugin.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn resolve_plugin_path_errors_when_missing_and_mentions_dot_fat() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let config_path = root.path().join("config").join("hooks.yaml");
+        let cwd = root.path().join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let err = resolve_plugin_path_with(&config_path, None, Some(&home), None, Some(&cwd))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("~/.fat/fat-hook.so"));
+        assert!(err.contains("FAT_HOOK_PLUGIN_PATH"));
     }
 
     #[test]
