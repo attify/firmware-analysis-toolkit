@@ -118,7 +118,7 @@ For a local archive build:
 
 ```bash
 python3 scripts/prepare-release-resources.py
-bash scripts/generate-third-party-licenses.sh target/release-resources/third-party-licenses.json
+bash scripts/generate-third-party-licenses.sh dist/release-resources/third-party-licenses.json
 LZMA_API_STATIC=1 BZIP2_NO_PKG_CONFIG=1 dist build --artifacts=local --target TARGET
 python3 scripts/smoke-release.py target/distrib/firmware-analysis-toolkit-TARGET.tar.gz --version "$release_version"
 ```
