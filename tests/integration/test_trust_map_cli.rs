@@ -117,31 +117,35 @@ esac
         std::fs::set_permissions(&rabin2_path, perms).expect("chmod");
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
-        .args([
-            "trust-map",
-            "--rootfs",
-            rootfs.to_str().expect("rootfs path"),
-        ])
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                path_dir.path().display(),
-                std::env::var("PATH").expect("system PATH")
-            ),
-        )
-        .output()
-        .expect("fat trust-map runs");
+    let run = |subcommand: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args([
+                subcommand,
+                "--rootfs",
+                rootfs.to_str().expect("rootfs path"),
+            ])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    path_dir.path().display(),
+                    std::env::var("PATH").expect("system PATH")
+                ),
+            )
+            .output()
+            .unwrap_or_else(|err| panic!("fat {subcommand} runs: {err}"));
 
-    assert!(
-        output.status.success(),
-        "expected success, got status {:?}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+        assert!(
+            output.status.success(),
+            "expected {subcommand} success, got status {:?}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let stdout = run("trust-map");
     for needle in [
         "Governing update path",
         "/sbin/slpupgrade",
@@ -153,6 +157,24 @@ esac
             "expected output to contain {needle}, got:\n{stdout}"
         );
     }
+    assert_eq!(
+        stdout.matches("Governing update path").count(),
+        1,
+        "expected one governing update path section, got:\n{stdout}"
+    );
+
+    let boundary_stdout = run("trust-boundary");
+    for needle in ["Firmware update path", "/sbin/slpupgrade"] {
+        assert!(
+            boundary_stdout.contains(needle),
+            "expected trust-boundary output to contain {needle}, got:\n{boundary_stdout}"
+        );
+    }
+    assert_eq!(
+        boundary_stdout.matches("Firmware update path").count(),
+        1,
+        "expected one trust-boundary report on stdout, got:\n{boundary_stdout}"
+    );
 }
 
 #[test]
