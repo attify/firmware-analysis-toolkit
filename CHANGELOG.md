@@ -64,6 +64,7 @@
 
 ### Fixed
 
+- `trust-map` and `trust-boundary` print their text reports again.
 - `search --all-files` searches text files line by line and raw binary files as
   printable strings with byte offsets.
 

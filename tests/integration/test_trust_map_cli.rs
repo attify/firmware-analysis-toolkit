@@ -117,31 +117,39 @@ esac
         std::fs::set_permissions(&rabin2_path, perms).expect("chmod");
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
-        .args([
-            "trust-map",
-            "--rootfs",
-            rootfs.to_str().expect("rootfs path"),
-        ])
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                path_dir.path().display(),
-                std::env::var("PATH").expect("system PATH")
-            ),
-        )
-        .output()
-        .expect("fat trust-map runs");
+    let render = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+            .args([command, "--rootfs"])
+            .arg(rootfs)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    path_dir.path().display(),
+                    std::env::var("PATH").expect("system PATH")
+                ),
+            )
+            .output()
+            .expect("trust report runs");
+        assert!(
+            output.status.success(),
+            "{command} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 report")
+    };
 
+    let boundary = render("trust-boundary");
     assert!(
-        output.status.success(),
-        "expected success, got status {:?}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        boundary.contains("Firmware update path"),
+        "missing update section in trust-boundary output: {boundary:?}"
+    );
+    assert!(
+        boundary.contains("/sbin/slpupgrade"),
+        "missing updater in trust-boundary output: {boundary:?}"
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = render("trust-map");
     for needle in [
         "Governing update path",
         "/sbin/slpupgrade",
