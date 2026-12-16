@@ -4747,11 +4747,8 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(!error.contains(plan.session.session_id.as_str()), "{error}");
-        assert!(
-            !error.contains(plan.requested_session_id.as_str()),
-            "{error}"
-        );
+        assert!(!error.contains(plan.session.session_id.as_str()));
+        assert!(!error.contains(plan.requested_session_id.as_str()));
         assert!(error.contains(
             runtime_staging_root(project.path(), &plan)
                 .display()
@@ -4784,10 +4781,10 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("cannot read"), "{error}");
-        assert!(error.contains("InvalidData"), "{error}");
-        assert!(!error.contains(session_id.as_str()), "{error}");
-        assert!(!error.contains(requested_id.as_str()), "{error}");
+        assert!(error.contains("cannot read"));
+        assert!(error.contains("InvalidData"));
+        assert!(!error.contains(session_id.as_str()));
+        assert!(!error.contains(requested_id.as_str()));
     }
 
     #[test]
@@ -4814,9 +4811,9 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("overflow"), "{error}");
-        assert!(!error.contains(session_id.as_str()), "{error}");
-        assert!(!error.contains(requested_id.as_str()), "{error}");
+        assert!(error.contains("overflow"));
+        assert!(!error.contains(session_id.as_str()));
+        assert!(!error.contains(requested_id.as_str()));
     }
 
     #[test]
@@ -4827,20 +4824,12 @@ mod tests {
         );
         let diagnostic = native_bmc_staging_conflict_error(&plan, path);
         assert!(diagnostic.summary.contains(&path.display().to_string()));
-        assert!(
-            !diagnostic
-                .summary
-                .contains(plan.session.session_id.as_str()),
-            "{}",
-            diagnostic.summary
-        );
-        assert!(
-            !diagnostic
-                .summary
-                .contains(plan.requested_session_id.as_str()),
-            "{}",
-            diagnostic.summary
-        );
+        assert!(!diagnostic
+            .summary
+            .contains(plan.session.session_id.as_str()));
+        assert!(!diagnostic
+            .summary
+            .contains(plan.requested_session_id.as_str()));
         assert!(diagnostic.summary.contains("--session-id"));
         assert!(diagnostic.summary.contains("--gc"));
     }
