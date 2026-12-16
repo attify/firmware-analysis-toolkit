@@ -61,6 +61,9 @@
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
 - `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
+- `fat crypto` and `fat crypto-extract` show live progress stages on interactive
+  runs and a structured terminal report; `--full` expands capped rows and is
+  now supported on `crypto-extract`.
 
 ### Fixed
 

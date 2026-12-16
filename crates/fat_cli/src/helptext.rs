@@ -1468,6 +1468,10 @@ pub fn apply(root: &mut Command) {
             &[
                 ("file", "Path to a firmware binary to analyze"),
                 ("json", "Emit machine-readable JSON instead of text"),
+                (
+                    "full",
+                    "Show the full uncapped report without compact row limits",
+                ),
             ],
         );
     }
@@ -1486,6 +1490,10 @@ pub fn apply(root: &mut Command) {
                 (
                     "output_dir",
                     "Write extracted PEM key artifacts and a JSON manifest to this directory",
+                ),
+                (
+                    "full",
+                    "Show the full uncapped report without compact row limits",
                 ),
             ],
         );
@@ -3066,7 +3074,7 @@ Tips:
 "#;
 
 const CRYPTO_AFTER: &str = r#"Syntax:
-  fat crypto --file <binary> [--json]
+  fat crypto --file <binary> [--json] [--full]
 
 What it does:
   Profiles crypto-related functions, extracts likely key material, and flags
@@ -3083,11 +3091,12 @@ Examples:
 Tips:
   - Use this when you want both crypto role classification and embedded key extraction in one pass.
   - If the immediate question is just “what key material is embedded here?”, `fat crypto-extract` is the extraction-focused alias.
+  - `--full` shows the full uncapped report without compact row limits.
   - AES hex validation proves that the literal decodes to 16, 24, or 32 bytes; it does not prove the key is used at runtime.
 "#;
 
 const CRYPTO_EXTRACT_AFTER: &str = r#"Syntax:
-  fat crypto-extract --file <binary> [--json] [--output-dir <dir>]
+  fat crypto-extract --file <binary> [--json] [--full] [--output-dir <dir>]
 
 What it does:
   Extraction-focused alias for `fat crypto`. It surfaces embedded key material,
@@ -3115,10 +3124,12 @@ What it does:
   OpenSSL, and reported with `validated: true` when it parses as a valid key.
   `--output-dir` writes those PEM artifacts plus `crypto_extract_manifest.json`
   so notebook workflows do not need a custom Python PEM extraction step.
+  `--full` shows the full uncapped report without compact row limits.
 
 Examples:
   fat crypto-extract --file ./usr/lib/libdecrypter.so
   fat crypto-extract --file ./usr/lib/libdecrypter.so --json
+  fat crypto-extract --file ./usr/lib/libdecrypter.so --full
   fat crypto-extract --file ./usr/lib/libdecrypter.so --output-dir ./keys
   fat crypto-extract --file ./usr/bin/btgatt-server --json
 

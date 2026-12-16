@@ -586,8 +586,35 @@ pub fn check_rabin2() -> Result<(), String> {
     }
 }
 
+/// Live progress snapshot emitted while scanning a firmware rootfs.
+#[derive(Debug, Clone)]
+pub struct RootfsScanProgress<'a> {
+    /// 1-based index of the ELF currently being scanned.
+    pub current: usize,
+    /// Total number of unique ELF binaries in the scan.
+    pub total: usize,
+    /// Rootfs-relative Unix-style path (for example, `/lib/libfoo.so`).
+    pub binary_path: &'a str,
+    /// Number of firmware-update binaries found so far.
+    pub update_candidates: usize,
+    /// Number of crypto binaries found so far.
+    pub crypto_candidates: usize,
+}
+
 /// Analyze an extracted firmware rootfs and produce a trust-boundary report.
 pub fn analyze_rootfs(rootfs: &Path) -> Result<TrustBoundaryReport, String> {
+    analyze_rootfs_with_progress(rootfs, |_| {})
+}
+
+/// Analyze an extracted firmware rootfs, invoking `on_progress` before each
+/// ELF binary is scanned.
+pub fn analyze_rootfs_with_progress<F>(
+    rootfs: &Path,
+    mut on_progress: F,
+) -> Result<TrustBoundaryReport, String>
+where
+    F: FnMut(RootfsScanProgress<'_>),
+{
     if !rootfs.is_dir() {
         return Err(format!(
             "rootfs path is not a directory: {}",
@@ -602,18 +629,55 @@ pub fn analyze_rootfs(rootfs: &Path) -> Result<TrustBoundaryReport, String> {
 
     let init_scripts = scan_init_scripts(rootfs);
 
+    let (update_binaries, auth_binaries, crypto_binaries, dependency_chains) =
+        scan_rootfs_binaries(rootfs, &elfs, &init_scripts, &mut on_progress, |elf| {
+            (rabin2_imports(elf), rabin2_exports(elf), rabin2_libs(elf))
+        });
+
+    Ok(TrustBoundaryReport {
+        rootfs_path: rootfs.display().to_string(),
+        binaries_scanned,
+        update_binaries,
+        auth_binaries,
+        crypto_binaries,
+        dependency_chains,
+    })
+}
+
+fn scan_rootfs_binaries<F, G>(
+    rootfs: &Path,
+    elfs: &[PathBuf],
+    init_scripts: &HashMap<String, Vec<String>>,
+    mut on_progress: F,
+    mut inspect: G,
+) -> (
+    Vec<BinaryRole>,
+    Vec<BinaryRole>,
+    Vec<BinaryRole>,
+    Vec<DependencyChain>,
+)
+where
+    F: FnMut(RootfsScanProgress<'_>),
+    G: FnMut(&Path) -> (Rabin2Imports, Rabin2Exports, Rabin2Libs),
+{
     let mut update_binaries = Vec::new();
     let mut auth_binaries = Vec::new();
     let mut crypto_binaries = Vec::new();
     let mut dependency_chains = Vec::new();
 
-    for elf in &elfs {
-        let imports = rabin2_imports(elf);
-        let exports = rabin2_exports(elf);
-        let libs = rabin2_libs(elf);
+    for (idx, elf) in elfs.iter().enumerate() {
+        let binary_path = relative_display(elf, rootfs);
+        on_progress(RootfsScanProgress {
+            current: idx + 1,
+            total: elfs.len(),
+            binary_path: &binary_path,
+            update_candidates: update_binaries.len(),
+            crypto_candidates: crypto_binaries.len(),
+        });
 
-        let (roles, chains) =
-            classify_binary(elf, rootfs, &imports, &exports, &libs, &init_scripts);
+        let (imports, exports, libs) = inspect(elf);
+
+        let (roles, chains) = classify_binary(elf, rootfs, &imports, &exports, &libs, init_scripts);
 
         for role in roles {
             match role.role.as_str() {
@@ -626,14 +690,12 @@ pub fn analyze_rootfs(rootfs: &Path) -> Result<TrustBoundaryReport, String> {
         dependency_chains.extend(chains);
     }
 
-    Ok(TrustBoundaryReport {
-        rootfs_path: rootfs.display().to_string(),
-        binaries_scanned,
+    (
         update_binaries,
         auth_binaries,
         crypto_binaries,
         dependency_chains,
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +1017,130 @@ mod tests {
         let result = analyze_rootfs(Path::new("/nonexistent/rootfs/path"));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("not a directory"));
+    }
+
+    #[test]
+    fn test_rootfs_scan_progress_paths() {
+        let rootfs = Path::new("/tmp/rootfs");
+        let binary = Path::new("/tmp/rootfs/usr/bin/httpd");
+        let outside = Path::new("/other/path/bin");
+
+        let progress = RootfsScanProgress {
+            current: 1,
+            total: 2,
+            binary_path: &relative_display(binary, rootfs),
+            update_candidates: 1,
+            crypto_candidates: 2,
+        };
+        assert_eq!(progress.binary_path, "/usr/bin/httpd");
+        assert_eq!(progress.current, 1);
+        assert_eq!(progress.total, 2);
+        assert_eq!(progress.update_candidates, 1);
+        assert_eq!(progress.crypto_candidates, 2);
+
+        let fallback = relative_display(outside, rootfs);
+        assert_eq!(fallback, "/other/path/bin");
+    }
+
+    #[test]
+    fn test_analyze_rootfs_with_progress_rejects_nonexistent() {
+        let plain = analyze_rootfs(Path::new("/nonexistent/rootfs/path"));
+        let with_progress =
+            analyze_rootfs_with_progress(Path::new("/nonexistent/rootfs/path"), |_| {
+                panic!("progress callback must not run for invalid rootfs");
+            });
+        assert_eq!(
+            with_progress.unwrap_err(),
+            plain.unwrap_err(),
+            "progress wrapper must reject invalid rootfs identically"
+        );
+    }
+
+    #[test]
+    fn test_scan_rootfs_binaries_emits_progress_per_elf() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let bin_dir = rootfs.join("bin");
+        let sbin_dir = rootfs.join("sbin");
+        let lib_dir = rootfs.join("usr/lib");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sbin_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let plain_bin = bin_dir.join("busybox");
+        let update_bin = sbin_dir.join("slpupgrade");
+        let crypto_lib = lib_dir.join("libcrypto_helper.so");
+        std::fs::write(&plain_bin, "dummy").unwrap();
+        std::fs::write(&update_bin, "dummy").unwrap();
+        std::fs::write(&crypto_lib, "dummy").unwrap();
+
+        let elfs = vec![plain_bin.clone(), update_bin.clone(), crypto_lib.clone()];
+        let init_scripts = HashMap::new();
+
+        let mut snapshots: Vec<(usize, usize, String, usize, usize)> = Vec::new();
+        let (updates, auths, cryptos, chains) = scan_rootfs_binaries(
+            rootfs,
+            &elfs,
+            &init_scripts,
+            |progress| {
+                snapshots.push((
+                    progress.current,
+                    progress.total,
+                    progress.binary_path.to_string(),
+                    progress.update_candidates,
+                    progress.crypto_candidates,
+                ));
+            },
+            |elf| {
+                if elf == update_bin {
+                    (
+                        Rabin2Imports {
+                            imports: vec!["rsaVerifySignByBase64EncodePublicKeyBlob".to_string()],
+                        },
+                        Rabin2Exports::default(),
+                        Rabin2Libs {
+                            libs: vec!["libsecurity.so".to_string()],
+                        },
+                    )
+                } else if elf == crypto_lib {
+                    (
+                        Rabin2Imports {
+                            imports: vec!["RSA_private_decrypt".to_string()],
+                        },
+                        Rabin2Exports::default(),
+                        Rabin2Libs {
+                            libs: vec!["libcrypto.so.1.0.0".to_string()],
+                        },
+                    )
+                } else {
+                    (
+                        Rabin2Imports {
+                            imports: vec!["printf".to_string()],
+                        },
+                        Rabin2Exports::default(),
+                        Rabin2Libs {
+                            libs: vec!["libc.so.0".to_string()],
+                        },
+                    )
+                }
+            },
+        );
+
+        assert_eq!(snapshots.len(), 3, "one progress event per ELF");
+        assert_eq!(
+            snapshots,
+            vec![
+                (1, 3, "/bin/busybox".to_string(), 0, 0),
+                (2, 3, "/sbin/slpupgrade".to_string(), 0, 0),
+                (3, 3, "/usr/lib/libcrypto_helper.so".to_string(), 1, 0),
+            ]
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].role, "firmware-update");
+        assert!(auths.is_empty());
+        assert_eq!(cryptos.len(), 1);
+        assert_eq!(cryptos[0].role, "crypto");
+        assert!(!chains.is_empty());
     }
 
     // -- Dependency chain tests --

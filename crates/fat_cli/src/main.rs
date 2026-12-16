@@ -51,6 +51,8 @@ mod carve_cmd;
 mod chain_query_cmd;
 mod crypto_census_cmd;
 mod crypto_cmd;
+mod crypto_progress;
+mod crypto_report;
 mod data_cmd;
 mod debug_cmd;
 mod decompile_cmd;
@@ -1600,7 +1602,7 @@ enum Command {
         /// Output as JSON instead of structured text
         #[arg(long)]
         json: bool,
-        /// Show the full uncapped report instead of the compact panel
+        /// Show the full uncapped report without compact row limits
         #[arg(long)]
         full: bool,
     },
@@ -1627,6 +1629,9 @@ enum Command {
         /// Write extracted PEM/raw key artifacts and a manifest to this directory
         #[arg(long)]
         output_dir: Option<PathBuf>,
+        /// Show the full uncapped report without compact row limits
+        #[arg(long)]
+        full: bool,
     },
     /// Test whether a firmware byte window behaves like a signature for a public key.
     ///
@@ -3331,12 +3336,25 @@ fn run() -> DynResult<()> {
         Some(Command::InspectHandoff { file, json }) => inspect_handoff_cmd::run(&file, json),
         Some(Command::BundleReality { file, json }) => bundle_reality_cmd::run(&file, json),
         Some(Command::RuntimePlane { file, json }) => runtime_plane_cmd::run(&file, json),
-        Some(Command::Crypto { file, json, full }) => crypto_cmd::run(&file, json, None, full),
+        Some(Command::Crypto { file, json, full }) => crypto_cmd::run(
+            &file,
+            json,
+            None,
+            full,
+            crypto_cmd::CryptoCommandMode::Analyze,
+        ),
         Some(Command::CryptoExtract {
             file,
             json,
             output_dir,
-        }) => crypto_cmd::run(&file, json, output_dir.as_deref(), false),
+            full,
+        }) => crypto_cmd::run(
+            &file,
+            json,
+            output_dir.as_deref(),
+            full,
+            crypto_cmd::CryptoCommandMode::Extract,
+        ),
         Some(Command::SignatureFit {
             firmware,
             key_blob,
