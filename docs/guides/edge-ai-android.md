@@ -14,7 +14,7 @@ fat edge-ai diff ./previous ./current --json
 
 ### Reading the inventory
 
-`model_count` counts distinct recognized payloads. `model_occurrences` includes duplicate copies and embedded offsets. For example, four identical networks recovered by each of three extractors yield four models at twelve locations. A single library name can match multiple patterns and still produce only one filename hint. Optional `novatek` and `hikvision` profiles add library or driver filename patterns. All observations describe static files.
+`model_count` counts distinct recognized payloads. `model_occurrences` includes duplicate copies and embedded offsets. For example, the same four distinct networks recovered by each of three extractors yield four models at twelve locations. A single library name can match multiple patterns and still produce only one filename hint. Optional `novatek` and `hikvision` profiles add library or driver filename patterns. All observations describe static files.
 
 | Format filter | Evidence |
 | --- | --- |
@@ -27,7 +27,18 @@ fat edge-ai diff ./previous ./current --json
 | `hikvision` | DFR and FD pack members, opaque wrappers, tracker metadata and an unresolved comparison component |
 | `dlc` | Qualcomm DLC filename candidates and printable metadata hints |
 
-DLC candidates, opaque wrappers, references, companions, blocked members and library hints have their own counts. A literal path can remain unresolved even when a different model is available. A ZIP member requiring a password leaves coverage incomplete. Zero recognized models then tells you nothing about that member's contents.
+DLC candidates, opaque wrappers, references, companions, blocked members and library hints have separate counts. The inventory lists the names of encrypted ZIP members and marks coverage incomplete. Their contents remain unknown.
+
+An ELF path literal counts as a reference. Use `--details` to check the path and hash behind a link.
+
+| Reference status | Evidence |
+| --- | --- |
+| `linked` | The exact path in the same tree holds a recognized whole-file model. |
+| `linked-elsewhere` | The same logical path in another tree identifies one distinct model hash. |
+| `file-present` | A regular file matches the logical path or a unique filename. A filename alone cannot establish a model link. |
+| `unresolved` | No matching file was found, or the available matches conflict. |
+
+For example, four linked paths and five unresolved paths give nine references. Only recognized model bytes contribute to the model count. A link alone cannot tell you which model a device loads.
 
 ### Evidence and limits
 
@@ -35,7 +46,9 @@ Default JSON keeps `edge-ai-scan/v1`, string metadata and `finding_count` for th
 
 For raw TFLite graphs, `minimum_bytes` and `referenced_sha256` describe the prefix through the highest checked byte. FAT never assigns the rest of an image to a graph. A matching complete object can supply an exact size and hash for the group. Each location retains its own extent evidence. A raw file alone may have no exact object boundary.
 
-FAT checks at most 100,000 directory entries and budgets 4 GiB across a scan. Files larger than 256 MiB receive a streaming TFLite search only. Check `coverage.issues` and `coverage.omitted_issues` for limits, unsupported layouts, partial recoveries or conflicting descriptors. Extract ordinary TAR and ZIP containers first. Native extraction can unpack complete supported Hikvision packs and queue their members for recursive inspection.
+FAT checks at most 100,000 directory entries and budgets 4 GiB across a scan. Files larger than 256 MiB receive a streaming TFLite search only. Check `coverage.issues` and `coverage.omitted_issues` for limits, unsupported layouts, partial recoveries or conflicting descriptors. Extract ordinary TAR and ZIP containers first. [Native extraction](extraction.md#native-format-support) can recover supported Hikvision packs from embedded LZMA streams in DAV images. A pack can be recovered while unrelated regions remain unresolved.
+
+For a Hikvision wrapper, FAT records the header variant, printable version and role tag when available, and checks the declared length against the file size. In v2, `details.declared_sections` reports both length words and whether their sum covers the object. These fields describe the wrapper. Its contents remain opaque. Tracker metadata and the unresolved comparison component stay separate from models.
 
 ### Projects and comparisons
 

@@ -323,29 +323,125 @@ fn arrays(r: &mut Inventory, loc: &Location, b: &[u8]) {
     }
 }
 
-fn wrapper(loc: &Location, b: &[u8]) -> Option<Artifact> {
-    if b.len() == 8560
-        && b.starts_with(&1u32.to_le_bytes())
-        && memmem::find(&b[..256], b"FR500000").is_some()
-    {
-        return Some(
-            Artifact::new(
-                loc,
-                Kind::Component,
-                Some(Hikvision),
-                json!({"role":"unresolved compare artifact"}),
-            )
-            .exact(b),
-        );
-    }
-    let variant = b.get(..8)?.split(|x| *x == 0).next()?;
-    if !matches!(variant, b"DFR_P4" | b"FR_P4" | b"FD_P4" | b"DFR")
-        || b.get(56..66)? != b"check code"
-        || u32::from_le_bytes(b.get(48..52)?.try_into().ok()?) as usize != b.len()
-    {
+// Bounded reader for the opaque Hikvision data-wrapper header. The same
+// reader serves standalone files and extracted pack members. It reports only
+// declared metadata: wrapped content is never decoded, transformed or run.
+const WRAPPER_VARIANTS: &[&[u8]] = &[b"DFR_P4", b"FR_P4", b"FD_P4", b"DFR"];
+const WRAPPER_CHECK_CODE: &[u8] = b"check code";
+const COMPARE_MARKER: &[u8] = b"FR500000";
+
+fn bounded_text(b: &[u8], start: usize, width: usize) -> Option<String> {
+    let field = b.get(start..start.checked_add(width)?)?;
+    let end = field.iter().position(|&x| x == 0).unwrap_or(width);
+    let s = std::str::from_utf8(&field[..end]).ok()?;
+    (!s.is_empty() && s.bytes().all(|c| (0x20..0x7f).contains(&c))).then(|| s.to_owned())
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u64> {
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?) as u64)
+}
+
+struct WrapperHeader {
+    variant: String,
+    version: Option<String>,
+    role_tag: Option<String>,
+    declared_length: u64,
+    leading_bytes: u64,
+    remaining_bytes: u64,
+    sections_consistent: bool,
+}
+
+fn wrapper_header(b: &[u8]) -> Option<WrapperHeader> {
+    // Declared total at 0x30; section words at 0x90 and 0x94. Every field is
+    // read through bounds-checked helpers, including on truncated members.
+    if b.len() < 0x98 {
         return None;
     }
-    let tracker = b.len() == 528 && memmem::find(&b[..256], b"Track").is_some();
+    let variant = b.get(..8)?.split(|x| *x == 0).next()?;
+    if !WRAPPER_VARIANTS.contains(&variant) || b.get(0x38..0x42)? != WRAPPER_CHECK_CODE {
+        return None;
+    }
+    let declared_length = le32(b, 0x30)?;
+    if declared_length != b.len() as u64 {
+        return None;
+    }
+    let leading_bytes = le32(b, 0x90)?;
+    let remaining_bytes = le32(b, 0x94)?;
+    let sections_consistent = leading_bytes + remaining_bytes == declared_length;
+    Some(WrapperHeader {
+        variant: String::from_utf8_lossy(variant).into_owned(),
+        version: bounded_text(b, 0x10, 16),
+        role_tag: bounded_text(b, 0x60, 16),
+        declared_length,
+        leading_bytes,
+        remaining_bytes,
+        sections_consistent,
+    })
+}
+
+fn wrapper(loc: &Location, b: &[u8]) -> Option<Artifact> {
+    // The comparison component has a different leading structure. Keep it a
+    // component with its own role, never a wrapper or tracker.
+    if b.len() == 8560
+        && b.starts_with(&1u32.to_le_bytes())
+        && memmem::find(&b[..256], COMPARE_MARKER).is_some()
+    {
+        let marker = String::from_utf8_lossy(COMPARE_MARKER).into_owned();
+        let mut a = Artifact::new(
+            loc,
+            Kind::Component,
+            Some(Hikvision),
+            json!({
+                "container": "unresolved-comparison-component",
+                "role": "unresolved compare artifact",
+                "marker": marker,
+                "marker_word": 1,
+                "payload_decoded": false,
+            }),
+        )
+        .exact(b);
+        a.metadata
+            .insert("container".into(), "unresolved-comparison-component".into());
+        a.metadata
+            .insert("role".into(), "unresolved compare artifact".into());
+        a.metadata.insert(
+            "marker".into(),
+            String::from_utf8_lossy(COMPARE_MARKER).into_owned(),
+        );
+        a.metadata.insert("payload_decoded".into(), "false".into());
+        return Some(a);
+    }
+
+    let h = wrapper_header(b)?;
+    let tracker = h.role_tag.as_deref() == Some("Track");
+    let role = if tracker {
+        "tracker metadata"
+    } else {
+        "opaque wrapper"
+    };
+    let mut details = json!({
+        "container": "opaque-data-wrapper",
+        "header": h.variant.clone(),
+        "variant": h.variant.clone(),
+        "role": role,
+        "payload_decoded": false,
+        "declared_length": h.declared_length,
+        "actual_length": b.len(),
+        "length_matches": true,
+        "check_code_marker": true,
+    });
+    if let Some(version) = &h.version {
+        details["version"] = json!(version);
+    }
+    if let Some(role_tag) = &h.role_tag {
+        details["role_tag"] = json!(role_tag);
+    }
+    // These words describe lengths. Their sum does not identify the content of either section.
+    details["declared_sections"] = json!({
+        "leading_bytes": h.leading_bytes,
+        "remaining_bytes": h.remaining_bytes,
+        "covers_declared_length": h.sections_consistent,
+    });
     let kind = if tracker {
         Kind::Component
     } else if b.len() >= 4096 {
@@ -353,16 +449,27 @@ fn wrapper(loc: &Location, b: &[u8]) -> Option<Artifact> {
     } else {
         Kind::Candidate
     };
-    Some(
-        Artifact::new(
-            loc,
-            kind,
-            Some(Hikvision),
-            json!({"header":String::from_utf8_lossy(variant),
-        "role":if tracker{"tracker metadata"}else{"opaque wrapper"},"payload_decoded":false}),
-        )
-        .exact(b),
-    )
+    let mut a = Artifact::new(loc, kind, Some(Hikvision), details).exact(b);
+    let m = &mut a.metadata;
+    m.insert("container".into(), "opaque-data-wrapper".into());
+    m.insert("variant".into(), h.variant);
+    if let Some(tag) = h.role_tag {
+        m.insert("role_tag".into(), tag);
+    }
+    m.insert("role".into(), role.into());
+    m.insert("declared_length".into(), h.declared_length.to_string());
+    m.insert("payload_decoded".into(), "false".into());
+    if let Some(version) = h.version {
+        m.insert("version".into(), version);
+    }
+    if h.sections_consistent {
+        m.insert("declared_leading_bytes".into(), h.leading_bytes.to_string());
+        m.insert(
+            "declared_remaining_bytes".into(),
+            h.remaining_bytes.to_string(),
+        );
+    }
+    Some(a)
 }
 
 fn pack(r: &mut Inventory, loc: &Location, b: &[u8]) {
@@ -383,6 +490,8 @@ fn pack(r: &mut Inventory, loc: &Location, b: &[u8]) {
                 l.member = Some(m.name.display().to_string());
                 l.offset = m.offset as u64;
                 l.basis = "pack".into();
+                // Same bounded reader as standalone inspection; members carry
+                // no decoding or format-specific exceptions.
                 r.artifacts.push(wrapper(&l, m.bytes).unwrap_or_else(|| {
                     Artifact::new(
                         &l,
@@ -394,5 +503,171 @@ fn pack(r: &mut Inventory, loc: &Location, b: &[u8]) {
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc() -> Location {
+        Location {
+            path: "sample.bin".into(),
+            basis: "file".into(),
+            carrier_bytes: 0,
+            ..Location::default()
+        }
+    }
+
+    fn inventory() -> Inventory {
+        Inventory {
+            schema_version: "edge-ai-scan/v2".into(),
+            root: "test".into(),
+            formats: vec![Hikvision],
+            model_count: 0,
+            model_occurrences: 0,
+            counts: BTreeMap::new(),
+            coverage: Coverage::default(),
+            artifacts: Vec::new(),
+        }
+    }
+
+    // Synthetic wrapper header: only declared metadata fields are populated.
+    fn wrapper_bytes(variant: &[u8], version: &[u8], role: &[u8], total: usize) -> Vec<u8> {
+        assert!(total >= 0x98);
+        let mut b = vec![0xccu8; total];
+        b[..8].fill(0);
+        b[..variant.len()].copy_from_slice(variant);
+        b[0x10..0x20].fill(0);
+        b[0x10..0x10 + version.len()].copy_from_slice(version);
+        b[0x30..0x34].copy_from_slice(&(total as u32).to_le_bytes());
+        b[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        b[0x38..0x42].copy_from_slice(WRAPPER_CHECK_CODE);
+        b[0x60..0x70].fill(0);
+        b[0x60..0x60 + role.len()].copy_from_slice(role);
+        b[0x90..0x94].copy_from_slice(&160u32.to_le_bytes());
+        b[0x94..0x98].copy_from_slice(&((total - 160) as u32).to_le_bytes());
+        b
+    }
+
+    fn make_pack(member: &[u8]) -> Vec<u8> {
+        const START: usize = 0x10000;
+        let total = START + member.len();
+        let mut b = vec![0u8; total];
+        b[..4].copy_from_slice(fat_extract::hikvision::MAGIC);
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // plain member flag
+        b[24..26].copy_from_slice(b"./");
+        b[148..153].copy_from_slice(b"m.bin");
+        b[288..292].copy_from_slice(&(START as u32).to_le_bytes());
+        b[292..296].copy_from_slice(&(member.len() as u32).to_le_bytes());
+        b[START..].copy_from_slice(member);
+        b
+    }
+
+    #[test]
+    fn wrapper_reports_typed_details_and_projected_ranges() {
+        let b = wrapper_bytes(b"DFR_P4", b"5.0.0", b"Bio06", 8192);
+        let a = wrapper(&loc(), &b).expect("valid wrapper");
+        assert_eq!(a.kind, Kind::Opaque);
+        assert_eq!(a.details["container"], "opaque-data-wrapper");
+        assert_eq!(a.details["variant"], "DFR_P4");
+        assert_eq!(a.details["header"], "DFR_P4");
+        assert_eq!(a.details["version"], "5.0.0");
+        assert_eq!(a.details["role"], "opaque wrapper");
+        assert_eq!(a.details["role_tag"], "Bio06");
+        assert_eq!(a.details["declared_length"], 8192);
+        assert_eq!(a.details["check_code_marker"], true);
+        assert_eq!(a.details["payload_decoded"], false);
+        assert_eq!(a.details["declared_sections"]["leading_bytes"], 160);
+        assert_eq!(a.details["declared_sections"]["remaining_bytes"], 8032);
+        assert_eq!(
+            a.details["declared_sections"]["covers_declared_length"],
+            true
+        );
+        assert_eq!(a.metadata["variant"], "DFR_P4");
+        assert_eq!(a.metadata["version"], "5.0.0");
+        assert_eq!(a.metadata["role"], "opaque wrapper");
+        assert_eq!(a.metadata["declared_leading_bytes"], "160");
+        assert_eq!(a.metadata["declared_remaining_bytes"], "8032");
+    }
+
+    #[test]
+    fn tracker_is_a_component_with_a_distinct_role() {
+        let b = wrapper_bytes(b"DFR_P4", b"4.6.0", b"Track", 528);
+        let a = wrapper(&loc(), &b).expect("tracker wrapper");
+        assert_eq!(a.kind, Kind::Component);
+        assert_eq!(a.details["role"], "tracker metadata");
+        assert_eq!(a.metadata["role"], "tracker metadata");
+        assert_ne!(a.details["role"], "opaque wrapper");
+    }
+
+    #[test]
+    fn compare_component_stays_distinct_from_tracker() {
+        let mut b = vec![0u8; 8560];
+        b[..4].copy_from_slice(&1u32.to_le_bytes());
+        b[12..20].copy_from_slice(COMPARE_MARKER);
+        let a = wrapper(&loc(), &b).expect("compare component");
+        assert_eq!(a.kind, Kind::Component);
+        assert_eq!(a.details["container"], "unresolved-comparison-component");
+        assert_eq!(a.details["role"], "unresolved compare artifact");
+        assert_eq!(a.details["marker"], "FR500000");
+        assert_eq!(a.details["payload_decoded"], false);
+        assert_eq!(a.metadata["role"], "unresolved compare artifact");
+    }
+
+    #[test]
+    fn malformed_wrappers_are_rejected() {
+        let good = wrapper_bytes(b"FR_P4", b"5.0.0", b"Bio07", 4096);
+        assert!(wrapper(&loc(), &good).is_some());
+
+        let mut bad = good.clone();
+        bad[..6].copy_from_slice(b"BOGUS!"); // unknown variant
+        assert!(wrapper(&loc(), &bad).is_none());
+
+        let mut bad = good.clone();
+        bad[0x38..0x42].fill(0); // missing check-code marker
+        assert!(wrapper(&loc(), &bad).is_none());
+
+        let mut bad = good.clone();
+        bad[0x30..0x34].copy_from_slice(&(4097u32).to_le_bytes()); // declared length mismatch
+        assert!(wrapper(&loc(), &bad).is_none());
+
+        // Truncated input never reads out of bounds.
+        assert!(wrapper(&loc(), &good[..0x30]).is_none());
+        assert!(wrapper(&loc(), &good[..0x98 - 1]).is_none());
+    }
+
+    #[test]
+    fn inconsistent_sections_keep_raw_words_without_range_claim() {
+        let mut b = wrapper_bytes(b"DFR", b"5.0.0", b"Feature", 4096);
+        b[0x94..0x98].copy_from_slice(&99u32.to_le_bytes()); // no longer sums to declared
+        let a = wrapper(&loc(), &b).expect("wrapper with raw section words");
+        assert_eq!(a.details["declared_sections"]["leading_bytes"], 160);
+        assert_eq!(a.details["declared_sections"]["remaining_bytes"], 99);
+        assert_eq!(
+            a.details["declared_sections"]["covers_declared_length"],
+            false
+        );
+        assert!(!a.metadata.contains_key("declared_leading_bytes"));
+        assert!(!a.metadata.contains_key("declared_remaining_bytes"));
+    }
+
+    #[test]
+    fn pack_members_use_the_same_reader_as_standalone_files() {
+        let member = wrapper_bytes(b"FD_P4", b"5.0.0", b"Bio07", 8192);
+        let standalone = wrapper(&loc(), &member).expect("standalone wrapper");
+        let pack_bytes = make_pack(&member);
+        let mut r = inventory();
+        pack(&mut r, &loc(), &pack_bytes);
+        assert_eq!(r.artifacts.len(), 2);
+        assert_eq!(r.artifacts[0].kind, Kind::Archive);
+        let m = &r.artifacts[1];
+        assert_eq!(m.kind, Kind::Opaque);
+        assert_eq!(m.locations[0].member.as_deref(), Some("m.bin"));
+        assert_eq!(m.locations[0].offset, 0x10000);
+        assert_eq!(m.details, standalone.details);
+        assert_eq!(m.sha256, standalone.sha256);
     }
 }
