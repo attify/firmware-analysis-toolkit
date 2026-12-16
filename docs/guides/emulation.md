@@ -93,6 +93,42 @@ fat probe evaluate --taint taint.json --trace hooks.jsonl --marker FAT_MARKER
 ## Fidelity boundaries
 
 An emulation validator proves only what that validator checked during that run on that backend. A booted userspace does not establish physical sensor fidelity, secure boot, update-signature enforcement, or hardware behavior. Keep the source image hash, profile, adaptations, and observations together when comparing runs.
+
+## Run LuCI on OpenWrt for Archer C20 v4
+
+A private disposable staging boots the real Archer C20 v4 OpenWrt 25.12.6 userspace and services on QEMU Malta little-endian with the official Linux 6.12.112 kernel and matching SMP modules, including `e1000.ko`. netifd gets a static `eth0` UCI LAN address `10.0.2.15/24` for QEMU user-mode networking and LuCI serves on guest port 80. The staged Linux 4.1 kernel predates the `GRND_INSECURE` flag used by ubusd, so the 6.12.112 ELF is used here.
+
+Predownload these from the official 25.12.6 directories and keep each directory's `sha256sums` alongside them. FAT launches from local inputs.
+
+| Official location | Input |
+| --- | --- |
+| [ramips/mt76x8](https://downloads.openwrt.org/releases/25.12.6/targets/ramips/mt76x8/) | `openwrt-25.12.6-ramips-mt76x8-tplink_archer-c20-v4-squashfs-sysupgrade.bin` |
+| [malta/le](https://downloads.openwrt.org/releases/25.12.6/targets/malta/le/) | `openwrt-25.12.6-malta-le-vmlinux.elf` |
+| [malta/le](https://downloads.openwrt.org/releases/25.12.6/targets/malta/le/) | `openwrt-25.12.6-malta-le-default-rootfs.tar.gz` |
+| [malta/le kmods](https://downloads.openwrt.org/releases/25.12.6/targets/malta/le/kmods/6.12.112-1-781222125253ddb3b248afedb2143c4c/) | `kmod-e1000-6.12.112-r1.apk`, source of `./e1000.ko` |
+
+Get the driver from that exact kmod package with your own apk-tools v3. Its `apk extract` subcommand reads package contents into a directory without installing the package.
+
+```bash
+apk extract --destination ./e1000-out ./kmod-e1000-6.12.112-r1.apk
+cp ./e1000-out/lib/modules/6.12.112/e1000.ko ./e1000.ko
+```
+
+From the repository root, run the opt-in preparer with a fresh output directory. It verifies all four digests, stages a disposable copy with FAT, and prints the commands to use next. Point `FAT_BIN` at your FAT CLI when `fat` sits outside PATH.
+
+```bash
+FAT_BIN="${FAT_BIN:-fat}" python3 scripts/prepare-archer-c20-luci.py \
+  --sysupgrade ./openwrt-25.12.6-ramips-mt76x8-tplink_archer-c20-v4-squashfs-sysupgrade.bin \
+  --kernel ./openwrt-25.12.6-malta-le-vmlinux.elf \
+  --rootfs-tar ./openwrt-25.12.6-malta-le-default-rootfs.tar.gz \
+  --e1000-ko ./e1000.ko \
+  --output ./archer-c20-luci-lab
+```
+
+Run the printed launch, status and stop commands. The launch uses `--backend qemu-direct --substrate-policy system-first` with a guest port 80 validator.
+
+Open the `http-80` URL that FAT prints, since the requested `--port` value is only an input. The forward lives on loopback for that session. The root path answers HTTP 200 and `/cgi-bin/luci/` returns the login markup as HTTP 403 for an anonymous request. The page shows `Authorization Required`, `Username`, `Password` and `Log in`. Check `--status` for the current run, then stop with the printed command and check status again.
+
 ## What the host command check covers
 
 An ARM64 gateway requires `qemu-system-aarch64`. Finding an emulator says nothing about whether a matching kernel and machine are installed. User-mode launch also requires an executable service and a matching emulator. FAT rejects unknown user-mode architectures and incompatible word sizes or byte order.
