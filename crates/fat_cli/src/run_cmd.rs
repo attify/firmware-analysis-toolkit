@@ -140,13 +140,53 @@ pub fn render_runtime_view(prefix: &str, view: &RuntimeView) -> String {
             .as_deref()
             .unwrap_or("never")
     ));
+    // Once a run ends, an unprefixed endpoint label is history, not live listeners.
+    // Callers that label the whole view (fat info's "active " prefix) keep their own wording.
+    let run_ended = matches!(
+        view.run.status,
+        fat_core::runs::RunStatus::Completed
+            | fat_core::runs::RunStatus::DegradedCompleted
+            | fat_core::runs::RunStatus::Failed
+            | fat_core::runs::RunStatus::Cancelled
+            | fat_core::runs::RunStatus::TimedOut
+            | fat_core::runs::RunStatus::CleanupFailed
+    );
+    let active_endpoints: Vec<&RuntimeEndpoint> = view
+        .run
+        .active_endpoints
+        .iter()
+        .filter(|endpoint| !endpoint.is_declared_only())
+        .collect();
+    let requested_ports: Vec<u16> = view
+        .run
+        .active_endpoints
+        .iter()
+        .filter(|endpoint| endpoint.is_declared_only())
+        .map(|endpoint| endpoint.target_port.unwrap_or(endpoint.port))
+        .collect();
+    let endpoints_label = if run_ended && prefix.is_empty() {
+        "recorded endpoints".to_string()
+    } else {
+        prefixed_endpoints_key(prefix)
+    };
     output.push_str(&format!(
         "{}: {}\n",
-        prefixed_endpoints_key(prefix),
-        view.run.active_endpoints.len()
+        endpoints_label,
+        active_endpoints.len()
     ));
-    for endpoint in &view.run.active_endpoints {
+    for endpoint in active_endpoints {
         output.push_str(&format!("{}\n", format_endpoint(endpoint)));
+    }
+    if !requested_ports.is_empty() {
+        output.push_str(&format!(
+            "{}: {}\n",
+            prefixed_key(prefix, "requested ports"),
+            requested_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     if !view.diagnostics.is_empty() {
         output.push_str(&format!("diagnostics: {}\n", view.diagnostics.len()));
@@ -281,5 +321,153 @@ pub(crate) fn run_status_label(status: fat_core::runs::RunStatus) -> &'static st
         fat_core::runs::RunStatus::Cancelled => "cancelled",
         fat_core::runs::RunStatus::TimedOut => "timed-out",
         fat_core::runs::RunStatus::CleanupFailed => "cleanup-failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fat_core::runs::{RunOrigin, RuntimeEndpointKind, SubstrateKind};
+    use fat_core::sessions::SessionOrigin;
+
+    fn view_with(endpoints: Vec<RuntimeEndpoint>) -> RuntimeView {
+        let session = SessionRecord::new(
+            "project",
+            "target",
+            "goal",
+            "strategy",
+            SessionOrigin::Manual,
+            "unix-ms:1",
+        );
+        let run = RunRecord::new(
+            &session.session_id,
+            "recipe",
+            "qemu-direct",
+            SubstrateKind::NativeHost,
+            1,
+            RunOrigin::Manual,
+        )
+        .with_active_endpoints(endpoints);
+        RuntimeView {
+            session,
+            run,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn requested_port_is_not_reported_as_an_active_endpoint() {
+        let requested =
+            RuntimeEndpoint::new(RuntimeEndpointKind::PortForward, "port-80", "127.0.0.1", 80)
+                .with_target_port(80)
+                .as_declared_only();
+        let forwarded = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "http-80",
+            "127.0.0.1",
+            45678,
+        )
+        .with_target_port(80)
+        .with_uri("http://127.0.0.1:45678");
+
+        let output = render_runtime_view("", &view_with(vec![requested, forwarded]));
+        assert!(output.contains("active endpoints: 1"), "{output}");
+        assert!(
+            output.contains("endpoint http-80: http://127.0.0.1:45678"),
+            "{output}"
+        );
+        assert!(!output.contains("endpoint port-80:"), "{output}");
+        assert!(output.contains("requested ports: 80"), "{output}");
+    }
+
+    #[test]
+    fn legacy_synthetic_port_record_is_not_reported_as_active() {
+        let legacy = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "port-8080",
+            "127.0.0.1",
+            8080,
+        )
+        .with_target_port(8080);
+        assert!(legacy.is_declared_only());
+
+        let output = render_runtime_view("", &view_with(vec![legacy]));
+        assert!(output.contains("active endpoints: 0"), "{output}");
+        assert!(!output.contains("endpoint port-8080"), "{output}");
+        assert!(output.contains("requested ports: 8080"), "{output}");
+    }
+
+    #[test]
+    fn real_port_named_forward_is_not_hidden_by_legacy_shape() {
+        let forwarded = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "port-80",
+            "192.168.0.1",
+            80,
+        )
+        .with_target_port(80);
+
+        let output = render_runtime_view("", &view_with(vec![forwarded]));
+        assert!(output.contains("active endpoints: 1"), "{output}");
+        assert!(
+            output.contains("endpoint port-80: 192.168.0.1:80"),
+            "{output}"
+        );
+        assert!(!output.contains("requested ports:"), "{output}");
+    }
+
+    #[test]
+    fn completed_run_endpoints_are_recorded_not_active() {
+        let http = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "http-80",
+            "127.0.0.1",
+            58980,
+        )
+        .with_target_port(80)
+        .with_uri("http://127.0.0.1:58980");
+        let requested = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "port-8080",
+            "127.0.0.1",
+            8080,
+        )
+        .with_target_port(8080)
+        .as_declared_only();
+        let mut view = view_with(vec![http, requested]);
+        view.run = view.run.with_status(fat_core::runs::RunStatus::Completed);
+
+        let output = render_runtime_view("", &view);
+        assert!(output.contains("status: completed"), "{output}");
+        assert!(output.contains("recorded endpoints: 1"), "{output}");
+        assert!(!output.contains("active endpoints"), "{output}");
+        assert!(
+            output.contains("endpoint http-80: http://127.0.0.1:58980"),
+            "{output}"
+        );
+        assert!(output.contains("requested ports: 8080"), "{output}");
+    }
+
+    #[test]
+    fn completed_run_keeps_prefixed_endpoint_label() {
+        let http = RuntimeEndpoint::new(
+            RuntimeEndpointKind::PortForward,
+            "http-80",
+            "127.0.0.1",
+            58980,
+        )
+        .with_target_port(80)
+        .with_uri("http://127.0.0.1:58980");
+        let mut view = view_with(vec![http]);
+        view.run = view.run.with_status(fat_core::runs::RunStatus::Completed);
+
+        let output = render_runtime_view("active ", &view);
+        assert!(output.contains("active run status: completed"), "{output}");
+        assert!(output.contains("active endpoints: 1"), "{output}");
+        assert!(!output.contains("recorded endpoints"), "{output}");
+        assert!(
+            output.contains("endpoint http-80: http://127.0.0.1:58980"),
+            "{output}"
+        );
     }
 }

@@ -93,8 +93,8 @@ fn fat_emux_debug_plane_exposes_process_maps_and_gdb_helpers() {
         "{debug_surfaces_output:?}"
     );
     let debug_surfaces_stdout = String::from_utf8_lossy(&debug_surfaces_output.stdout);
-    assert!(debug_surfaces_stdout.contains("surface count: 4"));
-    assert!(debug_surfaces_stdout.contains(&format!("surface port-{port} [forwarded-port]")));
+    assert!(debug_surfaces_stdout.contains("surface count: 3"));
+    assert!(!debug_surfaces_stdout.contains(&format!("surface port-{port}")));
     assert!(debug_surfaces_stdout.contains("surface emux-userspace [shell]"));
     assert!(debug_surfaces_stdout.contains("surface emux-monitor [monitor]"));
     assert!(debug_surfaces_stdout.contains("surface emux-gdb [debugger]"));

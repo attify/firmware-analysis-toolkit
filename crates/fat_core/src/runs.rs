@@ -82,6 +82,10 @@ pub struct RuntimeEndpoint {
     pub port: u16,
     pub target_port: Option<u16>,
     pub uri: Option<String>,
+    /// Launch intent only: a requested guest port that is not a bound host endpoint.
+    /// Absent in older records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declared_only: bool,
 }
 
 impl RuntimeEndpoint {
@@ -98,6 +102,7 @@ impl RuntimeEndpoint {
             port,
             target_port: None,
             uri: None,
+            declared_only: false,
         }
     }
 
@@ -109,6 +114,25 @@ impl RuntimeEndpoint {
     pub fn with_uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = Some(uri.into());
         self
+    }
+
+    pub fn as_declared_only(mut self) -> Self {
+        self.declared_only = true;
+        self
+    }
+
+    /// Whether this record is requested-port metadata rather than a host endpoint.
+    ///
+    /// Records written before `declared_only` existed are recognised by the exact
+    /// signature of the old synthesized port records (loopback `port-N`, no URI,
+    /// target port equal to the displayed port) so they are not advertised either.
+    pub fn is_declared_only(&self) -> bool {
+        self.declared_only
+            || (self.kind == RuntimeEndpointKind::PortForward
+                && self.uri.is_none()
+                && self.host == "127.0.0.1"
+                && self.name == format!("port-{}", self.port)
+                && self.target_port == Some(self.port))
     }
 }
 

@@ -53,6 +53,24 @@ fn write_session(project_dir: &Path, session_id: &str) {
 }
 
 fn write_run(project_dir: &Path, session_id: &str, run_id: &str, status: &str, pid: &str) {
+    write_run_with_endpoints(
+        project_dir,
+        session_id,
+        run_id,
+        status,
+        pid,
+        r#"[{"kind":"port-forward","name":"http","host":"127.0.0.1","port":8080,"target_port":80,"uri":null}]"#,
+    );
+}
+
+fn write_run_with_endpoints(
+    project_dir: &Path,
+    session_id: &str,
+    run_id: &str,
+    status: &str,
+    pid: &str,
+    endpoints_json: &str,
+) {
     let run_dir = project_dir
         .join("sessions")
         .join(session_id)
@@ -74,9 +92,7 @@ fn write_run(project_dir: &Path, session_id: &str, run_id: &str, status: &str, p
   "origin": "manual",
   "started_at": "2026-08-23T10:00:00Z",
   "finished_at": null,
-  "active_endpoints": [
-    {{"kind":"port-forward","name":"http","host":"127.0.0.1","port":8080,"target_port":80,"uri":null}}
-  ],
+  "active_endpoints": {endpoints_json},
   "goal_progress_delta": {{"from":"not-started","to":"partial"}},
   "supervision_mode": "background-supervisor",
   "health_state": "healthy",
@@ -189,6 +205,47 @@ fn emulate_list_json_uses_on_disk_status_names_and_process_state() {
         .expect("stale entry present");
     assert_eq!(stale_entry["state"], "stale");
     assert!(stale_entry["rss_kb"].is_null(), "got:\n{stdout}");
+}
+
+#[test]
+fn emulate_list_json_omits_declared_only_ports() {
+    let dir = tempdir().expect("tempdir");
+    let live = LiveProcess::spawn();
+    write_session(dir.path(), "sess-endpoints");
+    write_run_with_endpoints(
+        dir.path(),
+        "sess-endpoints",
+        "run-endpoints",
+        "running",
+        &live.pid().to_string(),
+        r#"[
+    {"kind":"port-forward","name":"port-8080","host":"127.0.0.1","port":8080,"target_port":8080,"uri":null},
+    {"kind":"port-forward","name":"port-9090","host":"127.0.0.1","port":9090,"target_port":9090,"uri":null,"declared_only":true},
+    {"kind":"port-forward","name":"http-80","host":"127.0.0.1","port":45678,"target_port":80,"uri":"http://127.0.0.1:45678"}
+  ]"#,
+    );
+
+    let output = fat()
+        .args(["emulate", "--project"])
+        .arg(dir.path())
+        .args(["--list", "--list-json"])
+        .output()
+        .expect("fat emulate --list --list-json runs");
+    assert!(
+        output.status.success(),
+        "expected success, got {:?}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("list JSON parses");
+    let entries = report["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1, "got:\n{stdout}");
+    assert_eq!(
+        entries[0]["endpoints"],
+        serde_json::json!(["http://127.0.0.1:45678"]),
+        "declared-only ports must not be advertised as active endpoints:\n{stdout}"
+    );
 }
 
 #[test]

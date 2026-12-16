@@ -3154,6 +3154,7 @@ fn build_readiness_report(
 ) -> ReadinessReport {
     let surfaces = endpoints
         .iter()
+        .filter(|endpoint| !endpoint.is_declared_only())
         .map(|endpoint| {
             runtime_surface_record_from_endpoint(
                 project_record,

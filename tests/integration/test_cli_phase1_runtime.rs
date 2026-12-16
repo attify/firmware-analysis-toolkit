@@ -99,7 +99,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     );
     assert_eq!(
         parsed.get("active endpoints").map(String::as_str),
-        Some("4")
+        Some("3")
     );
 
     let store = RuntimeStore::open(&project_dir).expect("runtime store");
@@ -145,16 +145,11 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
         .validated_goals
         .iter()
         .any(|goal| goal == "listener-bind"));
-    let forward = readiness
+    // The requested guest port is launch metadata, not a bound host endpoint.
+    assert!(!readiness
         .surfaces
         .iter()
-        .find(|surface| surface.name == format!("port-{port}"))
-        .expect("recorded forward");
-    assert_eq!(
-        forward.readiness,
-        fat_core::rehosting::SurfaceReadiness::Ready
-    );
-    assert!(forward.validation_note.is_none());
+        .any(|surface| surface.name == format!("port-{port}")));
 
     let status_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -174,7 +169,8 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(status_stdout.contains("endpoint shell: ssh://127.0.0.1:10022"));
     assert!(status_stdout.contains("endpoint debugger: tcp://127.0.0.1:10023"));
     assert!(status_stdout.contains("endpoint monitor: tcp://127.0.0.1:10024"));
-    assert!(status_stdout.contains(&format!("endpoint port-{port}: 127.0.0.1:{port}")));
+    assert!(status_stdout.contains(&format!("requested ports: {port}")));
+    assert!(!status_stdout.contains(&format!("endpoint port-{port}:")));
 
     let info_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -192,7 +188,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(info_stdout.contains("active substrate preference: auto"));
     assert!(info_stdout.contains("active session status: active"));
     assert!(info_stdout.contains("active run status: running"));
-    assert!(info_stdout.contains("active endpoints: 4"));
+    assert!(info_stdout.contains("active endpoints: 3"));
     assert!(info_stdout.contains("active readiness summary: launch completed with ready surfaces"));
 
     let debug_output = Command::new(env!("CARGO_BIN_EXE_fat"))
@@ -208,13 +204,11 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
 
     assert!(debug_output.status.success(), "{debug_output:?}");
     let debug_stdout = String::from_utf8_lossy(&debug_output.stdout);
-    assert!(debug_stdout.contains("surface count: 4"));
+    assert!(debug_stdout.contains("surface count: 3"));
     assert!(debug_stdout.contains("surface shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(debug_stdout.contains("surface debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(debug_stdout.contains("surface monitor [monitor] state=ready: tcp://127.0.0.1:10024"));
-    assert!(debug_stdout.contains(&format!(
-        "surface port-{port} [forwarded-port] state=ready: 127.0.0.1:{port}"
-    )));
+    assert!(!debug_stdout.contains(&format!("surface port-{port}")));
     assert!(debug_stdout.contains("capability: observe-supported"));
     assert!(debug_stdout.contains("capability: diagnostics-supported"));
 
@@ -253,15 +247,13 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     let observe_net_stdout = String::from_utf8_lossy(&observe_net_output.stdout);
     // Check provenance on every row, then compare the states and addresses
     // using the same labels as the corresponding debug surface assertions.
-    assert_eq!(observe_net_stdout.matches(" recorded-state=").count(), 4);
+    assert_eq!(observe_net_stdout.matches(" recorded-state=").count(), 3);
     let observe_net_stdout = observe_net_stdout.replace(" recorded-state=", " state=");
-    assert!(observe_net_stdout.contains("network endpoint count: 4"));
+    assert!(observe_net_stdout.contains("network endpoint count: 3"));
     assert!(observe_net_stdout.contains("network shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(observe_net_stdout
         .contains("network debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
-    assert!(observe_net_stdout.contains(&format!(
-        "network port-{port} [forwarded-port] state=ready: 127.0.0.1:{port}"
-    )));
+    assert!(!observe_net_stdout.contains(&format!("network port-{port}")));
 
     let debug_shell_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())

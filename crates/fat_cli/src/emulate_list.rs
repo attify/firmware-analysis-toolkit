@@ -173,6 +173,7 @@ fn build_entry(live_run: &LiveRun, processes: &ProcessTable) -> EmulationListEnt
         endpoints: run
             .active_endpoints
             .iter()
+            .filter(|endpoint| !endpoint.is_declared_only())
             .map(|endpoint| match endpoint.uri.as_deref() {
                 Some(uri) => uri.to_string(),
                 None => format!("{}:{}", endpoint.host, endpoint.port),

@@ -64,6 +64,19 @@ fn planning_emulation_request_produces_recipe_session_and_run_records() {
 }
 
 #[test]
+fn requested_ports_are_declared_metadata_not_active_endpoints() {
+    let plan = create_emulation_bundle("smoke-declared", "qemu-direct", vec![80, 443])
+        .expect("supported backend");
+
+    let endpoints = &plan.run.record.active_endpoints;
+    assert_eq!(endpoints.len(), 2);
+    assert!(endpoints.iter().all(|endpoint| endpoint.is_declared_only()));
+    assert!(endpoints.iter().all(|endpoint| endpoint.uri.is_none()));
+    // The requested ports stay available as launch intent for replanning.
+    assert_eq!(plan.clone().launch().mapped_ports(), vec![80, 443]);
+}
+
+#[test]
 fn launching_a_plan_returns_session_and_run_views_backed_by_core_records() {
     let session = EmulationPlan::new("smoke-2", "qemu-direct", vec![8080])
         .expect("supported backend")

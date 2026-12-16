@@ -556,6 +556,7 @@ pub(crate) fn build_surface_report(
         .run
         .active_endpoints
         .iter()
+        .filter(|endpoint| !endpoint.is_declared_only())
         .map(map_runtime_endpoint)
         .collect();
 
@@ -792,6 +793,7 @@ pub(crate) fn build_network_snapshot(
             .run
             .active_endpoints
             .iter()
+            .filter(|endpoint| !endpoint.is_declared_only())
             .map(map_network_endpoint)
             .collect()
     };

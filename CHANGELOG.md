@@ -100,6 +100,10 @@
 
 ### Fixed
 
+- `--port` values are inputs, not live listeners. `emulate status`, `run status`
+  and network reports now separate requested ports from active and recorded
+  endpoints, including prefixed endpoint labels.
+
 - `search --all-files` searches text files line by line and raw binary files as
   printable strings with byte offsets.
 
