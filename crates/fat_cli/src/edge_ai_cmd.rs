@@ -1,182 +1,440 @@
-use crate::DynResult;
-use clap::{Args, Subcommand};
-use fat_analyze::edge_ai::{scan_edge_ai_root, EdgeAiFormat};
-use fat_core::finding::FindingSubject;
-use std::io;
-use std::path::PathBuf;
-
-const EDGE_AI_SCAN_LONG_ABOUT: &str = "Scan any extracted rootfs or model corpus directory using the canonical Rust scanner.\n\n\
-The scan reports normal FAT findings plus structured metadata when visible:\n  \
-- MAGIK/JZDL: magic variant, input shape, layer count, and size\n  \
-- TFLite: embedding method, tensor names, tensor shapes, operation hints, and quantization markers\n  \
-- ONNX: ModelProto graph name, input/output names, tensor shapes, producer, IR version, and op types\n  \
-- Qualcomm DLC: container strings, source framework hints, quantization markers, and accelerator/runtime hints\n\n\
-Evidence boundary:\n  \
-- Runtime/library findings prove scanner evidence, not runtime reachability\n  \
-- DLC corpus validation depends on a local .dlc artifact; no DLC sample is bundled\n  \
-- JSON uses edge-ai-scan/v1 and includes finding metadata when available\n\n\
-Examples:\n  \
-fat edge-ai scan --rootfs ./rootfs\n  \
-fat edge-ai scan --rootfs ./rootfs --format magik,tflite --json\n  \
-fat edge-ai scan --rootfs ./rootfs --format onnx";
+use crate::{report::Report, DynResult};
+use clap::{Args, Subcommand, ValueEnum};
+use fat_analyze::edge_ai::{self, Artifact, EdgeAiFormat, Input, Inventory, Kind};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum EdgeAiCommand {
-    #[command(
-        about = "Scan an extracted rootfs for Edge AI models and inference runtimes.",
-        long_about = EDGE_AI_SCAN_LONG_ABOUT
-    )]
+    /// Inventory models, companions, references and coverage.
     Scan(EdgeAiScanArgs),
+    /// Compare model and descriptor contents by logical path.
+    Diff {
+        /// Earlier file, directory or FAT project.
+        before: PathBuf,
+        /// Later file, directory or FAT project.
+        after: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Include unchanged rows and individual changed values in text output.
+        #[arg(long)]
+        details: bool,
+    },
 }
-
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Schema {
+    V1,
+    V2,
+}
 #[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("input").args(["file","rootfs","project"]).required(true)))]
 pub struct EdgeAiScanArgs {
-    #[arg(
-        long,
-        help = "Directory to scan; can be an extracted rootfs or model corpus directory."
-    )]
-    rootfs: PathBuf,
-    #[arg(
-        long = "format",
-        value_name = "FORMAT[,FORMAT...]",
-        help = "Optional comma-separated filter: magik,tflite,onnx,dlc."
-    )]
-    format: Option<String>,
-    #[arg(
-        long,
-        help = "Emit edge-ai-scan/v1 JSON including finding metadata when available."
-    )]
+    /// Extracted filesystem or model corpus.
+    #[arg(long)]
+    rootfs: Option<PathBuf>,
+    /// Standalone model, raw firmware or ELF.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Read the original and all saved extractions without changing the project.
+    #[arg(long)]
+    project: Option<PathBuf>,
+    #[arg(long,value_delimiter=',',value_name="FORMAT",help=format!("Filter formats: {}",EdgeAiFormat::names()))]
+    format: Vec<EdgeAiFormat>,
+    /// Additional vendor library filename hints.
+    #[arg(long,value_parser=["novatek","hikvision"])]
+    profile: Option<String>,
+    /// Show individual locations, linked files and tensor details.
+    #[arg(long)]
+    details: bool,
+    /// Emit the legacy finding list or typed v2 inventory.
+    #[arg(long)]
     json: bool,
+    /// JSON schema. Use v2 for tensor arrays, locations and member evidence.
+    #[arg(long, value_enum, default_value = "v1")]
+    schema: Schema,
 }
 
-pub fn run(command: EdgeAiCommand) -> DynResult<()> {
-    match command {
-        EdgeAiCommand::Scan(args) => run_scan(args),
-    }
-}
-
-fn run_scan(args: EdgeAiScanArgs) -> DynResult<()> {
-    let formats = parse_formats(args.format.as_deref())?;
-    let report = scan_edge_ai_root(&args.rootfs, &formats)?;
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-
-    let palette = crate::style::Palette::stdout();
-    if !palette.enabled() {
-        println!(
-            "Edge AI scan: {} finding(s) under {}",
-            report.finding_count, report.root
-        );
-        println!(
-            "Formats: {}",
-            report
-                .formats
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-
-        for finding in &report.findings {
-            let subject = match &finding.subject {
-                FindingSubject::File { rel_path } => rel_path.as_str(),
-                FindingSubject::Binary { binary_id } => binary_id.as_str(),
-                FindingSubject::Bootloader { family } => family.as_str(),
-                FindingSubject::Project => "project",
-            };
-            let plugin = finding.plugin_id.as_deref().unwrap_or("edge-ai");
-            println!(
-                "- [{:?}] {}: {} ({})",
-                finding.severity, plugin, finding.title, subject
-            );
-        }
-        return Ok(());
-    }
-
-    let mut lines = Vec::new();
-    if report.findings.is_empty() {
-        lines.push(format!(
-            "{} {}",
-            palette.dot_muted(),
-            palette.muted("no models found")
-        ));
+fn auto(path: &Path) -> Input<'_> {
+    if path.is_file() {
+        Input::File(path)
+    } else if path.join("project.json").is_file() && path.join("input").is_dir() {
+        Input::Project(path)
     } else {
-        lines.push(format!(
-            "{} {} model(s) found",
-            palette.dot_ok(),
-            palette.good(report.finding_count.to_string())
-        ));
+        Input::Directory(path)
     }
-    lines.push(format!(
-        "· {}",
-        palette.muted(format!(
-            "formats: {}",
-            report
-                .formats
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    ));
+}
 
-    for finding in &report.findings {
-        let subject = match &finding.subject {
-            FindingSubject::File { rel_path } => rel_path.as_str(),
-            FindingSubject::Binary { binary_id } => binary_id.as_str(),
-            FindingSubject::Bootloader { family } => family.as_str(),
-            FindingSubject::Project => "project",
-        };
-        lines.push(format!(
-            "{} {} {}",
-            palette.dot_ok(),
-            palette.severity_tag(&finding.severity),
-            finding.title
-        ));
-        let mut detail = vec![subject.to_string()];
-        if let Some(format) = finding.metadata.get("format") {
-            detail.push(format!("format: {format}"));
+pub fn run(cmd: EdgeAiCommand) -> DynResult<()> {
+    match cmd {
+        EdgeAiCommand::Scan(args) => {
+            let input = match (&args.file, &args.project, &args.rootfs) {
+                (Some(p), _, _) => Input::File(p),
+                (_, Some(p), _) => Input::Project(p),
+                (_, _, Some(p)) => Input::Directory(p),
+                _ => return Err("specify one input".into()),
+            };
+            let inventory =
+                edge_ai::scan_with_profile(input, &args.format, args.profile.as_deref())?;
+            if args.json {
+                let data = match args.schema {
+                    Schema::V1 => serde_json::to_string_pretty(&inventory.legacy())?,
+                    Schema::V2 => serde_json::to_string_pretty(&inventory)?,
+                };
+                println!("{data}");
+            } else {
+                println!("{}", render(&inventory, args.details));
+            }
         }
-        lines.push(format!("· {}", palette.muted(detail.join(" · "))));
-    }
-
-    println!(
-        "{}",
-        palette.panel(&format!("fat edge-ai scan · {}", report.root), &lines)
-    );
-    if report.findings.is_empty() {
-        println!(
-            "{}",
-            palette.next_hint(
-                "models are detected in .bin/.so artifacts — re-run after `fat extract <project>`"
-            )
-        );
+        EdgeAiCommand::Diff {
+            before,
+            after,
+            json,
+            details,
+        } => {
+            let left = edge_ai::scan(auto(&before), &[])?;
+            let right = edge_ai::scan(auto(&after), &[])?;
+            let changes = edge_ai::compare::changes(&left, &right);
+            if json {
+                return crate::print_json(
+                    &serde_json::json!({"schema_version":"edge-ai-diff/v1","before":left.root,"after":right.root,
+                    "before_coverage":left.coverage,"after_coverage":right.coverage,"changes":changes}),
+                );
+            }
+            let mut report = Report::new("Edge AI comparison");
+            report.kv("Before", left.root);
+            report.kv("After", right.root);
+            if left.coverage.incomplete || right.coverage.incomplete {
+                report.text("Partial coverage. An unmatched path may be uninspected.")
+            }
+            let label = |v| {
+                match v {
+                    Some(true) => "changed",
+                    Some(false) => "same",
+                    None => "—",
+                }
+                .to_string()
+            };
+            let rows = changes
+                .iter()
+                .filter(|c| details || c.status != "unchanged")
+                .map(|c| {
+                    vec![
+                        c.path.clone(),
+                        c.status.into(),
+                        label(c.content_changed),
+                        label(c.descriptor_changed),
+                        label(c.io_changed),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            if rows.is_empty() {
+                report.empty("No differences among compared artifacts")
+            } else {
+                report.table(&["Path", "Result", "Bytes", "Companion", "I/O"], &rows)
+            }
+            if details {
+                for change in changes.iter().filter(|c| c.status == "changed") {
+                    render_change(&mut report, change);
+                }
+            }
+            println!("{}", report.finish());
+        }
     }
     Ok(())
 }
 
-fn parse_formats(value: Option<&str>) -> DynResult<Vec<EdgeAiFormat>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
+fn render_change(r: &mut Report, c: &edge_ai::compare::Change) {
+    let (Some(before), Some(after)) = (&c.before, &c.after) else {
+        return;
     };
-
-    let mut formats = Vec::new();
-    for raw_format in value.split(',') {
-        let raw_format = raw_format.trim();
-        if raw_format.is_empty() {
-            continue;
+    let (a, b) = (&before[0], &after[0]);
+    r.section(&c.path);
+    let mut field = |name: &str, x: &serde_json::Value, y: &serde_json::Value| {
+        if x != y {
+            r.kv(name, format!("{x} → {y}"))
         }
-
-        let format = raw_format
-            .parse::<EdgeAiFormat>()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-        if !formats.contains(&format) {
-            formats.push(format);
+    };
+    for key in ["bytes", "mcif_records", "descriptor"] {
+        field(key, &a[key], &b[key]);
+    }
+    for key in ["input_width", "input_height", "class_ids", "class_labels"] {
+        field(key, &a["declared"][key], &b["declared"][key]);
+    }
+    for side in ["inputs", "outputs"] {
+        let old = &a["io"][side];
+        let new = &b["io"][side];
+        let len = |v: &serde_json::Value| v.as_array().map_or(0, Vec::len);
+        for i in 0..len(old).max(len(new)) {
+            for key in ["name", "shape", "dtype", "type_code", "scale", "zero_point"] {
+                field(&format!("{side}[{i}] {key}"), &old[i][key], &new[i][key]);
+            }
         }
     }
+    field("SHA-256", &a["sha256"], &b["sha256"]);
+}
 
-    Ok(formats)
+fn render(inv: &Inventory, details: bool) -> String {
+    let mut r = Report::new("Edge AI inventory");
+    r.kv("Input", &inv.root);
+    r.kv(
+        "Formats",
+        inv.formats
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    r.kv(
+        "Scanned",
+        format!(
+            "{} file{} · {} bytes",
+            inv.coverage.files,
+            if inv.coverage.files == 1 { "" } else { "s" },
+            inv.coverage.bytes
+        ),
+    );
+    r.kv(
+        "Models",
+        format!(
+            "{} · {} location{}",
+            inv.model_count,
+            inv.model_occurrences,
+            if inv.model_occurrences == 1 { "" } else { "s" }
+        ),
+    );
+    for (kind, n) in &inv.counts {
+        if kind != "model" {
+            r.kv(kind, n.to_string())
+        }
+    }
+    if inv.coverage.incomplete {
+        r.kv("Coverage", "Incomplete");
+        for issue in inv
+            .coverage
+            .issues
+            .iter()
+            .take(if details { 128 } else { 3 })
+        {
+            r.text(format!("{} · {}", issue.path, issue.reason))
+        }
+    } else if inv.artifacts.is_empty() {
+        r.empty("No supported model structure matched the inspected bytes");
+    }
+    let rows = inv
+        .artifacts
+        .iter()
+        .filter(|a| details || !matches!(a.kind, Kind::ArchiveMember | Kind::Descriptor))
+        .map(|a| {
+            let p = &a.locations[0];
+            let mut name = p.member.clone().unwrap_or_else(|| p.logical_path.clone());
+            if inv.coverage.files == 1 && p.member.is_none() && p.offset != 0 {
+                name = format!("{:#x}", p.offset);
+            } else if p.offset != 0 {
+                name.push_str(&format!(" @ {:#x}", p.offset))
+            }
+            if a.locations.len() > 1 {
+                name.push_str(&format!(" ({} copies)", a.locations.len()))
+            }
+            vec![
+                a.kind_name(),
+                a.format.map(|f| f.to_string()).unwrap_or_default(),
+                name,
+                summary(a),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        r.section("Artifacts");
+        r.table(&["Kind", "Format", "Location", "Evidence"], &rows)
+    }
+    if details {
+        for a in &inv.artifacts {
+            r.section(&format!("{} · {}", a.label(), a.locations[0].logical_path));
+            for l in &a.locations {
+                r.kv(
+                    "Source",
+                    format!(
+                        "{} @ {:#x} ({})",
+                        l.path,
+                        l.offset,
+                        l.extent.as_deref().unwrap_or(&l.basis)
+                    ),
+                )
+            }
+            if let Some(hash) = &a.sha256 {
+                r.kv("SHA-256", hash)
+            }
+            if let Some(size) = a.size_bytes {
+                r.kv("Bytes", size.to_string())
+            }
+            render_details(&mut r, a);
+        }
+    }
+    r.finish()
+}
+fn summary(a: &Artifact) -> String {
+    if a.kind == Kind::Blocked {
+        return "Encrypted ZIP member".into();
+    }
+    let mut fields = Vec::new();
+    if let Some(n) = a
+        .metadata
+        .get("minimum_bytes")
+        .filter(|_| a.size_bytes.is_none())
+    {
+        fields.push(format!("≥ {n} bytes"));
+    }
+    if let Some(t) = a.metadata.get("input_types") {
+        fields.push(t.clone())
+    }
+    for (key, label) in [
+        ("input_shape", "input"),
+        ("input_shapes", "input"),
+        ("output_types", ""),
+        ("output_shapes", "output"),
+        ("output_count", "outputs"),
+        ("operator_count", "main ops"),
+        ("matched_pattern", "name"),
+        ("reference", "path"),
+        ("status", ""),
+        ("companion_status", ""),
+    ] {
+        if a.format == Some(EdgeAiFormat::Ai3) && key == "input_shapes" {
+            let shape = &a.details["inputs"][0]["shape"];
+            fields.push(format!("input {} × {}", shape[0], shape[1]));
+            continue;
+        }
+        if a.format == Some(EdgeAiFormat::Ai3)
+            && key == "output_count"
+            && a.details["outputs"]
+                .as_array()
+                .is_some_and(|v| v.len() == 1)
+        {
+            let dims = &a.details["outputs"][0]["shape"];
+            if dims[0] == 1 && dims[1] == 1 && dims[3] == 1 && dims[4] == 1 {
+                fields.push(format!("{} output values", dims[2]));
+                continue;
+            }
+        }
+        if let Some(s) = a.metadata.get(key) {
+            fields.push(format!("{label} {s}").trim().to_owned())
+        }
+    }
+    if let Some(role) = a.details["role"].as_str() {
+        fields.push(role.into())
+    }
+    if fields.is_empty()
+        && let Some(n) = a.size_bytes
+    {
+        fields.push(format!("{n} bytes"))
+    }
+    fields.join(" · ")
+}
+
+fn render_details(r: &mut Report, a: &Artifact) {
+    let m = &a.details;
+    if let Some(links) = m["links"].as_array() {
+        for link in links {
+            r.kv(
+                link["file"].as_str().unwrap_or("file"),
+                link["status"].as_str().unwrap_or("unknown"),
+            )
+        }
+    }
+    if let Some(groups) = m["subgraphs"].as_array() {
+        for g in groups {
+            r.kv(
+                "Subgraph",
+                format!(
+                    "{} · {} operators · {} tensors",
+                    g["name"].as_str().unwrap_or(""),
+                    g["operator_count"],
+                    g["tensor_count"]
+                ),
+            );
+            render_tensors(r, g);
+            if let Some(ops) = g["operations"].as_object() {
+                r.kv(
+                    "Operations",
+                    ops.iter()
+                        .map(|(k, v)| format!("{k} × {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+        }
+    } else {
+        render_tensors(r, m)
+    }
+    for (name, v) in m.as_object().into_iter().flatten() {
+        if matches!(
+            name.as_str(),
+            "inputs" | "outputs" | "subgraphs" | "links" | "files"
+        ) || v.is_null()
+            || v.as_array().is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        if let Some(fields) = v.as_object() {
+            for (label, x) in fields {
+                if x.is_string() || x.is_number() || x.is_boolean() {
+                    r.kv(
+                        label,
+                        x.as_str().map_or_else(|| x.to_string(), str::to_string),
+                    );
+                }
+            }
+        } else {
+            r.kv(
+                name,
+                v.as_str().map_or_else(|| v.to_string(), str::to_string),
+            );
+        }
+    }
+}
+
+fn render_tensors(r: &mut Report, graph: &serde_json::Value) {
+    let mut rows = Vec::new();
+    for (k, label) in [("inputs", "In"), ("outputs", "Out")] {
+        for t in graph[k].as_array().into_iter().flatten() {
+            let mut values = Vec::new();
+            for (key, name) in [
+                ("scale", "scale"),
+                ("zero_point", "zero"),
+                ("planes", "planes"),
+            ] {
+                let v = &t[key];
+                if !v.is_null() && !v.as_array().is_some_and(Vec::is_empty) {
+                    values.push(format!(
+                        "{name} {}",
+                        v.as_str().map_or_else(|| v.to_string(), str::to_string)
+                    ));
+                }
+            }
+            let dtype = t["dtype"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| t["type_code"].as_u64().map(|v| format!("code {v}")))
+                .unwrap_or_default();
+            rows.push(vec![
+                label.to_string(),
+                t["name"].as_str().unwrap_or_default().into(),
+                dtype,
+                t["shape"].to_string(),
+                values.join(" · "),
+            ]);
+        }
+    }
+    if !rows.is_empty() {
+        r.table(&["I/O", "Name", "Type", "Shape", "Parameters"], &rows)
+    }
+}
+
+pub fn project_inventory(project: &Path) -> DynResult<Inventory> {
+    let inventory = edge_ai::scan(Input::Project(project), &[])?;
+    let dir = project.join("analysis");
+    std::fs::create_dir_all(&dir)?;
+    let mut output = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(output.as_file_mut(), &inventory)?;
+    output.persist(dir.join("edge-ai.json"))?;
+    Ok(inventory)
 }

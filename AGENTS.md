@@ -70,9 +70,13 @@ Avoid generic proof disclaimers such as "presence is not established"; use preci
 
 Use readable times and omit the session and run ID line from the text summaries of `observe net` and `debug suggest`. Printed and saved JSON retain the original timestamps and IDs. An endpoint's optional `recorded_state` describes the matching readiness record for that run. Never use it as current listener evidence.
 
+## Edge AI inventory
+
+`fat_analyze::edge_ai` owns explicit file, directory and project inputs, bounded readers and the v2 inventory. Both project triggers pass one inventory to the plugin host. Keep v1 findings and terminal reports as projections. Distinguish models, locations, path references, filename hints, opaque components and blocked inputs. Preserve per-location extent evidence. Only a known boundary supports an exact object digest. Keep extraction decisions in `fat_extract`, and never execute model payloads.
+
 ## ELF symbol inspection
 
-`fat_cli` shares one `st_shndx`-based ELF section reader (`symbol_elf`) between symbol discovery (`elf_symbols`) and enrichment (`symbol_enrich`); never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules. Totals are the union of symbol ranges per section, so aliases count once; the default table is capped at 25 rows and hides symbols that occupy no image bytes, while CSV, JSONL, and `--json` stay complete unless `--limit` is given.
+`fat_analyze::symbol_elf` shares one `st_shndx`-based ELF section reader between symbol discovery (`elf_symbols`), enrichment (`symbol_enrich`) and model extent checks; never infer sections from virtual addresses. Section and region labels come from section flags, and `--in-flash` includes read-only and executable sections. Demangling keeps raw names for selection and drains `c++filt` concurrently so large symbol tables cannot deadlock. Diff reports use their own schema version, and selection, rendering, and diffing remain separate modules. Totals are the union of symbol ranges per section, so aliases count once; the default table is capped at 25 rows and hides symbols that occupy no image bytes, while CSV, JSONL, and `--json` stay complete unless `--limit` is given.
 
 ## Decompilation
 

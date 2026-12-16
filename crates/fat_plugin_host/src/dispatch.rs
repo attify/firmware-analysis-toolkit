@@ -24,6 +24,17 @@ pub fn dispatch_target_analysis(
     trigger: AnalysisTrigger,
     snapshot: Option<AnalysisSnapshot>,
 ) -> DynResult<AnalysisResult> {
+    dispatch_target_analysis_with_inventory(project_dir, target_id, trigger, snapshot, None)
+}
+
+/// The caller supplies the same inventory it saves alongside the project summary.
+pub fn dispatch_target_analysis_with_inventory(
+    project_dir: &Path,
+    target_id: &str,
+    trigger: AnalysisTrigger,
+    snapshot: Option<AnalysisSnapshot>,
+    inventory: Option<&fat_analyze::edge_ai::Inventory>,
+) -> DynResult<AnalysisResult> {
     let store = RuntimeStore::open(project_dir)?;
     let project = load_project(project_dir)?;
     let target_artifacts = store.read_target_artifacts(target_id)?;
@@ -35,8 +46,19 @@ pub fn dispatch_target_analysis(
         request = request.with_snapshot(snapshot);
     }
 
+    if let Some(inv) = inventory {
+        request.edge_ai_findings = inv.findings();
+    }
     let mut result = fat_analyze::built_in_engine().analyze_request(&request);
     persist_target_findings(&store, target_id, &result.findings)?;
+    if let Some(inv) = inventory {
+        reconcile_inventory(
+            &store,
+            target_id,
+            &request.edge_ai_findings,
+            inv.coverage.incomplete,
+        )?;
+    }
     persist_target_diagnostics(&store, &project, target_id, &result.diagnostics)?;
     result.produced_artifact_ids = persist_produced_artifacts(
         &store,
@@ -178,6 +200,63 @@ fn build_document(
         content_type,
         text_content,
     ))
+}
+
+// Limit cleanup to our own generated IDs. A partial pass cannot demonstrate
+// removal, so preserve the previous observation and mark it as historical.
+fn reconcile_inventory(
+    store: &RuntimeStore,
+    target: &str,
+    current: &[Finding],
+    partial: bool,
+) -> DynResult<()> {
+    let ids = current
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for old in store.read_target_findings(target)? {
+        let Some(plugin) = old.plugin_id.as_deref() else {
+            continue;
+        };
+        if !matches!(
+            plugin,
+            "edge-ai"
+                | "tflite-model"
+                | "magik-model"
+                | "onnx-model"
+                | "dlc-model"
+                | "nvtm-model"
+                | "ai3-model"
+                | "novatek-model"
+                | "hikvision-model"
+        ) || ids.contains(old.id.as_str())
+        {
+            continue;
+        }
+        let Some(suffix) = old
+            .id
+            .strip_prefix(plugin)
+            .and_then(|s| s.strip_prefix('-'))
+        else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = store.target_finding_path(target, &old.id);
+        if partial {
+            let history = store
+                .target_path(target)
+                .parent()
+                .unwrap()
+                .join("previous-edge-ai");
+            fs::create_dir_all(&history)?;
+            fs::rename(&path, history.join(format!("{}.json", old.id)))?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_target_findings(

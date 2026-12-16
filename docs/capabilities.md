@@ -34,24 +34,7 @@ fat labels explain --rootfs ./rootfs --profile update-authority --path /sbin/upd
 
 ## Edge AI artifacts
 
-`fat edge-ai scan` discovers four model families and reports library filename hints:
-
-Use `fat edge-ai --help` or `fat edge-ai scan --help` for the full command reference.
-
-| Format | Evidence collected |
-| --- | --- |
-| MAGIK/JZDL | MAGIK headers, input shapes, layer counts, and variants |
-| TFLite | FlatBuffer files, embedded arrays, and ELF data |
-| ONNX | ModelProto files |
-| Qualcomm DLC | DLC candidates and metadata strings |
-
-```bash
-fat edge-ai scan --rootfs ./rootfs
-fat edge-ai scan --rootfs ./rootfs --format magik,tflite --json
-fat edge-ai scan --rootfs ./rootfs --format dlc --json > edge-ai-report.json
-```
-
-JSON output uses `schema_version: edge-ai-scan/v1` and stores format-specific details under `findings[].metadata`.
+`fat edge-ai scan` inventories files, extracted trees and saved projects. It distinguishes TFLite graphs, ONNX, MAGIK and three Novatek layouts from opaque Hikvision wrappers, Qualcomm DLC candidates and library hints. `fat edge-ai diff` compares model bytes, companions and tensor interfaces. See the [Edge AI guide](guides/edge-ai-android.md#edge-ai-models) for examples, counts and coverage limits.
 
 ## Startup intent
 
