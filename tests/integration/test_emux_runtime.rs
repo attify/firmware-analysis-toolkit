@@ -1,3 +1,7 @@
+#[path = "../support/port.rs"]
+mod port;
+use port::no_listener_port;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,6 +13,8 @@ fn fat_emulate_prepares_emux_reference_device_runtime() {
     let firmware_dir = tempdir().expect("firmware dir");
     let emux_dir = tempdir().expect("emux dir");
     let path_dir = tempdir().expect("path dir");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
 
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"firmware-bytes").expect("firmware file");
@@ -51,7 +57,7 @@ fn fat_emulate_prepares_emux_reference_device_runtime() {
             "--backend",
             "emux",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "emux-ref-1",
         ])
