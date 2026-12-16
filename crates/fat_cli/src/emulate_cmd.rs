@@ -4513,12 +4513,44 @@ fn validate_partition_source_entries(source_root: &Path, directory: &Path) -> Re
     Ok(())
 }
 
+/// Guest directories the native preinit must be able to use before it hands
+/// off to init. The launch staging creates them, but the boot-time check is
+/// the authority on whether they are actually present and usable.
+const NATIVE_RUNTIME_PATHS: &[&str] = &["/tmp", "/var/run", "/fat", "/fat/shims"];
+
+/// Renders the runtime-directory setup for the native preinit script. Paths
+/// are injectable so tests can run the snippet against temp directories.
+fn native_runtime_paths_script(paths: &[&str]) -> String {
+    let list = paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // mkdir is only an optimisation; [ -d ] is the authority. A missing `[`
+    // fails every check, so paths append; `case` emits READY only when none do.
+    format!(
+        "if command -v mkdir >/dev/null 2>&1; then mkdir -p {list} 2>/dev/null || true; fi\n\
+         fat_runtime_missing=''\n\
+         for fat_runtime_path in {list}; do\n\
+         [ -d \"$fat_runtime_path\" ] || fat_runtime_missing=\"$fat_runtime_missing $fat_runtime_path\"\n\
+         done\n\
+         case \"$fat_runtime_missing\" in\n\
+         '') echo FAT_NATIVE_RUNTIME_PATHS_READY ;;\n\
+         *) echo \"FAT_NATIVE_RUNTIME_PATHS_FAILED:$fat_runtime_missing\" >&2 ;;\n\
+         esac\n"
+    )
+}
+
 fn native_system_preinit_script(
     init_plan: &fat_emulate::system_runner::SystemInitPlan,
     recipe: &RehostingRecipe,
 ) -> String {
     let mut script = String::from(
-        "#!/bin/sh\nset +e\necho FAT_NATIVE_PREINIT_START\nmount -t proc proc /proc 2>/dev/null || true\nmount -t sysfs sysfs /sys 2>/dev/null || true\nmount -t devtmpfs devtmpfs /dev 2>/dev/null || true\nmkdir -p /tmp /var/run /fat /fat/shims\ncd / 2>/dev/null || true\nexport PATH=/fat/shims:/bin:/sbin:/usr/bin:/usr/sbin\necho FAT_NATIVE_RUNTIME_PATHS_READY\n",
+        "#!/bin/sh\nset +e\necho FAT_NATIVE_PREINIT_START\nmount -t proc proc /proc 2>/dev/null || true\nmount -t sysfs sysfs /sys 2>/dev/null || true\nmount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n",
+    );
+    script.push_str(&native_runtime_paths_script(NATIVE_RUNTIME_PATHS));
+    script.push_str(
+        "cd / 2>/dev/null || true\nexport PATH=/fat/shims:/bin:/sbin:/usr/bin:/usr/sbin\n",
     );
     if let Some(network) = recipe.network.as_ref() {
         if let Some(interface) = network.interface.as_deref() {
@@ -4553,6 +4585,18 @@ fn native_system_preinit_script(
                 "if [ \"$fat_network_ready\" -eq 1 ]; then echo {ready_marker}; else echo {failed_marker} >&2; fi\n"
             ));
         }
+    }
+    // A stock OpenWrt root has a distinct /sbin/init which runs /etc/preinit as
+    // its own child and then execs /sbin/procd as PID 1. Forking /etc/preinit
+    // from this trampoline instead leaves procd a non-init child, so its
+    // system-init path (ubusd, inittab, rcS, services) never starts. Hand off
+    // directly only when no init was chosen explicitly and the guest positively
+    // matches that stock layout; otherwise keep the existing fallback path.
+    if init_plan.selected_init.is_none() && init_plan.alternate_inits.is_empty() {
+        script.push_str(
+            "if [ -x /sbin/init ] && [ -x /sbin/procd ] && [ -f /etc/preinit ] && [ -f /etc/inittab ]; then \
+             echo 'FAT_NATIVE_STOCK_OPENWRT_INIT'; exec /sbin/init; fi\n",
+        );
     }
     let candidates = native_system_init_handoff_candidates(init_plan);
     for candidate in &candidates {
@@ -4626,6 +4670,8 @@ fn native_system_script_init(candidate: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::native_runtime_paths_script;
     use super::{
         assemble_native_system_partitions, docker_ext2_args, final_pack_capability_report,
         locate_native_system_rootfs, materialize_native_system_guest_adaptations,
@@ -5049,6 +5095,191 @@ mod tests {
             script.contains("FAT_NATIVE_INIT_ATTEMPT:/system/init/app_init.sh"),
             "{script}"
         );
+    }
+
+    // Child-only PATH: mirrors tests/support/subprocess.rs by configuring the
+    // child command instead of mutating the test process environment.
+    #[cfg(unix)]
+    fn run_native_runtime_paths(paths: &[&str], path: Option<&std::ffi::OsStr>) -> String {
+        let script = native_runtime_paths_script(paths);
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(&script);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().expect("run /bin/sh");
+        assert!(
+            output.status.success(),
+            "sh failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    #[cfg(unix)]
+    fn native_runtime_test_paths(temp: &std::path::Path, names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| temp.join(name).to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn no_tools_dir(temp: &std::path::Path) -> std::path::PathBuf {
+        let dir = temp.join("no-tools");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_paths_ready_when_dirs_exist_without_mkdir() {
+        let temp = tempdir().unwrap();
+        let paths = native_runtime_test_paths(temp.path(), &["tmp", "var/run", "fat", "fat/shims"]);
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // Empty PATH reproduces the audited boot where mkdir was not found.
+        let no_tools = no_tools_dir(temp.path());
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let out = run_native_runtime_paths(&refs, Some(no_tools.as_os_str()));
+        assert!(out.contains("FAT_NATIVE_RUNTIME_PATHS_READY"), "{out}");
+        assert!(!out.contains("FAILED") && !out.contains("mkdir:"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_paths_ready_when_mkdir_creates_missing_dirs() {
+        let temp = tempdir().unwrap();
+        let paths = native_runtime_test_paths(temp.path(), &["tmp", "var/run", "fat", "fat/shims"]);
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let out = run_native_runtime_paths(&refs, None);
+        assert!(out.contains("FAT_NATIVE_RUNTIME_PATHS_READY"), "{out}");
+        assert!(!out.contains("FAILED"), "{out}");
+        assert!(
+            paths.iter().all(|p| std::path::Path::new(p).is_dir()),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_paths_failure_names_unusable_path() {
+        let temp = tempdir().unwrap();
+        let paths = native_runtime_test_paths(temp.path(), &["tmp", "blocked", "fat"]);
+        std::fs::create_dir_all(&paths[0]).unwrap();
+        std::fs::write(&paths[1], b"not a directory").unwrap();
+        std::fs::create_dir_all(&paths[2]).unwrap();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let out = run_native_runtime_paths(&refs, None);
+        assert!(!out.contains("READY") && out.contains("FAILED:"), "{out}");
+        assert!(out.contains(&paths[1]), "{out}");
+        assert!(
+            !out.contains(&paths[0]) && !out.contains(&paths[2]),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_paths_failure_names_missing_path_without_mkdir() {
+        let temp = tempdir().unwrap();
+        let paths = native_runtime_test_paths(temp.path(), &["tmp", "var/run"]);
+        std::fs::create_dir_all(&paths[0]).unwrap();
+        let no_tools = no_tools_dir(temp.path());
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let out = run_native_runtime_paths(&refs, Some(no_tools.as_os_str()));
+        assert!(!out.contains("READY") && out.contains(&paths[1]), "{out}");
+        assert!(!out.contains(&paths[0]), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_paths_accepts_var_symlink_to_tmp() {
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("tmp/run")).unwrap();
+        std::fs::create_dir_all(temp.path().join("fat/shims")).unwrap();
+        std::os::unix::fs::symlink("tmp", temp.path().join("var")).unwrap();
+        let paths = native_runtime_test_paths(temp.path(), &["tmp", "var/run", "fat", "fat/shims"]);
+        let no_tools = no_tools_dir(temp.path());
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let out = run_native_runtime_paths(&refs, Some(no_tools.as_os_str()));
+        assert!(out.contains("FAT_NATIVE_RUNTIME_PATHS_READY"), "{out}");
+        assert!(!out.contains("FAILED"), "{out}");
+    }
+
+    #[test]
+    fn native_system_preinit_hands_stock_openwrt_init_pid1_without_explicit_selection() {
+        let script = native_system_preinit_script(
+            &SystemInitPlan {
+                selected_init: None,
+                alternate_inits: Vec::new(),
+            },
+            &empty_system_recipe(),
+        );
+        let stock = script
+            .find("FAT_NATIVE_STOCK_OPENWRT_INIT")
+            .expect("stock PID-1 handoff");
+        let generic = script
+            .find("FAT_NATIVE_INIT_ATTEMPT:")
+            .expect("generic handoff candidates");
+        assert!(
+            stock < generic,
+            "stock init must be exec'd before any rc-script candidate: {script}"
+        );
+        assert!(
+            script.contains(
+                "[ -x /sbin/init ] && [ -x /sbin/procd ] && [ -f /etc/preinit ] && [ -f /etc/inittab ]"
+            ),
+            "{script}"
+        );
+        assert!(script.contains("exec /sbin/init; fi"), "{script}");
+    }
+
+    #[test]
+    fn native_system_preinit_respects_explicit_init_override_over_stock_detection() {
+        let script = native_system_preinit_script(
+            &SystemInitPlan {
+                selected_init: Some("/system/init/app_init.sh".to_string()),
+                alternate_inits: vec!["/sbin/init".to_string()],
+            },
+            &empty_system_recipe(),
+        );
+        assert!(
+            !script.contains("FAT_NATIVE_STOCK_OPENWRT_INIT"),
+            "{script}"
+        );
+        assert!(
+            script.contains("FAT_NATIVE_INIT_ATTEMPT:/system/init/app_init.sh"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn native_system_preinit_keeps_generic_handoff_and_fallback() {
+        let script = native_system_preinit_script(
+            &SystemInitPlan {
+                selected_init: None,
+                alternate_inits: Vec::new(),
+            },
+            &empty_system_recipe(),
+        );
+        assert!(script.contains("if [ -x '/etc/init.d/rcS' ]"), "{script}");
+        assert!(
+            script.contains(
+                "if [ -x '/sbin/init' ]; then echo 'FAT_NATIVE_INIT_ATTEMPT:/sbin/init'; exec '/sbin/init'; fi"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("FAT_NATIVE_SYSTEM_PREINIT_NO_INIT"),
+            "{script}"
+        );
+        assert!(script.contains("exec /bin/sh"), "{script}");
     }
 
     #[test]
