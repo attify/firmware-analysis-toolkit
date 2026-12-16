@@ -27,6 +27,9 @@
 
 - `fat inspect luajit <file> [--json]` statically inspects LuaJIT version-1
   bytecode dumps without executing them. `--file` is also accepted.
+- An offline preparer and guide stage a disposable, hash-pinned Archer C20 v4
+  OpenWrt LuCI lab from operator-supplied inputs, with a rehosting profile
+  template and printed launch, status and stop commands.
 
 ### Changed
 

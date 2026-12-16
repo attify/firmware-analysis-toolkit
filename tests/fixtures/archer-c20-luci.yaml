@@ -1,0 +1,33 @@
+id: qa/openwrt-archer-c20-luci-malta-lab
+kind: rehosting-pack
+version: "0.1"
+modified_fixture: true
+match:
+  architecture: mipsel
+  firmware_sha256:
+    - d9666c4cb842bda5169730b4e191c5c2d121a5d0b40c7ee29cb04ce9a5d79059
+  signals:
+    - service:/usr/sbin/uhttpd
+    - web:cgi
+runtime:
+  substrate: system
+validators:
+  - goal: http-listener
+    kind: http
+    port: 80
+fixture_mutations:
+  - kind: kernel-modules-replaced-with-malta-6.12.112
+    path: /lib/modules/6.12.112
+  - kind: autoload-metadata-replaced
+    path: /etc/modules.d
+  - kind: autoload-metadata-replaced
+    path: /etc/modules-boot.d
+  - kind: e1000-module-added
+    path: /lib/modules/6.12.112/e1000.ko
+  - kind: e1000-autoload-added
+    path: /etc/modules.d/35-e1000
+  - kind: lan-static-ip-added
+    path: /etc/config/network
+caveats:
+  - "Hash-pinned lab fixture: official Malta/LE 6.12.112 modules and matched e1000 replace ramips kmods; guest LAN is static 10.0.2.15/24."
+  - "Not faithful to firmware as shipped: no web, init, service, account, credential, firewall or other software changes."
