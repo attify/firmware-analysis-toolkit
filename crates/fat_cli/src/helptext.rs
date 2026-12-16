@@ -2617,8 +2617,8 @@ const INSPECT_BMC_AFTER: &str = r#"Syntax:
 What it does:
   Inspects raw BMC flash without executing firmware or contacting a controller.
   Reports layout, FIT hash/signature metadata, located platform markers, and
-  CRC-valid U-Boot environments. Signature nodes are stored metadata;
-  cryptographic verification and bootloader enforcement are not tested.
+  CRC-valid U-Boot environments. FIT hash and signature metadata are stored
+  metadata; cryptographic verification and bootloader enforcement are not tested.
 
   --details expands text tables without changing analysis or structured output.
   --json includes scan bounds and diagnostics; --sarif emits SARIF 2.1.0.
