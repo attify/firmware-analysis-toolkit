@@ -40,6 +40,7 @@ impl ArtifactDocument {
 pub struct NormalizedAnalysisRequest {
     pub request: AnalysisRequest,
     pub snapshot: Option<AnalysisSnapshot>,
+    pub edge_ai_findings: Vec<fat_core::finding::Finding>,
     pub artifact_documents: Vec<ArtifactDocument>,
     pub diagnostics: Vec<DiagnosticRecord>,
     pub historical_diagnostics: Vec<DiagnosticRecord>,
@@ -54,6 +55,7 @@ impl NormalizedAnalysisRequest {
         Self {
             request: AnalysisRequest::new(trigger, project_id, target_id),
             snapshot: None,
+            edge_ai_findings: Vec::new(),
             artifact_documents: Vec::new(),
             diagnostics: Vec::new(),
             historical_diagnostics: Vec::new(),

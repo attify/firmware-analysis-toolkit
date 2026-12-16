@@ -1568,4 +1568,31 @@ sources:
         assert_eq!(json["flows"][0]["source"]["kind"], "positional");
         assert_eq!(json["summary"]["flows"], 1);
     }
+
+    #[test]
+    fn rootfs_candidates_require_a_shell_extension_or_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("share")).unwrap();
+        std::fs::write(
+            dir.path().join("fishy"),
+            "#!/usr/bin/fish\nv=$(cat /tmp/x)\neval \"$v\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("share/php"),
+            "#!/usr/local/share/php\nv=$(cat /tmp/x)\neval \"$v\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("rcS"),
+            "#!/bin/sh\nv=$(cat /tmp/x)\neval \"$v\"\n",
+        )
+        .unwrap();
+        let profile = load_shell_profile(None).unwrap();
+        let sinks = load_shell_sink_profiles(&profile).unwrap();
+        let report = analyze_rootfs(dir.path(), &profile, &sinks).unwrap();
+        assert_eq!(report.summary.files_scanned, 1);
+        assert_eq!(report.flows.len(), 1);
+        assert_eq!(report.flows[0].script, "rcS");
+    }
 }

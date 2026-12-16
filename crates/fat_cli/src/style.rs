@@ -285,6 +285,11 @@ impl Palette {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+
+    #[cfg(test)]
+    pub(crate) fn forced(enabled: bool) -> Self {
+        Self { enabled }
+    }
 }
 
 /// A quiet spinner for long-running pipeline work: `{spinner} {msg}` on

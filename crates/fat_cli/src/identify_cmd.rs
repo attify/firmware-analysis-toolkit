@@ -269,6 +269,9 @@ fn fat_project_report(path: &Path) -> IdentifyReport {
         .filter(|rootfs| reusable_project_rootfs(path, rootfs));
 
     let mut summary = vec!["FAT project workspace detected from .fat.db.".to_string()];
+    if path.join("analysis/edge-ai.json").is_file() {
+        summary.push("Saved Edge AI inventory in analysis/edge-ai.json".into());
+    }
     if let Some(rootfs) = reusable_rootfs {
         summary.push(format!("Reusable extracted rootfs: {}", rootfs.display()));
     } else {
@@ -314,7 +317,8 @@ fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<Identify
         .any(|header| header.magic == "UTPK")
     {
         let likely_class = "vendor-update-package".to_string();
-        let summary = synthesize_raw_blob_summary(&bytes, &layout, &snapshot.container_headers);
+        let mut summary = synthesize_raw_blob_summary(&bytes, &layout, &snapshot.container_headers);
+        summary.extend(fat_analyze::edge_ai::identify_models(path, &bytes));
         return Ok(IdentifyReport {
             schema_version: schema_versions::IDENTIFY_REPORT_V1,
             input_path: render_input_path(path),
@@ -362,6 +366,7 @@ fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<Identify
     }
     let envelope_label = synthesize_identify_envelope_label(&envelope, &layout);
     let mut summary = synthesize_raw_blob_summary(&bytes, &layout, &snapshot.container_headers);
+    summary.extend(fat_analyze::edge_ai::identify_models(path, &bytes));
     summary.extend(synthesize_envelope_interpretation(&envelope, &layout));
 
     Ok(IdentifyReport {
@@ -386,11 +391,16 @@ fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<Identify
 }
 
 fn executable_report(path: &Path, path_kind: String) -> IdentifyReport {
-    let summary = match elf_inspect::parse_elf_file(path) {
+    let mut summary = match elf_inspect::parse_elf_file(path) {
         Ok(report) => summarize_elf_executable(&report),
         Err(_) => vec!["Executable binary detected from file magic.".to_string()],
     };
 
+    if fs::metadata(path).is_ok_and(|m| m.len() <= 64 << 20)
+        && let Ok(data) = fs::read(path)
+    {
+        summary.extend(fat_analyze::edge_ai::identify_models(path, &data));
+    }
     IdentifyReport {
         schema_version: schema_versions::IDENTIFY_REPORT_V1,
         input_path: render_input_path(path),

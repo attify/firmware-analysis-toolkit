@@ -1,3 +1,7 @@
+#[path = "../support/port.rs"]
+mod port;
+use port::no_listener_port;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -841,6 +845,8 @@ fn fat_cli_uses_upstream_firmae_launch_when_native_recipe_is_configured() {
     let host_python_dir = tempdir().expect("host python dir");
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
     let system_path = std::env::var("PATH").expect("system path");
     let tool_path = format!("{}:{system_path}", path_dir.path().display());
 
@@ -915,7 +921,7 @@ fn fat_cli_uses_upstream_firmae_launch_when_native_recipe_is_configured() {
             "--backend",
             "firmae",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "upstream-launch-1",
         ])
@@ -1107,6 +1113,8 @@ fn fat_cli_records_upstream_firmae_observation_after_launch() {
     let host_python_dir = tempdir().expect("host python dir");
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
 
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
     std::fs::create_dir_all(upstream_dir.path().join("database")).expect("database dir");
@@ -1185,7 +1193,7 @@ fn fat_cli_records_upstream_firmae_observation_after_launch() {
             "--backend",
             "firmae",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "upstream-observation-1",
         ])
@@ -1400,6 +1408,8 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
     let host_python_dir = tempdir().expect("host python dir");
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
 
     std::fs::write(&firmware_path, b"arm firmware-bytes").expect("firmware file");
     std::fs::write(bundle_dir.path().join("base-image.qcow2"), b"image").expect("base image");
@@ -1483,7 +1493,7 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
             "--backend",
             "firmae",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "upstream-surface-1",
         ])
@@ -1511,8 +1521,14 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
         stdout.contains("endpoint port-80: http://192.168.0.1:80"),
         "{stdout}"
     );
-    assert!(stdout.contains("requested ports: 8080"), "{stdout}");
-    assert!(!stdout.contains("endpoint port-8080:"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("requested ports: {port}")),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(&format!("endpoint port-{port}:")),
+        "{stdout}"
+    );
 
     let debug_surfaces_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", &path_value)
@@ -1550,7 +1566,7 @@ fn fat_cli_exposes_upstream_firmae_observation_surfaces_after_launch() {
         "{debug_surfaces_stdout}"
     );
     assert!(
-        !debug_surfaces_stdout.contains("surface port-8080"),
+        !debug_surfaces_stdout.contains(&format!("surface port-{port}")),
         "{debug_surfaces_stdout}"
     );
 }

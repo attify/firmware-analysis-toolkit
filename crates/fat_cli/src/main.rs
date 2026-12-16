@@ -51,6 +51,8 @@ mod carve_cmd;
 mod chain_query_cmd;
 mod crypto_census_cmd;
 mod crypto_cmd;
+mod crypto_progress;
+mod crypto_report;
 mod data_cmd;
 mod debug_cmd;
 mod decompile_cmd;
@@ -113,7 +115,7 @@ mod source_map_cmd;
 mod startup_map_cmd;
 mod style;
 mod symbol_diff;
-mod symbol_elf;
+use fat_analyze::symbol_elf;
 mod symbol_enrich;
 mod symbol_format;
 mod symbol_input;
@@ -130,13 +132,7 @@ mod verify_cmd;
 mod xref_search_cmd;
 
 const DEFAULT_PROJECTS_DIR: &str = ".fat-projects";
-const EDGE_AI_LONG_ABOUT: &str = "Scan extracted firmware roots for Edge AI models.\n\n\
-Rust-only scanner path for MAGIK/JZDL, TFLite, ONNX, and Qualcomm DLC evidence.\n\
-Use `fat edge-ai scan` outside a FAT project; `fat analyze` runs the same built-in analyzers inside a project.\n\n\
-Examples:\n  \
-fat edge-ai scan --rootfs ./rootfs\n  \
-fat edge-ai scan --rootfs ./rootfs --format magik,tflite --json\n  \
-fat edge-ai scan --rootfs ./rootfs --format onnx";
+const EDGE_AI_LONG_ABOUT: &str = "Inventory Edge AI models in firmware, extracted directories and FAT projects.\n\nExamples:\n  fat edge-ai scan --rootfs ./rootfs\n  fat edge-ai scan --file firmware.bin --json --schema v2\n  fat edge-ai scan --project ./project --details\n  fat edge-ai diff ./before ./after";
 
 #[derive(Debug, Parser)]
 #[command(name = "fat", about = "Firmware Analysis Toolkit", version)]
@@ -784,7 +780,7 @@ enum Command {
     },
     #[command(
         name = "edge-ai",
-        about = "Scan extracted firmware roots for Edge AI models.",
+        about = "Inventory and compare Edge AI models in files, directories and projects.",
         long_about = EDGE_AI_LONG_ABOUT
     )]
     EdgeAi {
@@ -949,6 +945,12 @@ enum Command {
     /// Search firmware strings in extracted rootfs binaries or all files.
     #[command(name = "search")]
     Search {
+        /// Optional search preset: `scripts` finds shell scripts by .sh extension or first-line shell shebang.
+        #[arg(value_enum, value_name = "SUBJECT", conflicts_with_all = [
+            "include", "profiles", "case_insensitive", "exclude", "max", "min_len",
+            "context", "unique", "show_empty", "min_strength", "context_filter", "verbose",
+        ])]
+        subject: Option<search_cmd::SearchSubject>,
         #[arg(long)]
         rootfs: PathBuf,
         #[arg(short = 'i', long = "include")]
@@ -1594,9 +1596,12 @@ enum Command {
         /// Output as JSON instead of structured text
         #[arg(long)]
         json: bool,
-        /// Show the full uncapped report instead of the compact panel
+        /// Show the full uncapped report without compact row limits
         #[arg(long)]
         full: bool,
+        /// Skip rootfs trust-map and key-reuse scans; analyze only the target binary
+        #[arg(long)]
+        no_rootfs: bool,
     },
     /// Extract embedded key material and crypto evidence from a firmware binary.
     ///
@@ -1621,6 +1626,12 @@ enum Command {
         /// Write extracted PEM/raw key artifacts and a manifest to this directory
         #[arg(long)]
         output_dir: Option<PathBuf>,
+        /// Show the full uncapped report without compact row limits
+        #[arg(long)]
+        full: bool,
+        /// Skip rootfs trust-map and key-reuse scans; analyze only the target binary
+        #[arg(long)]
+        no_rootfs: bool,
     },
     /// Test whether a firmware byte window behaves like a signature for a public key.
     ///
@@ -2386,7 +2397,32 @@ fn require_research_profile(profile: Option<String>) -> DynResult<String> {
     })
 }
 
+fn is_broken_stdout_pipe_panic(message: &str) -> bool {
+    message.starts_with("failed printing to stdout:")
+        && (message.contains("Broken pipe") || message.contains("os error 32"))
+}
+
 fn main() {
+    // Rust's std runtime ignores SIGPIPE on Unix, so `println!` panics when
+    // stdout closes early (e.g. `fat ... | head`). Exit cleanly for that one
+    // panic instead of restoring SIG_DFL: fat also writes to child stdin pipes
+    // and Unix/TCP sockets, where SIG_DFL would kill the process instead of
+    // returning an `ErrorKind::BrokenPipe` error. All other panics keep the
+    // default hook.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        if is_broken_stdout_pipe_panic(message) {
+            std::process::exit(0);
+        }
+        default_panic_hook(info);
+    }));
+
     // Keep piped child-tool output plain; FAT applies its own styling.
     // SAFETY: This is the first work at the executable entry point, before
     // starting threads or initializing libraries that may read the environment.
@@ -2944,6 +2980,7 @@ fn run() -> DynResult<()> {
             no_r2,
         }),
         Some(Command::Search {
+            subject,
             rootfs,
             include,
             profiles,
@@ -2965,29 +3002,45 @@ fn run() -> DynResult<()> {
             color,
             progress,
             json,
-        }) => search_cmd::run(search_cmd::SearchRequest {
-            rootfs: &rootfs,
-            include: include.as_deref(),
-            excludes: &exclude,
-            profiles: &profiles,
-            path: path.as_deref(),
-            max,
-            all_files,
-            min_len,
-            case_insensitive,
-            context,
-            unique,
-            discover_rootfs: !no_discover_rootfs,
-            show_empty,
-            min_strength: &min_strength,
-            context_filter: &context_filter,
-            verbose,
-            summary,
-            format: &format,
-            color: color.as_deref(),
-            progress: &progress,
-            json,
-        }),
+        }) => {
+            if let Some(search_cmd::SearchSubject::Scripts) = subject {
+                if format != "text" {
+                    return Err("fat search scripts supports --format text only".into());
+                }
+                search_cmd::run_scripts(search_cmd::ScriptSearchRequest {
+                    rootfs: &rootfs,
+                    path: path.as_deref(),
+                    color: color.as_deref(),
+                    progress: &progress,
+                    summary,
+                    json,
+                })
+            } else {
+                search_cmd::run(search_cmd::SearchRequest {
+                    rootfs: &rootfs,
+                    include: include.as_deref(),
+                    excludes: &exclude,
+                    profiles: &profiles,
+                    path: path.as_deref(),
+                    max,
+                    all_files,
+                    min_len,
+                    case_insensitive,
+                    context,
+                    unique,
+                    discover_rootfs: !no_discover_rootfs,
+                    show_empty,
+                    min_strength: &min_strength,
+                    context_filter: &context_filter,
+                    verbose,
+                    summary,
+                    format: &format,
+                    color: color.as_deref(),
+                    progress: &progress,
+                    json,
+                })
+            }
+        }
         Some(Command::XrefSearch {
             file,
             vaddr,
@@ -3308,12 +3361,33 @@ fn run() -> DynResult<()> {
         Some(Command::InspectHandoff { file, json }) => inspect_handoff_cmd::run(&file, json),
         Some(Command::BundleReality { file, json }) => bundle_reality_cmd::run(&file, json),
         Some(Command::RuntimePlane { file, json }) => runtime_plane_cmd::run(&file, json),
-        Some(Command::Crypto { file, json, full }) => crypto_cmd::run(&file, json, None, full),
+        Some(Command::Crypto {
+            file,
+            json,
+            full,
+            no_rootfs,
+        }) => crypto_cmd::run(
+            &file,
+            json,
+            None,
+            full,
+            no_rootfs,
+            crypto_cmd::CryptoCommandMode::Analyze,
+        ),
         Some(Command::CryptoExtract {
             file,
             json,
             output_dir,
-        }) => crypto_cmd::run(&file, json, output_dir.as_deref(), false),
+            full,
+            no_rootfs,
+        }) => crypto_cmd::run(
+            &file,
+            json,
+            output_dir.as_deref(),
+            full,
+            no_rootfs,
+            crypto_cmd::CryptoCommandMode::Extract,
+        ),
         Some(Command::SignatureFit {
             firmware,
             key_blob,
@@ -4110,11 +4184,18 @@ fn cmd_extract(
             "application/json",
             "extract target evidence",
         )?;
-        fat_plugin_host::dispatch_target_analysis(
+        // Supplemental inventory failures must not roll back extraction.
+        let edge_inventory = edge_ai_cmd::project_inventory(&project_dir)
+            .map_err(|err| {
+                eprintln!("Edge AI inventory unavailable for this extraction: {err}");
+            })
+            .ok();
+        fat_plugin_host::dispatch::dispatch_target_analysis_with_inventory(
             &project_dir,
             &target.target_id,
             fat_plugin_api::AnalysisTrigger::ExtractionCompleted,
             None,
+            edge_inventory.as_ref(),
         )?;
 
         Ok(manifest)
@@ -5100,8 +5181,22 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         .as_deref()
         .map(rootfs_inventory::Inventory::scan)
         .unwrap_or_default();
-    let derived_signals =
+    spinner.set_message("inventorying Edge AI models");
+    let edge_inventory = edge_ai_cmd::project_inventory(&project_dir)?;
+    let mut derived_signals =
         derive_signals(&manifest, &firmware_path, &bootloader_snapshot, &inventory)?;
+    for fmt in &edge_inventory.formats {
+        if edge_inventory
+            .artifacts
+            .iter()
+            .any(|a| a.kind == fat_analyze::edge_ai::Kind::Model && a.format == Some(*fmt))
+        {
+            derived_signals.push(DerivedSignal::new(
+                format!("ai_format:{fmt}"),
+                SignalProvenance::Measured,
+            ));
+        }
+    }
     // Keep the plain list for legacy consumers, with a matching typed sidecar.
     let signals: Vec<String> = derived_signals
         .iter()
@@ -5204,14 +5299,29 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
         "structured image header evidence for target",
     )?;
     spinner.set_message("dispatching analyzer plugins");
-    let analysis = fat_plugin_host::dispatch_target_analysis(
+    let analysis = fat_plugin_host::dispatch::dispatch_target_analysis_with_inventory(
         &project_dir,
         &target.target_id,
         fat_plugin_api::AnalysisTrigger::AnalysisRequested,
         Some(snapshot),
+        Some(&edge_inventory),
     )?;
     let findings_count = analysis.findings.len();
     summary_lines.push(format!("findings: {findings_count}"));
+    let edge_summary = (!edge_inventory.artifacts.is_empty() || edge_inventory.coverage.incomplete)
+        .then(|| {
+            format!(
+                "Edge AI: {} models, {} locations{} · analysis/edge-ai.json",
+                edge_inventory.model_count,
+                edge_inventory.model_occurrences,
+                if edge_inventory.coverage.incomplete {
+                    " (incomplete)"
+                } else {
+                    ""
+                }
+            )
+        });
+    summary_lines.extend(edge_summary.iter().cloned());
 
     let summary = render_summary(&summary_lines);
     fs::write(&summary_path, &summary)?;
@@ -5221,18 +5331,20 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
     db.save(&project)?;
 
     if format.is_json() {
-        return print_json(&analyze_json(
+        let mut payload = analyze_json(
             &project,
             &project_dir,
             &derived_signals,
             &inventory,
             plugin_input_count,
             findings_count,
-        ));
+        );
+        payload["edge_ai"] = serde_json::json!({"inventory":"analysis/edge-ai.json","model_count":edge_inventory.model_count,"model_occurrences":edge_inventory.model_occurrences,"counts":edge_inventory.counts,"incomplete":edge_inventory.coverage.incomplete});
+        return print_json(&payload);
     }
 
     if panel_mode {
-        let lines = analyze_panel_lines(
+        let mut lines = analyze_panel_lines(
             &palette,
             &derived_signals,
             &inventory,
@@ -5240,6 +5352,7 @@ fn cmd_analyze(project_dir: &Path, format: OutputFormat) -> DynResult<()> {
             &analysis,
             manifest.rootfs_path.as_deref().unwrap_or(&project_dir),
         );
+        lines.extend(edge_summary);
         println!(
             "{}",
             palette.panel(&format!("fat analyze · {}", project.name), &lines)
@@ -7246,5 +7359,21 @@ mod tests {
             OsString::from_vec(vec![b'-', b'f', b'w', 0xFF, b'.', b'b', b'i', b'n'])
         );
         assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn broken_stdout_pipe_panic_detection_is_specific_to_stdout_broken_pipe() {
+        assert!(super::is_broken_stdout_pipe_panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "failed printing to stdout: other error"
+        ));
+        assert!(!super::is_broken_stdout_pipe_panic(
+            "assertion failed: x > 0"
+        ));
     }
 }
