@@ -262,3 +262,225 @@ fn environment_copies_group_equal_values_and_retain_each_entry_offset() {
         }
     }
 }
+
+fn fmh_fix_checksum(header: &mut [u8; 64]) {
+    header[23] = 0;
+    let sum = header.iter().copied().fold(0u8, u8::wrapping_add);
+    header[23] = sum.wrapping_neg();
+}
+
+fn fmh_header(
+    name: &[u8; 8],
+    module_type: u16,
+    module_location: u32,
+    fmh_location: u32,
+    size: u32,
+    major: u8,
+    minor: u8,
+) -> [u8; 64] {
+    let mut header = [0u8; 64];
+    header[..8].copy_from_slice(b"$MODULE$");
+    header[8] = major;
+    header[9] = minor;
+    header[10..12].copy_from_slice(&64u16.to_le_bytes());
+    header[12..16].copy_from_slice(&0x10000u32.to_le_bytes());
+    header[16..20].copy_from_slice(&fmh_location.to_le_bytes());
+    header[24..32].copy_from_slice(name);
+    header[34..36].copy_from_slice(&module_type.to_le_bytes());
+    header[36..40].copy_from_slice(&module_location.to_le_bytes());
+    header[40..44].copy_from_slice(&size.to_le_bytes());
+    header[62..64].copy_from_slice(&0x55aa_u16.to_le_bytes());
+    fmh_fix_checksum(&mut header);
+    header
+}
+
+fn fmh_image() -> Vec<u8> {
+    let mut image = vec![0u8; 0x30000];
+    for (index, (name, module_type, location)) in [
+        (*b"KERNEL\0\0", 0x03u16, 0x1000u32),
+        (*b"JFFS2\0\0\0", 0x11, 0x11000),
+        (*b"SQUASH\0\0", 0x60, 0x21000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sector = index * 0x10000;
+        let header = fmh_header(&name, module_type, location, sector as u32, 0x8000, 1, 8);
+        image[sector..sector + 64].copy_from_slice(&header);
+    }
+    image
+}
+
+#[test]
+fn fmh_partition_map_reports_offsets_and_derived_mtd_indices() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("fmh.mtd");
+    std::fs::write(&file, fmh_image()).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    assert_eq!(report, json(&run(&file, &["--json", "--details"])));
+    let partitions = report["fmh_partitions"]["partitions"].as_array().unwrap();
+    assert_eq!(partitions.len(), 2);
+    assert_eq!(partitions[0]["name"], "JFFS2");
+    assert_eq!(partitions[0]["offset"], 0x11000);
+    assert_eq!(partitions[0]["size"], 32768);
+    assert_eq!(partitions[0]["mtd_block"], 1);
+    assert_eq!(partitions[1]["name"], "SQUASH");
+    assert_eq!(partitions[1]["offset"], 0x21000);
+    assert_eq!(partitions[1]["size"], 32768);
+    assert_eq!(partitions[1]["mtd_block"], 2);
+    let plain_file = dir.path().join("plain.mtd");
+    std::fs::write(&plain_file, vec![0u8; 0x30000]).unwrap();
+    let plain = json(&run(&plain_file, &["--json"]));
+    assert_eq!(report["layout"], plain["layout"]);
+    for width in [48, 80, 120] {
+        let output = run_at_width(&file, &["--details"], &width.to_string());
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.lines().all(|line| line.chars().count() <= width),
+            "{text}"
+        );
+        for expected in [
+            "FMH partition map",
+            "mtdblock1",
+            "mtdblock2",
+            "JFFS2",
+            "SQUASH",
+            "32768",
+            "reserved for full flash",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing {expected} at {width}: {text}"
+            );
+        }
+        if width == 120 {
+            assert!(
+                text.contains("0x00011000") && text.contains("0x00021000"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fmh_absent_leaves_output_unchanged() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("no-fmh.mtd");
+    let mut image = vec![0xff; 0x1000];
+    image.extend(fixture::fit(false));
+    std::fs::write(&file, image).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    assert!(report.get("fmh_partitions").is_none());
+    assert!(report["diagnostics"].as_array().unwrap().is_empty());
+    let text = String::from_utf8(run(&file, &[]).stdout).unwrap();
+    assert!(!text.contains("FMH partition map"), "{text}");
+}
+
+#[test]
+fn fmh_malformed_header_is_a_nonfatal_diagnostic() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("bad-fmh.mtd");
+    let mut image = fmh_image();
+    image[0x10000 + 23] ^= 0x01;
+    std::fs::write(&file, image).unwrap();
+    let output = run(&file, &["--json"]);
+    assert!(output.status.success());
+    let report = json(&output);
+    let partitions = report["fmh_partitions"]["partitions"].as_array().unwrap();
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0]["name"], "SQUASH");
+    assert!(report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry
+                .as_str()
+                .unwrap()
+                .contains("malformed $MODULE$ header")
+        }));
+    assert!(report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|finding| { !finding["message"].as_str().unwrap().contains("FMH") }));
+}
+
+#[test]
+fn fmh_pre_18_module_location_is_sector_relative() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("fmh-v16.mtd");
+    let mut image = vec![0u8; 0x20000];
+    let header = fmh_header(b"JFFS2\0\0\0", 0x11, 0x1000, 0x10000, 0x8000, 1, 6);
+    image[0x10000..0x10000 + 64].copy_from_slice(&header);
+    std::fs::write(&file, image).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    let partitions = report["fmh_partitions"]["partitions"].as_array().unwrap();
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0]["offset"], 0x11000);
+    assert_eq!(partitions[0]["size"], 32768);
+    assert_eq!(partitions[0]["mtd_block"], 1);
+}
+
+#[test]
+fn fmh_out_of_bounds_module_is_skipped() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("fmh-oob.mtd");
+    let mut image = vec![0u8; 0x20000];
+    let header = fmh_header(b"JFFS2\0\0\0", 0x11, 0x1f000, 0, 0x8000, 1, 8);
+    image[..64].copy_from_slice(&header);
+    std::fs::write(&file, image).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    assert!(report.get("fmh_partitions").is_none());
+    assert!(report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| { entry.as_str().unwrap().contains("out-of-bounds") }));
+}
+
+#[test]
+fn fmh_valid_checksum_with_invalid_fields_is_skipped() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("invalid-fields.mtd");
+    let mut image = vec![0u8; 0x20000];
+    // Allocation of one byte cannot hold the 64-byte header; keep the checksum
+    // valid so only that field is invalid. Offset 0 is the tight case.
+    let mut tiny_alloc = fmh_header(b"JFFS2\0\0\0", 0x11, 0, 0, 1, 1, 8);
+    tiny_alloc[12..16].copy_from_slice(&1u32.to_le_bytes());
+    fmh_fix_checksum(&mut tiny_alloc);
+    image[..64].copy_from_slice(&tiny_alloc);
+    // Declared header size is 32, not 64; keep the checksum valid.
+    let mut bad_size = fmh_header(b"JFFS2\0\0\0", 0x11, 0x1000, 0, 0x8000, 1, 8);
+    bad_size[10..12].copy_from_slice(&32u16.to_le_bytes());
+    fmh_fix_checksum(&mut bad_size);
+    image[0x8000..0x8000 + 64].copy_from_slice(&bad_size);
+    // Zero module length with an otherwise valid header and checksum.
+    let mut zero_len = fmh_header(b"JFFS2\0\0\0", 0x11, 0x1000, 0x10000, 0, 1, 8);
+    fmh_fix_checksum(&mut zero_len);
+    image[0x10000..0x10000 + 64].copy_from_slice(&zero_len);
+    std::fs::write(&file, image).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    assert!(report.get("fmh_partitions").is_none());
+    assert!(!report["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn fmh_signature_inside_accepted_allocation_is_not_a_partition() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("embedded-fmh.mtd");
+    let mut image = vec![0u8; 0x20000];
+    // Real header claims [0, 0x10000); embed a valid second header at 0x8000.
+    let mut real = fmh_header(b"J\x1bS\0\0\0\0\0", 0x11, 0x1000, 0, 0x8000, 1, 8);
+    fmh_fix_checksum(&mut real);
+    image[..64].copy_from_slice(&real);
+    let embedded = fmh_header(b"JFFS2\0\0\0", 0x11, 0x9000, 0x8000, 0x1000, 1, 8);
+    image[0x8000..0x8000 + 64].copy_from_slice(&embedded);
+    std::fs::write(&file, image).unwrap();
+    let report = json(&run(&file, &["--json"]));
+    let partitions = report["fmh_partitions"]["partitions"].as_array().unwrap();
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0]["name"], "JS");
+    assert_eq!(partitions[0]["mtd_block"], 1);
+}
