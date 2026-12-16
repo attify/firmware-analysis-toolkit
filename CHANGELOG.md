@@ -120,6 +120,9 @@
   Compression members that start inside a filesystem no longer add a second
   overview row when their own span is unresolved.
 
+- A native BMC session restarted after `--stop` with the same `--session-id`
+  uses a new run and staging.
+
 ## [2.1.0]
 
 See the [release notes](release-notes/v2.1.0.md) for installation and upgrade instructions.
