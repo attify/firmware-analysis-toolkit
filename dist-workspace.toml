@@ -20,9 +20,9 @@ unix-archive = ".tar.gz"
 windows-archive = ".zip"
 auto-includes = false
 include = [
-    "dist/release-resources/share",
-    "dist/release-resources/README.md",
-    "dist/release-resources/third-party-licenses.json",
+    "target/release-resources/share",
+    "target/release-resources/README.md",
+    "target/release-resources/third-party-licenses.json",
     "LICENSE",
     "LICENSING.md",
     "THIRD_PARTY_NOTICES.md",
