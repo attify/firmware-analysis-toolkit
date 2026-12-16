@@ -122,6 +122,8 @@
 
 - A native BMC session restarted after `--stop` with the same `--session-id`
   uses a new run and staging.
+- `trust-map`, `update-path`, and `trust-boundary` now print their text reports
+  to stdout.
 
 ## [2.1.0]
 
