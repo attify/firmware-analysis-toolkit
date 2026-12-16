@@ -284,7 +284,12 @@ impl Inventory {
                     item.metadata.get("companion_sha256").cloned(),
                     item.details.get("links").map(Value::to_string),
                     item.metadata.get("status").cloned(),
-                    (item.kind == Kind::Reference).then(|| item.locations[0].logical_path.clone()),
+                    (item.kind == Kind::Reference).then(|| {
+                        (
+                            item.locations[0].logical_path.clone(),
+                            item.metadata.get("linked_sha256").cloned(),
+                        )
+                    }),
                 );
                 if let Some(&idx) = seen.get(&key) {
                     self.artifacts[idx].locations.append(&mut item.locations);

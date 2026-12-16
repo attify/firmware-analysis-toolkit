@@ -10,8 +10,13 @@
   `--json --schema v2` includes tensor data and locations. `fat edge-ai diff`
   compares content, descriptors and I/O. Extraction and analysis refresh the
   same project inventory, including app trees without a selected rootfs.
-- Native extraction recognizes complete Hikvision DFR and FD packs and queues
-  their members for recursive extraction.
+- Native extraction recovers clean UBI v1 dynamic volumes and clean UBIFS v4
+  filesystems with simple keys and uncompressed or LZO1X data. It also recovers
+  complete Hikvision DFR and FD packs, including those embedded in DAV images
+  as LZMA streams with declared sizes. Unresolved regions remain visible.
+- Edge AI inventories distinguish same-tree model links, matches in another
+  tree, file-only matches and unresolved references. They show encrypted ZIP
+  member names and report Hikvision wrapper fields without decoding the contents.
 
 - `fat search scripts --rootfs` finds shell scripts by `.sh` extension or a
   first-line shell shebang (`sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`,

@@ -1,4 +1,8 @@
-use crate::{report::Report, DynResult};
+use crate::{
+    report::Report,
+    terminal_text::{escape_controls, file_label},
+    DynResult,
+};
 use clap::{Args, Subcommand, ValueEnum};
 use fat_analyze::edge_ai::{self, Artifact, EdgeAiFormat, Input, Inventory, Kind};
 use std::path::{Path, PathBuf};
@@ -174,7 +178,7 @@ fn render_change(r: &mut Report, c: &edge_ai::compare::Change) {
 
 fn render(inv: &Inventory, details: bool) -> String {
     let mut r = Report::new("Edge AI inventory");
-    r.kv("Input", &inv.root);
+    r.kv("Input", escape_controls(&inv.root));
     r.kv(
         "Formats",
         inv.formats
@@ -202,8 +206,38 @@ fn render(inv: &Inventory, details: bool) -> String {
         ),
     );
     for (kind, n) in &inv.counts {
-        if kind != "model" {
-            r.kv(kind, n.to_string())
+        match kind.as_str() {
+            "model" => continue,
+            "reference" => {
+                let mut parts = vec![format!("{n} total")];
+                for (status, label) in [
+                    ("linked", "linked"),
+                    ("linked-elsewhere", "linked in another tree"),
+                    ("file-present", "file only"),
+                    ("unresolved", "unresolved"),
+                ] {
+                    let count = inv
+                        .artifacts
+                        .iter()
+                        .filter(|a| {
+                            a.kind == Kind::Reference
+                                && a.metadata.get("status").is_some_and(|s| s == status)
+                        })
+                        .count();
+                    if count > 0 {
+                        parts.push(format!("{count} {label}"));
+                    }
+                }
+                r.kv("References", parts.join(" · "));
+            }
+            "blocked" => r.kv(
+                "Blocked",
+                format!(
+                    "{n} encrypted ZIP member{} · contents unknown",
+                    if *n == 1 { "" } else { "s" }
+                ),
+            ),
+            _ => r.kv(kind, n.to_string()),
         }
     }
     if inv.coverage.incomplete {
@@ -214,7 +248,16 @@ fn render(inv: &Inventory, details: bool) -> String {
             .iter()
             .take(if details { 128 } else { 3 })
         {
-            r.text(format!("{} · {}", issue.path, issue.reason))
+            let path = if details {
+                &issue.path
+            } else {
+                file_label(&issue.path)
+            };
+            r.text(format!(
+                "{} · {}",
+                escape_controls(path),
+                escape_controls(&issue.reason)
+            ))
         }
     } else if inv.artifacts.is_empty() {
         r.empty("No supported model structure matched the inspected bytes");
@@ -225,7 +268,7 @@ fn render(inv: &Inventory, details: bool) -> String {
         .filter(|a| details || !matches!(a.kind, Kind::ArchiveMember | Kind::Descriptor))
         .map(|a| {
             let p = &a.locations[0];
-            let mut name = p.member.clone().unwrap_or_else(|| p.logical_path.clone());
+            let mut name = display_path(p.member.as_deref().unwrap_or(&p.logical_path));
             if inv.coverage.files == 1 && p.member.is_none() && p.offset != 0 {
                 name = format!("{:#x}", p.offset);
             } else if p.offset != 0 {
@@ -248,15 +291,19 @@ fn render(inv: &Inventory, details: bool) -> String {
     }
     if details {
         for a in &inv.artifacts {
-            r.section(&format!("{} · {}", a.label(), a.locations[0].logical_path));
+            r.section(&format!(
+                "{} · {}",
+                a.label(),
+                escape_controls(&a.locations[0].logical_path)
+            ));
             for l in &a.locations {
                 r.kv(
                     "Source",
                     format!(
                         "{} @ {:#x} ({})",
-                        l.path,
+                        escape_controls(&l.path),
                         l.offset,
-                        l.extent.as_deref().unwrap_or(&l.basis)
+                        escape_controls(l.extent.as_deref().unwrap_or(&l.basis))
                     ),
                 )
             }
@@ -266,12 +313,54 @@ fn render(inv: &Inventory, details: bool) -> String {
             if let Some(size) = a.size_bytes {
                 r.kv("Bytes", size.to_string())
             }
+            if a.kind == Kind::Reference {
+                for (key, label) in [
+                    ("reference", "Reference"),
+                    ("status", "Status"),
+                    ("linked_path", "Linked path"),
+                    ("linked_sha256", "Linked SHA-256"),
+                    ("match", "Match"),
+                    ("matched_path", "Matched path"),
+                    ("matched_count", "Matched files"),
+                ] {
+                    if let Some(value) = a.metadata.get(key) {
+                        r.kv(label, escape_controls(value))
+                    }
+                }
+                if let Some(n) = a.metadata.get("ambiguous") {
+                    r.kv("Ambiguous", format!("{n} candidates"))
+                }
+            }
             render_details(&mut r, a);
         }
     }
     r.finish()
 }
+
+fn display_path(path: &str) -> String {
+    let path = escape_controls(path);
+    // Keep the filename intact when the path wraps in a narrow table cell.
+    if path.len() > 24
+        && let Some((dir, name)) = path.rsplit_once('/')
+    {
+        return format!("{dir}/\n{name}");
+    }
+    path
+}
+
 fn summary(a: &Artifact) -> String {
+    if a.kind == Kind::Reference
+        && let Some(path) = a.metadata.get("reference")
+    {
+        let status = match a.metadata.get("status").map(String::as_str) {
+            Some("file-present") if a.metadata.get("match").is_some_and(|v| v == "filename") => {
+                "filename only"
+            }
+            Some(s) => s,
+            None => "unresolved",
+        };
+        return format!("{} · {}", display_path(path), escape_controls(status));
+    }
     if a.kind == Kind::Blocked {
         return "Encrypted ZIP member".into();
     }
@@ -294,8 +383,8 @@ fn summary(a: &Artifact) -> String {
         ("output_count", "outputs"),
         ("operator_count", "main ops"),
         ("matched_pattern", "name"),
-        ("reference", "path"),
-        ("status", ""),
+        ("variant", ""),
+        ("version", "version"),
         ("companion_status", ""),
     ] {
         if a.format == Some(EdgeAiFormat::Ai3) && key == "input_shapes" {
@@ -327,7 +416,7 @@ fn summary(a: &Artifact) -> String {
     {
         fields.push(format!("{n} bytes"))
     }
-    fields.join(" · ")
+    escape_controls(&fields.join(" · "))
 }
 
 fn render_details(r: &mut Report, a: &Artifact) {
@@ -335,7 +424,7 @@ fn render_details(r: &mut Report, a: &Artifact) {
     if let Some(links) = m["links"].as_array() {
         for link in links {
             r.kv(
-                link["file"].as_str().unwrap_or("file"),
+                &escape_controls(link["file"].as_str().unwrap_or("file")),
                 link["status"].as_str().unwrap_or("unknown"),
             )
         }
@@ -437,4 +526,54 @@ pub fn project_inventory(project: &Path) -> DynResult<Inventory> {
     serde_json::to_writer_pretty(output.as_file_mut(), &inventory)?;
     output.persist(dir.join("edge-ai.json"))?;
     Ok(inventory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_and_blocked_members_have_one_summary_each() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.so"),
+            b"\x7fELF\0/etc/plugins/face_recognition.bin\0",
+        )
+        .unwrap();
+        let mut inv = edge_ai::scan(Input::Directory(dir.path()), &[]).unwrap();
+        inv.artifacts.push(Artifact {
+            kind: Kind::Blocked,
+            format: None,
+            locations: vec![edge_ai::Location {
+                member: Some("update.img_enc".into()),
+                ..Default::default()
+            }],
+            size_bytes: None,
+            sha256: None,
+            metadata: Default::default(),
+            details: serde_json::Value::Null,
+        });
+        inv.counts.insert("blocked".into(), 1);
+        let text = render(&inv, false);
+        assert!(text.contains("1 unresolved"));
+        assert!(text.contains("face_recognition.bin"));
+        assert!(text.contains("update.img_enc"));
+        assert!(text.contains("contents unknown"));
+        assert!(!text.contains("reference:"));
+        assert!(!text.contains("blocked:"));
+        assert_eq!(inv.model_count, 0);
+    }
+
+    #[test]
+    fn unresolved_project_does_not_recommend_rescanning_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("input")).unwrap();
+        std::fs::write(dir.path().join("project.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("input/update.bin"), b"unknown").unwrap();
+        let inv = edge_ai::scan(Input::Project(dir.path()), &[]).unwrap();
+        let text = render(&inv, false);
+        assert!(text.contains("Incomplete"));
+        assert!(!text.contains("--file"));
+        assert_eq!(inv.coverage.files, 1);
+    }
 }

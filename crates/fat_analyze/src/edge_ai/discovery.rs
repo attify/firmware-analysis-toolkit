@@ -90,7 +90,7 @@ pub fn scan_with_profile(
                     }
                     if record.status != ArtifactStatus::Recovered {
                         report.coverage.issue(
-                            "work/extractions",
+                            &record.source.to_string_lossy(),
                             format!(
                                 "{} at {:#x}: {}",
                                 record.format,
@@ -135,7 +135,7 @@ pub fn scan_with_profile(
             }
         }
     }
-    let mut inspected = BTreeSet::new();
+    let mut inspected = links::ObservedFiles::default();
     let mut missing = trees
         .iter()
         .map(|(path, _)| path.clone())
@@ -220,7 +220,7 @@ pub fn scan_with_profile(
             if let Err(err) = read_input(file, &mut location, &mut report, profile, &mut archives) {
                 report.coverage.issue(&path, err.to_string());
             } else {
-                inspected.insert(path);
+                inspected.observe(location.path.clone(), location.logical_path.clone());
                 if report.artifacts.len() == before {
                     report.coverage.unrecognized_files += 1
                 }
@@ -400,6 +400,19 @@ pub fn identify_models(path: &Path, bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_counted_but_never_observed_as_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mot.bin"), b"not a model").unwrap();
+        symlink("mot.bin", dir.path().join("fac.bin")).unwrap();
+        let report = scan(Input::Directory(dir.path()), &[]).unwrap();
+        assert_eq!(report.coverage.skipped_links, 1);
+        assert!(report.artifacts.is_empty());
+        assert_eq!(report.coverage.unrecognized_files, 1);
+    }
+
     #[test]
     fn stream_visits_a_marker_split_across_chunks_once() {
         let mut file = tempfile::tempfile().unwrap();
