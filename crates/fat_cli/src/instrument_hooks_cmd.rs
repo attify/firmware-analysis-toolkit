@@ -24,6 +24,97 @@ struct ResolvedHook {
     sink_limitations: Vec<String>,
 }
 
+/// Target architecture family for hook register naming and qemu-system hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookArch {
+    /// 32/64-bit MIPS. Defaults to 32-bit little-endian when unknown.
+    Mips {
+        bits: u8,
+        big_endian: bool,
+    },
+    Arm32,
+    AArch64,
+}
+
+impl Default for HookArch {
+    fn default() -> Self {
+        Self::Mips {
+            bits: 32,
+            big_endian: false,
+        }
+    }
+}
+
+impl HookArch {
+    fn from_rabin2_info(arch: &str, bits: u8, endian: Option<&str>) -> Self {
+        let arch_lower = arch.trim().to_ascii_lowercase();
+        if arch_lower.is_empty() {
+            return Self::default();
+        }
+        let big_endian = endian
+            .map(|value| value.eq_ignore_ascii_case("big") || value.eq_ignore_ascii_case("be"))
+            .unwrap_or(false);
+        match arch_lower.as_str() {
+            "aarch64" | "arm64" => Self::AArch64,
+            "arm" => {
+                if bits >= 64 {
+                    Self::AArch64
+                } else {
+                    Self::Arm32
+                }
+            }
+            _ => Self::Mips { bits, big_endian },
+        }
+    }
+
+    fn from_rabin2_json(parsed: &serde_json::Value) -> Self {
+        let Some(info) = parsed.get("info") else {
+            return Self::default();
+        };
+        let Some(arch) = info.get("arch").and_then(|value| value.as_str()) else {
+            return Self::default();
+        };
+        let bits = info
+            .get("bits")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(32) as u8;
+        let endian = info.get("endian").and_then(|value| value.as_str());
+        Self::from_rabin2_info(arch, bits, endian)
+    }
+
+    fn qemu_system_binary(self) -> &'static str {
+        match self {
+            Self::Arm32 => "qemu-system-arm",
+            Self::AArch64 => "qemu-system-aarch64",
+            Self::Mips {
+                bits: 64..,
+                big_endian: false,
+            } => "qemu-system-mips64el",
+            Self::Mips {
+                bits: 64..,
+                big_endian: true,
+            } => "qemu-system-mips64",
+            Self::Mips {
+                big_endian: false, ..
+            } => "qemu-system-mipsel",
+            Self::Mips {
+                big_endian: true, ..
+            } => "qemu-system-mips",
+        }
+    }
+
+    /// Register name for argument slot `index` (0-3). Out-of-range indices
+    /// fall back to argument 0, matching the previous behavior.
+    fn arg_register(self, index: u8) -> &'static str {
+        let names: [&'static str; 4] = match self {
+            Self::Arm32 => ["r0", "r1", "r2", "r3"],
+            Self::AArch64 => ["x0", "x1", "x2", "x3"],
+            Self::Mips { .. } => ["a0", "a1", "a2", "a3"],
+        };
+        names.get(usize::from(index)).copied().unwrap_or(names[0])
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Catalog mode: fat instrument-hooks --file <binary>
 // ---------------------------------------------------------------------------
@@ -39,6 +130,7 @@ pub fn run(
     // Run rabin2 once — we need the import list both for profile auto-detect
     // and for hook address resolution.
     let rabin2_output = run_rabin2(binary)?;
+    let arch = HookArch::from_rabin2_json(&rabin2_output);
 
     // Hook discovery reads the same core models as taint analysis. It used to
     // keep a third hand-maintained copy of the catalog, retained specifically
@@ -90,7 +182,7 @@ pub fn run(
             );
         }
         if output.is_some() || json {
-            write_hooks_output(binary, &resolved, output, json)?;
+            write_hooks_output(binary, &resolved, output, json, arch)?;
         }
         return Ok(());
     }
@@ -126,7 +218,7 @@ pub fn run(
             binary.display()
         );
     }
-    write_hooks_output(binary, &resolved, output, json)
+    write_hooks_output(binary, &resolved, output, json, arch)
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +238,14 @@ pub fn run_from_taint(taint_json: &Path, output: Option<&Path>, json: bool) -> D
         eprintln!("No taint findings in {}", taint_json.display());
         return Ok(());
     }
+
+    // Best-effort target architecture detection from the finding's binaries.
+    let arch = findings
+        .iter()
+        .flat_map(|finding| finding.chain.iter())
+        .filter_map(|step| find_binary(&step.binary))
+        .find_map(|path| detect_binary_arch(&path))
+        .unwrap_or_default();
 
     eprintln!(
         "Processing {} taint finding(s) from {}",
@@ -223,7 +323,7 @@ pub fn run_from_taint(taint_json: &Path, output: Option<&Path>, json: bool) -> D
         eprintln!("No hooks could be resolved from taint findings");
         if output.is_some() || json {
             let label = Path::new("taint-findings");
-            write_hooks_output(label, &hooks, output, json)?;
+            write_hooks_output(label, &hooks, output, json, arch)?;
         }
         return Ok(());
     }
@@ -234,7 +334,7 @@ pub fn run_from_taint(taint_json: &Path, output: Option<&Path>, json: bool) -> D
         findings.len()
     );
     let label = Path::new("taint-findings");
-    write_hooks_output(label, &hooks, output, json)
+    write_hooks_output(label, &hooks, output, json, arch)
 }
 
 /// Generate hooks from SinkDiscoveryReport JSON (output of `fat sink-discovery --json`).
@@ -246,6 +346,11 @@ pub fn run_from_sinks(sinks_json: &Path, output: Option<&Path>, json: bool) -> D
     let content = fs::read_to_string(sinks_json)?;
     let report: SinkDiscoveryReport = serde_json::from_str(&content)?;
     let report_file = PathBuf::from(report.file.clone());
+    let arch = HookArch::from_rabin2_info(
+        &report.binary.arch,
+        report.binary.bits,
+        Some(&report.binary.endianness),
+    );
 
     let mut hooks: Vec<ResolvedHook> = Vec::new();
     for candidate in report.candidates {
@@ -276,7 +381,7 @@ pub fn run_from_sinks(sinks_json: &Path, output: Option<&Path>, json: bool) -> D
         eprintln!("No sink discovery candidates were eligible for hook generation");
     }
 
-    write_hooks_output(&report_file, &hooks, output, json)
+    write_hooks_output(&report_file, &hooks, output, json, arch)
 }
 
 /// Try to parse a hex address from a freeform location string.
@@ -467,10 +572,10 @@ fn resolve_functions_by_name(
 // Symbol resolution (catalog mode)
 // ---------------------------------------------------------------------------
 
-/// Run rabin2 once and return the parsed JSON.
+/// Run rabin2 once and return the parsed JSON (info, imports, symbols).
 fn run_rabin2(binary: &Path) -> DynResult<serde_json::Value> {
     let output = Command::new("rabin2")
-        .args(["-isj", binary.to_str().unwrap_or("")])
+        .args(["-Iisj", binary.to_str().unwrap_or("")])
         .output()?;
 
     if !output.status.success() {
@@ -479,6 +584,25 @@ fn run_rabin2(binary: &Path) -> DynResult<serde_json::Value> {
 
     let json_str = String::from_utf8_lossy(&output.stdout);
     Ok(serde_json::from_str(&json_str)?)
+}
+
+/// Detect the target architecture from a binary with `rabin2 -Ij`.
+/// Returns None when the binary is missing or rabin2 cannot inspect it.
+fn detect_binary_arch(binary: &Path) -> Option<HookArch> {
+    let output = Command::new("rabin2")
+        .args(["-Ij", binary.to_str()?])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    parsed
+        .get("info")
+        .and_then(|v| v.get("arch"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())?;
+    Some(HookArch::from_rabin2_json(&parsed))
 }
 
 /// Resolve hooks from pre-parsed rabin2 JSON against a sink lookup table.
@@ -566,15 +690,16 @@ fn resolve_symbols_from_parsed(
 // Output formatting
 // ---------------------------------------------------------------------------
 
-fn format_hooks_yaml(binary: &Path, hooks: &[ResolvedHook]) -> String {
+fn format_hooks_yaml(binary: &Path, hooks: &[ResolvedHook], arch: HookArch) -> String {
     let mut out = String::new();
     out.push_str("# FAT Hook Plugin — auto-generated from taint sink analysis\n");
     out.push_str(&format!("# Binary: {}\n", binary.display()));
     out.push_str(&format!("# Generated hooks: {}\n", hooks.len()));
     out.push_str("#\n");
-    out.push_str(
-        "# Usage: qemu-system-mipsel ... -plugin fat-hook.so,config=hooks.yaml,log=trace.jsonl\n\n",
-    );
+    out.push_str(&format!(
+        "# Usage: fat emulate <project> --instrument hooks.yaml  (target: {})\n\n",
+        arch.qemu_system_binary()
+    ));
     out.push_str("hooks:\n");
 
     for hook in hooks {
@@ -583,7 +708,7 @@ fn format_hooks_yaml(binary: &Path, hooks: &[ResolvedHook]) -> String {
             hook.address, hook.name
         ));
 
-        let string_args = sink_string_args(hook);
+        let string_args = sink_string_args(hook, arch);
         if !string_args.is_empty() {
             out.push_str(&format!("    string_args: [{}]\n", string_args.join(", ")));
         }
@@ -597,29 +722,19 @@ fn format_hooks_yaml(binary: &Path, hooks: &[ResolvedHook]) -> String {
     out
 }
 
-fn sink_string_args(hook: &ResolvedHook) -> Vec<&'static str> {
-    let reg = |idx: u8| -> &'static str {
-        match idx {
-            0 => "a0",
-            1 => "a1",
-            2 => "a2",
-            3 => "a3",
-            _ => "a0",
-        }
-    };
-
+fn sink_string_args(hook: &ResolvedHook, arch: HookArch) -> Vec<&'static str> {
     match hook.category.as_str() {
-        "command-exec" => vec![reg(hook.dangerous_arg)],
-        "config-read" | "config-write" => vec![reg(hook.dangerous_arg)],
-        "input-source" => vec![reg(hook.dangerous_arg)],
+        "command-exec" | "config-read" | "config-write" | "input-source" => {
+            vec![arch.arg_register(hook.dangerous_arg)]
+        }
         "string-overflow" => vec![],
-        // taint-chain functions not in catalog: trace a0 as best effort
-        "taint-chain" => vec!["a0"],
+        // taint-chain functions not in catalog: trace arg0 as best effort
+        "taint-chain" => vec![arch.arg_register(0)],
         _ => vec![],
     }
 }
 
-fn format_json(hooks: &[ResolvedHook]) -> String {
+fn format_json(hooks: &[ResolvedHook], arch: HookArch) -> String {
     let entries: Vec<serde_json::Value> = hooks
         .iter()
         .map(|h| {
@@ -629,7 +744,7 @@ fn format_json(hooks: &[ResolvedHook]) -> String {
                 "dangerous_arg": h.dangerous_arg,
                 "category": h.category,
                 "sym_type": h.sym_type,
-                "string_args": sink_string_args(h),
+                "string_args": sink_string_args(h, arch),
             });
             if !h.sink_evidence.is_empty() {
                 entry["sink_evidence"] = serde_json::to_value(&h.sink_evidence).unwrap();
@@ -655,11 +770,12 @@ fn write_hooks_output(
     hooks: &[ResolvedHook],
     output: Option<&Path>,
     json: bool,
+    arch: HookArch,
 ) -> DynResult<()> {
     let content = if json {
-        format_json(hooks)
+        format_json(hooks, arch)
     } else {
-        format_hooks_yaml(binary, hooks)
+        format_hooks_yaml(binary, hooks, arch)
     };
     if let Some(out_path) = output {
         fs::write(out_path, &content)?;
@@ -972,7 +1088,14 @@ mod tests {
     fn write_hooks_output_json_empty() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("hooks.json");
-        write_hooks_output(Path::new("/tmp/test"), &[], Some(&out), true).unwrap();
+        write_hooks_output(
+            Path::new("/tmp/test"),
+            &[],
+            Some(&out),
+            true,
+            HookArch::default(),
+        )
+        .unwrap();
         assert!(
             out.exists(),
             "output file must be created even with no hooks"
@@ -986,7 +1109,14 @@ mod tests {
     fn write_hooks_output_yaml_empty() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("hooks.yaml");
-        write_hooks_output(Path::new("/tmp/test"), &[], Some(&out), false).unwrap();
+        write_hooks_output(
+            Path::new("/tmp/test"),
+            &[],
+            Some(&out),
+            false,
+            HookArch::default(),
+        )
+        .unwrap();
         assert!(
             out.exists(),
             "output file must be created even with no hooks"
@@ -1009,9 +1139,112 @@ mod tests {
         }];
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("hooks.json");
-        write_hooks_output(Path::new("/tmp/test"), &hooks, Some(&out), true).unwrap();
+        write_hooks_output(
+            Path::new("/tmp/test"),
+            &hooks,
+            Some(&out),
+            true,
+            HookArch::default(),
+        )
+        .unwrap();
         let content: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(content["hooks"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hook_arch_maps_register_names_and_qemu_binaries() {
+        let arm32 = HookArch::from_rabin2_info("arm", 32, Some("little"));
+        assert_eq!(arm32, HookArch::Arm32);
+        assert_eq!(arm32.qemu_system_binary(), "qemu-system-arm");
+        assert_eq!(arm32.arg_register(0), "r0");
+        assert_eq!(arm32.arg_register(3), "r3");
+
+        let aarch64 = HookArch::from_rabin2_info("arm", 64, Some("little"));
+        assert_eq!(aarch64, HookArch::AArch64);
+        assert_eq!(aarch64.qemu_system_binary(), "qemu-system-aarch64");
+        assert_eq!(aarch64.arg_register(1), "x1");
+
+        let mips = HookArch::from_rabin2_info("mips", 32, Some("little"));
+        assert_eq!(mips, HookArch::default());
+        assert_eq!(mips.qemu_system_binary(), "qemu-system-mipsel");
+        assert_eq!(mips.arg_register(0), "a0");
+        assert_eq!(mips.arg_register(2), "a2");
+
+        let mips_big64 = HookArch::from_rabin2_info("mips", 64, Some("big"));
+        assert_eq!(mips_big64.qemu_system_binary(), "qemu-system-mips64");
+        assert_eq!(mips_big64.arg_register(1), "a1");
+    }
+
+    #[test]
+    fn format_hooks_yaml_uses_arch_registers_and_qemu_binary() {
+        let hooks = vec![ResolvedHook {
+            address: 0x000126c0,
+            name: "system".to_string(),
+            dangerous_arg: 0,
+            category: "command-exec".to_string(),
+            sym_type: "import".to_string(),
+            sink_family_key: None,
+            sink_evidence: Vec::new(),
+            sink_limitations: Vec::new(),
+        }];
+
+        let arm = format_hooks_yaml(Path::new("/tmp/flasher"), &hooks, HookArch::Arm32);
+        assert!(
+            arm.contains("# Usage: fat emulate <project> --instrument hooks.yaml"),
+            "{arm}"
+        );
+        assert!(arm.contains("(target: qemu-system-arm)"), "{arm}");
+        assert!(!arm.contains("config=hooks.yaml"), "{arm}");
+        assert!(arm.contains("string_args: [r0]"), "{arm}");
+
+        let a64 = format_hooks_yaml(Path::new("/tmp/flasher"), &hooks, HookArch::AArch64);
+        assert!(a64.contains("(target: qemu-system-aarch64)"), "{a64}");
+        assert!(a64.contains("string_args: [x0]"), "{a64}");
+
+        let mips = format_hooks_yaml(Path::new("/tmp/httpd"), &hooks, HookArch::default());
+        assert!(mips.contains("(target: qemu-system-mipsel)"), "{mips}");
+        assert!(mips.contains("string_args: [a0]"), "{mips}");
+    }
+
+    #[test]
+    fn run_from_sinks_uses_arm32_register_names_and_qemu_binary() {
+        let report = serde_json::json!({
+            "file": "./bin/flasher",
+            "binary": {
+                "format": "ELF",
+                "arch": "arm",
+                "bits": 32,
+                "endianness": "little",
+                "class": "ELF32"
+            },
+            "summary": {"candidates": 1},
+            "candidates": [
+                {
+                    "id": "sink-0",
+                    "family": "command-exec",
+                    "family_key": "command-exec",
+                    "address": "0x000126c0",
+                    "confidence": "probable",
+                    "score": 0.55
+                }
+            ]
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sinks_path = dir.path().join("sinks.json");
+        let out_path = dir.path().join("hooks.yaml");
+        fs::write(&sinks_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        run_from_sinks(&sinks_path, Some(&out_path), false).unwrap();
+
+        let content = fs::read_to_string(&out_path).unwrap();
+        assert!(
+            content.contains("# Usage: fat emulate <project> --instrument hooks.yaml"),
+            "{content}"
+        );
+        assert!(content.contains("(target: qemu-system-arm)"), "{content}");
+        assert!(!content.contains("config=hooks.yaml"), "{content}");
+        assert!(content.contains("string_args: [r0]"), "{content}");
+        assert!(!content.contains("qemu-system-mipsel"), "{content}");
     }
 }

@@ -182,3 +182,40 @@ fn simulation_usage_rejects_bad_traces_and_ambiguous_delivery() {
         assert!(error.contains(hint), "{error}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_pipe_exits_cleanly_without_broken_pipe_panic() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let projects_dir = tempdir().expect("projects dir");
+    let (reader, writer) = UnixStream::pair().expect("socketpair");
+    // Close the read end before spawning so stdout writes fail with EPIPE
+    // deterministically instead of racing a pipe buffer.
+    drop(reader);
+    let stdout_fd: OwnedFd = writer.into();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args([
+            "list",
+            "--projects-dir",
+            projects_dir.path().to_str().expect("projects dir path"),
+        ])
+        .stdout(Stdio::from(stdout_fd))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("fat list runs with closed stdout");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+        "unexpected broken-pipe panic on stderr: {stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "fat should exit cleanly when stdout closes early, got {:?}; stderr: {stderr}",
+        output.status
+    );
+}

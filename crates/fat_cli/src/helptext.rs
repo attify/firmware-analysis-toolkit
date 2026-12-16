@@ -1472,6 +1472,10 @@ pub fn apply(root: &mut Command) {
                     "full",
                     "Show the full uncapped report without compact row limits",
                 ),
+                (
+                    "no_rootfs",
+                    "Skip rootfs trust-map and key-reuse scans; analyze only the target binary",
+                ),
             ],
         );
     }
@@ -1494,6 +1498,10 @@ pub fn apply(root: &mut Command) {
                 (
                     "full",
                     "Show the full uncapped report without compact row limits",
+                ),
+                (
+                    "no_rootfs",
+                    "Skip rootfs trust-map and key-reuse scans; analyze only the target binary",
                 ),
             ],
         );
@@ -3074,7 +3082,7 @@ Tips:
 "#;
 
 const CRYPTO_AFTER: &str = r#"Syntax:
-  fat crypto --file <binary> [--json] [--full]
+  fat crypto --file <binary> [--json] [--full] [--no-rootfs]
 
 What it does:
   Profiles crypto-related functions, extracts likely key material, and flags
@@ -3087,16 +3095,18 @@ What it does:
 Examples:
   fat crypto --file ./usr/lib/libdecrypt.so
   fat crypto --file ./usr/lib/libdecrypt.so --json
+  fat crypto --file ./usr/local/bin/flasher --no-rootfs
 
 Tips:
   - Use this when you want both crypto role classification and embedded key extraction in one pass.
   - If the immediate question is just “what key material is embedded here?”, `fat crypto-extract` is the extraction-focused alias.
+  - Use `--no-rootfs` to skip rootfs trust-map and key-reuse scans and analyze only the target binary.
   - `--full` shows the full uncapped report without compact row limits.
   - AES hex validation proves that the literal decodes to 16, 24, or 32 bytes; it does not prove the key is used at runtime.
 "#;
 
 const CRYPTO_EXTRACT_AFTER: &str = r#"Syntax:
-  fat crypto-extract --file <binary> [--json] [--full] [--output-dir <dir>]
+  fat crypto-extract --file <binary> [--json] [--full] [--output-dir <dir>] [--no-rootfs]
 
 What it does:
   Extraction-focused alias for `fat crypto`. It surfaces embedded key material,
@@ -3132,10 +3142,12 @@ Examples:
   fat crypto-extract --file ./usr/lib/libdecrypter.so --full
   fat crypto-extract --file ./usr/lib/libdecrypter.so --output-dir ./keys
   fat crypto-extract --file ./usr/bin/btgatt-server --json
+  fat crypto-extract --file ./usr/local/bin/flasher --no-rootfs
 
 Tips:
   - Use this after `fat trust-map` when a helper library still deserves forensic key extraction.
   - Key presence alone does not prove that the binary governs updates; pair this with `fat trust-map`.
+  - Use `--no-rootfs` to skip rootfs trust-map and key-reuse scans and analyze only the target binary.
   - If the same key material also appears in the governing updater path, FAT reports that explicitly as stronger relevance than a helper-only copy.
   - Use offsets such as 0x30C30 from the report to pivot into disassembly, xrefs, or a debugger.
 "#;
