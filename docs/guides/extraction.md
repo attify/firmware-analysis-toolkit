@@ -84,6 +84,13 @@ plugins may use only some records, so this count does not measure their coverage
 | CramFS | Bounded native decoder |
 | JFFS2 | CRC-validated nodes, inode versions, dirent deletions, both byte orders |
 | JFFS2 fragments | Uncompressed, copy, zero-filled, and zlib |
+| UBI | Clean UBI v1 images with matching layout copies and contiguous mappings for dynamic volumes |
+| UBIFS | Clean UBIFS v4 images with simple keys and uncompressed or LZO1X data, read from the committed index without journal replay |
+| Hikvision DFR and FD | Complete packs and packs inside supported, size-declared LZMA streams embedded in DAV images |
+
+FAT queues UBI volumes, reconstructed UBIFS files and pack members for recursive inspection. A recovered filesystem can still have unresolved regions inside individual files. Check each record's `source` before interpreting its offset.
+
+Each embedded DAV stream has its own `dav` record with decoder `native-dav`. FAT checks the decompressed size and pack structure before publishing `pack.bin` for recursive extraction. Other regions keep their own outcomes. A recovered pack can coexist with `partial` recovery for the image. See [Edge AI models](edge-ai-android.md#edge-ai-models) for the distinction between a wrapper and a recognized model.
 
 Unsupported codecs, incomplete files, and exceeded limits remain explicit unresolved outcomes. SquashFS special device entries are counted and omitted; ownership, timestamps, and xattrs are not restored. TAR hard links and sparse entries are unsupported.
 
