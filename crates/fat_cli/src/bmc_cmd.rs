@@ -427,7 +427,7 @@ fn sarif_report(report: &BmcInspectionReport, file: &Path) -> DynResult<Value> {
 fn rule_description(id: &str) -> &str {
     match id {
         "BOOT-FIT-HASH-ONLY" => {
-            "FIT has image hashes without image or configuration signature nodes"
+            "FIT has image hashes without image or configuration signature nodes; bootloader enforcement is untested"
         }
         "BOOT-FIT-SIGNATURE-METADATA" => "FIT signature metadata located",
         "BOOT-ENV-CHECK-DISABLED" => "Stored environment contains a disabled verification variable",
