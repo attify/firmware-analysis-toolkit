@@ -711,7 +711,7 @@ pub fn apply(root: &mut Command) {
                 ("max", "Maximum matches reported per file"),
                 (
                     "all_files",
-                    "Scan all regular files instead of only ELF binaries",
+                    "Scan every regular file. Report text matches by line and printable binary strings by byte offset",
                 ),
                 ("min_len", "Minimum printable string length"),
                 (
@@ -2414,7 +2414,7 @@ Examples:
 
 Tips:
   Start with the default ELF scope to keep noise low, then widen with --all-files when the firmware surface points at text assets.
-  Valid Cortex-M images, or any explicit file selected with --path, are scanned as raw binaries with printable-string byte offsets.
+  Use --path to narrow the scan to one file or directory.
   Use --summary for a one-line-per-file Observation draft.
   Use --format anchor when collecting pasteable notebook evidence.
   Use --no-discover-rootfs when you want --rootfs to be treated as the exact scan boundary.
