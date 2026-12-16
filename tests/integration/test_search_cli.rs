@@ -1692,3 +1692,189 @@ fn a_vendor_directory_name_alone_does_not_make_a_tree_discoverable() {
         "a tree discoverable only by its vendor name must not be scanned: {report}"
     );
 }
+
+fn run_search_scripts(rootfs: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+    command.args([
+        "search",
+        "scripts",
+        "--rootfs",
+        rootfs.to_str().expect("rootfs path"),
+    ]);
+    command.args(args);
+    command.output().expect("fat search scripts runs")
+}
+
+fn write_script_fixture_file(rootfs: &Path, rel: &str, body: &str) {
+    let path = rootfs.join(rel);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path, body).expect("fixture written");
+}
+
+fn prepare_script_fixture(rootfs: &Path) {
+    write_script_fixture_file(rootfs, "etc/init.d/rcS", "#!/bin/sh\necho boot\n");
+    write_script_fixture_file(
+        rootfs,
+        "usr/bin/default.script",
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    write_script_fixture_file(rootfs, "etc/init.d/S01setup", "#!/bin/busybox ash\n");
+    write_script_fixture_file(rootfs, "bin/format_sd.sh", "echo no shebang\n");
+    write_script_fixture_file(rootfs, "usr/bin/dash-script", "#!/bin/dash");
+    write_script_fixture_file(rootfs, "usr/bin/python_tool", "#!/usr/bin/python3\n");
+    write_script_fixture_file(rootfs, "usr/bin/fishy", "#!/usr/bin/fish\n");
+    write_script_fixture_file(rootfs, "etc/version", "1.0.2 build 42\n");
+    write_script_fixture_file(rootfs, "usr/local/share/php", "#!/usr/local/share/php\n");
+}
+
+#[test]
+fn fat_search_scripts_finds_extension_and_shebang_files() {
+    let temp = tempdir().expect("tempdir");
+    prepare_script_fixture(temp.path());
+
+    let output = run_search_scripts(temp.path(), &["--summary"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines = stdout.lines().collect::<Vec<_>>();
+    for expected in [
+        "/bin/format_sd.sh  extension",
+        "/etc/init.d/S01setup  shebang  #!/bin/busybox ash",
+        "/etc/init.d/rcS  shebang  #!/bin/sh",
+        "/usr/bin/dash-script  shebang  #!/bin/dash",
+        "/usr/bin/default.script  shebang  #!/usr/bin/env bash",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing `{expected}` in:\n{stdout}"
+        );
+    }
+    for unexpected in ["python_tool", "fishy", "etc/version", "usr/local/share/php"] {
+        assert!(
+            !stdout.contains(unexpected),
+            "unexpected `{unexpected}` in:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn fat_search_scripts_json_reports_evidence_and_shebang() {
+    let temp = tempdir().expect("tempdir");
+    prepare_script_fixture(temp.path());
+
+    let output = run_search_scripts(temp.path(), &["--json"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(report["schema_version"], "script-search-report/v1");
+    assert_eq!(report["script_count"], 5);
+    let scripts = report["scripts"].as_array().expect("scripts");
+    let rc_s = scripts
+        .iter()
+        .find(|script| script["path"] == "/etc/init.d/rcS")
+        .expect("rcS entry");
+    assert_eq!(rc_s["evidence"], "shebang");
+    assert_eq!(rc_s["shebang"], "#!/bin/sh");
+    let extension = scripts
+        .iter()
+        .find(|script| script["path"] == "/bin/format_sd.sh")
+        .expect("format_sd.sh entry");
+    assert_eq!(extension["evidence"], "extension");
+    assert!(extension.get("shebang").is_none());
+    assert_eq!(report["files_skipped"], 0);
+    assert!(report["files_scanned"].as_u64().expect("scanned") >= 5);
+}
+
+#[test]
+fn fat_search_scripts_default_report_lists_scripts() {
+    let temp = tempdir().expect("tempdir");
+    prepare_script_fixture(temp.path());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .env("COLUMNS", "120")
+        .env("FAT_COLOR", "never")
+        .args([
+            "search",
+            "scripts",
+            "--rootfs",
+            temp.path().to_str().expect("rootfs path"),
+        ])
+        .output()
+        .expect("fat search scripts runs");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Shell scripts"), "{stdout}");
+    assert!(stdout.contains("5 script(s)"), "{stdout}");
+    assert!(stdout.contains("rcS"), "{stdout}");
+    assert!(stdout.contains("format_sd.sh"), "{stdout}");
+    assert!(stdout.contains("extension"), "{stdout}");
+    assert!(!stdout.contains("python_tool"), "{stdout}");
+}
+
+#[test]
+fn fat_search_scripts_respects_path_filter() {
+    let temp = tempdir().expect("tempdir");
+    prepare_script_fixture(temp.path());
+
+    let output = run_search_scripts(temp.path(), &["--path", "bin", "--summary"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("/bin/format_sd.sh"), "{stdout}");
+    assert!(!stdout.contains("rcS"), "{stdout}");
+}
+
+#[test]
+fn fat_search_scripts_reports_empty_tree() {
+    let temp = tempdir().expect("tempdir");
+    write_script_fixture_file(temp.path(), "etc/version", "1.0.2 build 42\n");
+
+    let output = run_search_scripts(temp.path(), &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("No shell scripts found."), "{stdout}");
+}
+
+#[test]
+fn fat_search_scripts_rejects_content_filters() {
+    let temp = tempdir().expect("tempdir");
+    prepare_script_fixture(temp.path());
+
+    let output = run_search_scripts(temp.path(), &["--include", "boot"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not accept --include"), "{stderr}");
+}
+
+#[test]
+fn fat_search_help_mentions_scripts_subject() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
+        .args(["search", "--help"])
+        .output()
+        .expect("fat search help runs");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SUBJECT"), "{stdout}");
+    assert!(stdout.contains("scripts"), "{stdout}");
+}

@@ -24,10 +24,13 @@ fat graph export --rootfs "$rootfs" --profile inventory --format json > inventor
 fat search --rootfs "$rootfs" --profile credentials -I --context 2
 fat search --rootfs "$rootfs" --profile urls --json
 fat search --rootfs "$rootfs" --all-files --profile sinks
+fat search scripts --rootfs "$rootfs" --summary
 fat xref-search --rootfs "$rootfs" --help
 ```
 
 By default `search` inspects ELF binaries under discovered filesystem candidates. Add `--all-files` for scripts and configuration, `-I` for case-insensitive matching, and `--context N` for nearby strings. Built-in profiles include `credentials`, `urls`, `crypto`, `sinks`, and `debug`. JSON uses `search-report/v2`.
+
+Use `fat search scripts` to list shell scripts by `.sh` extension or first-line shell shebang without composing `--all-files` with a shebang regex. It accepts `--summary` for one line per script and `--json` for `script-search-report/v1`.
 
 `xref-search` resolves pointer or code references to the strings you found, which is usually the fastest route from a credential or URL to the binary that uses it.
 

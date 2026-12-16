@@ -693,6 +693,10 @@ pub fn apply(root: &mut Command) {
         annotate_args(
             cmd,
             &[
+                (
+                    "subject",
+                    "Optional preset: scripts finds shell scripts by .sh extension or first-line shell shebang",
+                ),
                 ("rootfs", "Path to the extracted firmware rootfs directory"),
                 ("include", "Regex that matching strings must satisfy"),
                 (
@@ -2411,6 +2415,11 @@ Examples:
   fat search --rootfs . --path firmware.bin -i 'ethernetif\.c' --all-files --json
   fat search --rootfs ./rootfs -i 'ota' --progress human | c++filt
   fat search --rootfs ./rootfs -i 'ota' --all-files --json
+  fat search scripts --rootfs ./rootfs --summary
+  fat search scripts --rootfs ./rootfs --path etc --json
+
+Scripts:
+  `fat search scripts` finds shell scripts by .sh extension or a shell shebang on the first line (sh, bash, ash, dash, hush, ksh, mksh, zsh, including env and BusyBox/ToyBox wrappers). It scans all regular files without requiring --include or --all-files. Extensionless files without a shebang are not inferred from content. JSON output uses script-search-report/v1.
 
 Tips:
   Start with the default ELF scope to keep noise low, then widen with --all-files when the firmware surface points at text assets.
@@ -2421,6 +2430,7 @@ Tips:
   Use --progress human for realtime stderr scan updates while stdout remains pipe- and JSON-safe.
   Use --verbose when you need full scan metadata such as rootfs candidates, defaults, and skipped-file counts.
   Use --context-filter none if you need unfiltered string-table adjacency instead of boilerplate-filtered context.
+  Use `fat search scripts` to inventory shell scripts without composing --all-files with a shebang regex.
 "#;
 
 const EMULATE_AFTER: &str = r#"Syntax:

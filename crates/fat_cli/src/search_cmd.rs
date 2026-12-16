@@ -1,11 +1,14 @@
+use crate::report::Report;
 use crate::schema_versions;
 use crate::style::Palette;
+use clap::ValueEnum;
+use fat_taint::shell_scan::{script_evidence, shell_shebang_line, ScriptEvidence};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
@@ -30,6 +33,7 @@ const TEXT_DETECTION_SAMPLE_BYTES: usize = 8192;
 const TEXT_DETECTION_MIN_RATIO: f64 = 0.85;
 const TEXT_SNIPPET_LIMIT: usize = 160;
 const SEARCH_SECTION_DIVIDER: &str = "────────────────────────────────────────────────────────────";
+const SHEBANG_PREFIX_BYTES: usize = 256;
 const BUILTIN_PROFILES: &[(&str, &str)] = &[
     (
         "credentials",
@@ -77,6 +81,23 @@ pub struct SearchRequest<'a> {
     pub json: bool,
 }
 
+/// Optional preset selected as `fat search <subject>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SearchSubject {
+    /// Find shell scripts by `.sh` extension or first-line shell shebang.
+    Scripts,
+}
+
+pub struct ScriptSearchRequest<'a> {
+    pub rootfs: &'a Path,
+    pub path: Option<&'a Path>,
+    pub discover_rootfs: bool,
+    pub color: Option<&'a str>,
+    pub progress: &'a str,
+    pub summary: bool,
+    pub json: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchReport {
     pub schema_version: &'static str,
@@ -107,6 +128,28 @@ pub struct SearchScoring {
     pub literal_path: usize,
     pub accessor: usize,
     pub substring: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScriptSearchReport {
+    pub schema_version: &'static str,
+    pub rootfs_path: String,
+    pub rootfs_candidates: Vec<String>,
+    pub discover_rootfs: bool,
+    pub path_filter: Option<String>,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub script_count: usize,
+    pub scripts: Vec<ScriptMatch>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct ScriptMatch {
+    pub path: String,
+    pub evidence: ScriptEvidence,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shebang: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -370,6 +413,112 @@ pub fn run(request: SearchRequest<'_>) -> DynResult<()> {
         }
     }
     Ok(())
+}
+
+pub fn run_scripts(request: ScriptSearchRequest<'_>) -> DynResult<()> {
+    let report = search_scripts(&request)?;
+    if request.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if request.summary {
+        render_scripts_summary(&report);
+    } else {
+        let palette = Palette::stdout_with_color(request.color);
+        println!("{}", render_scripts_report(&report, palette));
+    }
+    Ok(())
+}
+
+pub fn search_scripts(request: &ScriptSearchRequest<'_>) -> DynResult<ScriptSearchReport> {
+    if !request.rootfs.is_dir() {
+        return Err(format!(
+            "rootfs path is not a directory: {}",
+            request.rootfs.display()
+        )
+        .into());
+    }
+
+    let canonical_rootfs = request.rootfs.canonicalize().map_err(|err| {
+        format!(
+            "failed to canonicalize rootfs {}: {err}",
+            request.rootfs.display()
+        )
+    })?;
+
+    let (search_roots, mut files_skipped, path_filter, rootfs_candidates) = collect_search_roots(
+        &canonical_rootfs,
+        request.path,
+        true,
+        request.discover_rootfs,
+    )?;
+    let total_files = search_roots.len();
+    let mut progress = SearchProgress::new(request.progress);
+    progress.candidates(total_files);
+    let mut files_scanned = 0usize;
+    let mut scripts = Vec::new();
+
+    for (index, candidate) in search_roots.into_iter().enumerate() {
+        let processed = index + 1;
+        let metadata = match fs::metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                files_skipped += 1;
+                progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
+                continue;
+            }
+        };
+        let classified = if candidate.extension().is_some_and(|ext| ext == "sh") {
+            Some((ScriptEvidence::Extension, None))
+        } else {
+            match read_prefix(&candidate) {
+                Ok(prefix) => script_evidence(&candidate, &prefix).map(|evidence| {
+                    let shebang = (evidence == ScriptEvidence::Shebang)
+                        .then(|| shell_shebang_line(&prefix))
+                        .flatten()
+                        .map(|line| String::from_utf8_lossy(line).into_owned());
+                    (evidence, shebang)
+                }),
+                Err(_) => {
+                    files_skipped += 1;
+                    progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
+                    continue;
+                }
+            }
+        };
+        files_scanned += 1;
+        if let Some((evidence, shebang)) = classified {
+            scripts.push(ScriptMatch {
+                path: rootfs_relative(&canonical_rootfs, &candidate),
+                evidence,
+                size_bytes: metadata.len(),
+                shebang,
+            });
+        }
+        progress.scanned(processed, files_scanned, scripts.len(), files_skipped);
+    }
+
+    scripts.sort_by(|left, right| left.path.cmp(&right.path));
+    let script_count = scripts.len();
+    progress.complete(total_files, files_scanned, script_count, files_skipped);
+
+    Ok(ScriptSearchReport {
+        schema_version: schema_versions::SCRIPT_SEARCH_REPORT_V1,
+        rootfs_path: request.rootfs.display().to_string(),
+        rootfs_candidates,
+        discover_rootfs: request.discover_rootfs,
+        path_filter,
+        files_scanned,
+        files_skipped,
+        script_count,
+        scripts,
+    })
+}
+
+fn read_prefix(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut prefix = Vec::with_capacity(SHEBANG_PREFIX_BYTES);
+    file.take(SHEBANG_PREFIX_BYTES as u64)
+        .read_to_end(&mut prefix)?;
+    Ok(prefix)
 }
 
 pub fn search(request: &SearchRequest<'_>) -> DynResult<SearchReport> {
@@ -1977,6 +2126,64 @@ fn render_anchor_report(report: &SearchReport) {
             }
             println!("label: {}", anchor_label(&file.path, hit.offset));
             println!("-->");
+        }
+    }
+}
+
+fn render_scripts_report(report: &ScriptSearchReport, palette: Palette) -> String {
+    let name = crate::terminal_text::file_label(&report.rootfs_path);
+    let mut view = Report::with_palette(&format!("Shell scripts · {name}"), palette);
+    let palette = view.palette();
+    view.kv("Root", &report.rootfs_path);
+    if !report.rootfs_candidates.is_empty() {
+        view.kv("Rootfs candidates", report.rootfs_candidates.join(", "));
+    }
+    if let Some(path_filter) = &report.path_filter {
+        view.kv("Path filter", path_filter);
+    }
+    view.kv(
+        "Scanned",
+        format!(
+            "{} file(s) · {} script(s) · {} skipped",
+            report.files_scanned, report.script_count, report.files_skipped
+        ),
+    );
+    if report.scripts.is_empty() {
+        view.empty("No shell scripts found.");
+        return view.finish();
+    }
+    view.section("Scripts");
+    let rows = report
+        .scripts
+        .iter()
+        .map(|script| {
+            let evidence = match script.evidence {
+                ScriptEvidence::Extension => palette.info(ScriptEvidence::Extension.as_str()),
+                ScriptEvidence::Shebang => match script.shebang.as_deref() {
+                    Some(shebang) => format!(
+                        "{} {}",
+                        palette.info(ScriptEvidence::Shebang.as_str()),
+                        palette.code(shebang)
+                    ),
+                    None => palette.info(ScriptEvidence::Shebang.as_str()),
+                },
+            };
+            vec![
+                palette.key(&script.path),
+                evidence,
+                palette.muted(format_size(script.size_bytes)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    view.table(&["Script", "Evidence", "Size"], &rows);
+    view.finish()
+}
+
+fn render_scripts_summary(report: &ScriptSearchReport) {
+    for script in &report.scripts {
+        match &script.shebang {
+            Some(shebang) => println!("{}  {}  {}", script.path, script.evidence.as_str(), shebang),
+            None => println!("{}  {}", script.path, script.evidence.as_str()),
         }
     }
 }

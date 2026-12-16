@@ -26,7 +26,7 @@ fat labels explain --rootfs ./rootfs --profile update-authority --path /sbin/upd
 
 ## String search
 
-`fat search` scans printable firmware strings. By default it inspects ELF binaries under discovered filesystem candidates. Use `--all-files` for scripts and configuration, `-I` for case-insensitive matching, `--context N` for nearby strings, and `--profile credentials|urls|crypto|sinks|debug` for common security searches. JSON output uses `search-report/v2`.
+`fat search` scans printable firmware strings. By default it inspects ELF binaries under discovered filesystem candidates. Use `--all-files` for scripts and configuration, `-I` for case-insensitive matching, `--context N` for nearby strings, and `--profile credentials|urls|crypto|sinks|debug` for common security searches. JSON output uses `search-report/v2`. Use `fat search scripts` to inventory shell scripts by `.sh` extension or first-line shell shebang; extensionless files without a shebang are not inferred from content, and JSON output uses `script-search-report/v1`.
 
 ## Crypto artifacts
 

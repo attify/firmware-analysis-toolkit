@@ -84,6 +84,8 @@ Report script failures with the script path and line, and do not treat r2ghidra'
 It uses only the embedded `shell-base` sources; target-specific sources remain a `--source-profile` overlay on `fat taint --lang shell`.
 Unknown `--family` names fail with the loaded profile's available family list instead of emitting an empty report.
 
+`fat_taint::shell_scan::script_evidence` / `is_shell_script` is the shared shell-script classifier: `.sh` extension or a first-line shell shebang. `fat search scripts`, `shell_scan`, and `shell_taint` must reuse it rather than adding another detector; extensionless files without a shebang are not inferred from content.
+
 ## ESP-IDF partition inspection
 
 `fat_analyze::esp_partition` discovers and validates plaintext ESP-IDF partition tables; `fat_core::esp_partition` owns the shared evidence.

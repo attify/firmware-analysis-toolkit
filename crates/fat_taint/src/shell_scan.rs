@@ -154,17 +154,98 @@ pub fn scan_rootfs(root: &Path, profiles: &[&SinkProfile]) -> Result<ShellScanRe
     })
 }
 
-/// A file is a scan candidate when its extension is `.sh` or its first line
-/// is a shell shebang (`#!` line naming a `*sh` interpreter).
-pub fn is_shell_script(path: &Path, bytes: &[u8]) -> bool {
-    if path.extension().is_some_and(|ext| ext == "sh") {
-        return true;
+/// Why a file is treated as a shell script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptEvidence {
+    /// The path ends in `.sh`.
+    Extension,
+    /// The first line is a shell shebang.
+    Shebang,
+}
+
+impl ScriptEvidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScriptEvidence::Extension => "extension",
+            ScriptEvidence::Shebang => "shebang",
+        }
     }
-    let Some(first_line_end) = bytes.iter().position(|&b| b == b'\n') else {
-        return false;
+}
+
+/// Classify a file as a shell script from its path and content prefix.
+///
+/// Extension evidence wins first. Otherwise the first line must be a shell
+/// shebang naming `sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`, or `zsh`,
+/// including `env` and BusyBox/ToyBox wrappers such as
+/// `#!/usr/bin/env bash` and `#!/bin/busybox sh`.
+pub fn script_evidence(path: &Path, bytes: &[u8]) -> Option<ScriptEvidence> {
+    if path.extension().is_some_and(|ext| ext == "sh") {
+        return Some(ScriptEvidence::Extension);
+    }
+    shell_shebang_line(bytes).map(|_| ScriptEvidence::Shebang)
+}
+
+/// Return the first line when it is a shell shebang.
+pub fn shell_shebang_line(bytes: &[u8]) -> Option<&[u8]> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let first_line_end = bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(bytes.len());
+    let mut end = first_line_end;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let first_line = &bytes[..end];
+    let body = first_line.strip_prefix(b"#!")?;
+    let mut tokens = body
+        .split(|byte: &u8| byte.is_ascii_whitespace())
+        .filter(|token| !token.is_empty());
+    let program = shell_basename(tokens.next()?);
+    let is_shell = if program == b"env" {
+        tokens
+            .find(|token| !token.starts_with(b"-") && !token.contains(&b'='))
+            .map(shell_basename)
+            .is_some_and(is_shell_interpreter)
+    } else if program == b"busybox" || program == b"toybox" {
+        tokens
+            .find(|token| !token.starts_with(b"-"))
+            .map(shell_basename)
+            .is_some_and(is_shell_interpreter)
+    } else {
+        is_shell_interpreter(program)
     };
-    let first = &bytes[..first_line_end];
-    first.starts_with(b"#!") && first.windows(2).any(|window| window == b"sh")
+    is_shell.then_some(first_line)
+}
+
+fn shell_basename(token: &[u8]) -> &[u8] {
+    let token = strip_matching_quotes(token);
+    token.rsplit(|byte| *byte == b'/').next().unwrap_or(token)
+}
+
+fn strip_matching_quotes(token: &[u8]) -> &[u8] {
+    let token = token
+        .strip_prefix(b"\"")
+        .or_else(|| token.strip_prefix(b"'"))
+        .unwrap_or(token);
+    token
+        .strip_suffix(b"\"")
+        .or_else(|| token.strip_suffix(b"'"))
+        .unwrap_or(token)
+}
+
+fn is_shell_interpreter(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"sh" | b"bash" | b"ash" | b"dash" | b"hush" | b"ksh" | b"mksh" | b"zsh"
+    )
+}
+
+/// A file is a scan candidate when its extension is `.sh` or its first line
+/// is a shell shebang.
+pub fn is_shell_script(path: &Path, bytes: &[u8]) -> bool {
+    script_evidence(path, bytes).is_some()
 }
 
 #[cfg(test)]
@@ -441,5 +522,66 @@ mod tests {
         assert_eq!(json["findings"][0]["severity"], "high");
         assert_eq!(json["findings"][0]["line"], 1);
         assert_eq!(json["summary"]["files_scanned"], 1);
+    }
+
+    #[test]
+    fn script_evidence_prefers_extension_and_accepts_shell_shebangs() {
+        let root = Path::new("/rootfs");
+        assert_eq!(
+            script_evidence(&root.join("bin/format_sd.sh"), b"#!/usr/bin/python\n"),
+            Some(ScriptEvidence::Extension)
+        );
+        assert_eq!(
+            script_evidence(&root.join("etc/rcS"), b"#!/bin/sh\n"),
+            Some(ScriptEvidence::Shebang)
+        );
+        assert_eq!(
+            script_evidence(
+                &root.join("etc/init.d/S01setup"),
+                b"#!/usr/bin/env bash -e\n"
+            ),
+            Some(ScriptEvidence::Shebang)
+        );
+        assert_eq!(
+            script_evidence(&root.join("etc/busybox-link"), b"#!/bin/busybox ash\n"),
+            Some(ScriptEvidence::Shebang)
+        );
+        assert_eq!(
+            script_evidence(&root.join("etc/ash-link"), b"#!/bin/ash"),
+            Some(ScriptEvidence::Shebang),
+            "a shebang-only file without a trailing newline is still a script"
+        );
+    }
+
+    #[test]
+    fn script_evidence_rejects_non_shell_shebangs() {
+        let root = Path::new("/rootfs");
+        assert_eq!(
+            script_evidence(&root.join("usr/bin/tool"), b"#!/usr/bin/python3\n"),
+            None
+        );
+        assert_eq!(
+            script_evidence(&root.join("usr/bin/fishy"), b"#!/usr/bin/fish\n"),
+            None
+        );
+        assert_eq!(
+            script_evidence(
+                &root.join("usr/local/share/php"),
+                b"#!/usr/local/share/php\n"
+            ),
+            None
+        );
+        assert_eq!(
+            script_evidence(&root.join("etc/version"), b"1.0.2 build 42\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_shebang_line_strips_bom_and_trailing_cr() {
+        assert_eq!(
+            shell_shebang_line(b"\xEF\xBB\xBF#!/bin/bash\r\nset -e\n"),
+            Some(&b"#!/bin/bash"[..])
+        );
     }
 }
