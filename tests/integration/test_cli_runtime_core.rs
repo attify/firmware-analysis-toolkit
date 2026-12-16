@@ -425,7 +425,13 @@ fn fat_emulate_writes_durable_session_run_and_recipe_records() {
     assert_eq!(readiness.session_id, session_id.as_str());
     assert_eq!(readiness.run_id, run_id.as_str());
     assert!(!readiness.requested_goals.is_empty());
-    assert!(!readiness.surfaces.is_empty());
+    // Launch failed before any listener could be established.
+    assert!(recipe.launch_parameters.iter().any(|p| p == "port=8080"));
+    assert!(run
+        .active_endpoints
+        .iter()
+        .any(|ep| ep.name == "port-8080" && ep.declared_only));
+    assert!(readiness.surfaces.is_empty());
 }
 
 #[test]
