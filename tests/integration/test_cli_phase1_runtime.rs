@@ -1,3 +1,7 @@
+#[path = "../support/port.rs"]
+mod port;
+use port::no_listener_port;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,6 +18,8 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     let path_dir = tempdir().expect("path dir");
     let firmware_path = firmware_dir.path().join("demo.bin");
     std::fs::write(&firmware_path, b"firmware-bytes").expect("firmware file");
+    let no_listener = no_listener_port();
+    let port = no_listener.port.to_string();
     make_executable(
         path_dir.path().join("fat-qemu-direct"),
         "#!/bin/sh\nprintf 'phase1-launch-ok\\n'\nexit 0\n",
@@ -64,7 +70,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
             "--backend",
             "qemu-direct",
             "--port",
-            "8080",
+            port.as_str(),
             "--session-id",
             "phase1-live-1",
         ])
@@ -142,7 +148,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     let forward = readiness
         .surfaces
         .iter()
-        .find(|surface| surface.name == "port-8080")
+        .find(|surface| surface.name == format!("port-{port}"))
         .expect("recorded forward");
     assert_eq!(
         forward.readiness,
@@ -168,7 +174,7 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(status_stdout.contains("endpoint shell: ssh://127.0.0.1:10022"));
     assert!(status_stdout.contains("endpoint debugger: tcp://127.0.0.1:10023"));
     assert!(status_stdout.contains("endpoint monitor: tcp://127.0.0.1:10024"));
-    assert!(status_stdout.contains("endpoint port-8080: 127.0.0.1:8080"));
+    assert!(status_stdout.contains(&format!("endpoint port-{port}: 127.0.0.1:{port}")));
 
     let info_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())
@@ -206,7 +212,9 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(debug_stdout.contains("surface shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(debug_stdout.contains("surface debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
     assert!(debug_stdout.contains("surface monitor [monitor] state=ready: tcp://127.0.0.1:10024"));
-    assert!(debug_stdout.contains("surface port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
+    assert!(debug_stdout.contains(&format!(
+        "surface port-{port} [forwarded-port] state=ready: 127.0.0.1:{port}"
+    )));
     assert!(debug_stdout.contains("capability: observe-supported"));
     assert!(debug_stdout.contains("capability: diagnostics-supported"));
 
@@ -251,8 +259,9 @@ fn fat_cli_runs_and_inspects_the_first_real_phase1_runtime_path() {
     assert!(observe_net_stdout.contains("network shell [shell] state=ready: ssh://127.0.0.1:10022"));
     assert!(observe_net_stdout
         .contains("network debugger [debugger] state=ready: tcp://127.0.0.1:10023"));
-    assert!(observe_net_stdout
-        .contains("network port-8080 [forwarded-port] state=ready: 127.0.0.1:8080"));
+    assert!(observe_net_stdout.contains(&format!(
+        "network port-{port} [forwarded-port] state=ready: 127.0.0.1:{port}"
+    )));
 
     let debug_shell_output = Command::new(env!("CARGO_BIN_EXE_fat"))
         .env("PATH", path_dir.path())

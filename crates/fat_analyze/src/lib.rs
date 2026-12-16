@@ -48,6 +48,7 @@ pub fn built_in_registry() -> AnalyzerRegistry {
     registry.register(WebSurfaceStaticAnalyzer);
     registry.register(ServiceRuntimeAnalyzer);
     registry.register(FailureClusteringAnalyzer);
+    registry.register(analyzers::edge_ai_common::InventoryAnalyzer);
     registry.register(MagikModelAnalyzer);
     registry.register(TFLiteModelAnalyzer);
     registry.register(OnnxModelAnalyzer);
@@ -60,3 +61,4 @@ pub fn built_in_engine() -> AnalysisEngine {
 }
 
 pub mod bmc_boot_assets;
+pub mod symbol_elf;

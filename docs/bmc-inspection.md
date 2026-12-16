@@ -18,7 +18,7 @@ JSON uses `bmc-inspection/v1`. Shared FIT evidence and parser diagnostics also a
 
 When a FIT is present, the text report starts with its offset, declared default configuration and referenced components. The image table lists stored hash algorithms and signature node counts. Use `--details` to compare other configurations and inspect stored digest values. The device can select a different configuration at boot. The report also shows any `/signature` key metadata in embedded device trees.
 
-- `BOOT-FIT-HASH-ONLY`: a completely interpreted FIT contains hashes for all image nodes and has no image or configuration signature nodes. This describes the FIT metadata; it does not describe an outer signed package or a controller's boot policy.
+- `BOOT-FIT-HASH-ONLY`: a completely interpreted FIT contains hashes for all image nodes and has no image or configuration signature nodes. This describes the FIT metadata; it does not describe an outer signed package or a controller's boot policy. A hash-only FIT is a hardening observation, not proof that the boot chain is unsigned: hashes stored in the same FIT protect against corruption, not tampering, and bootloader FIT-signature support, control-FDT key requirements, update-package signing, and hardware secure-boot provisioning are separate checks that FIT inspection does not establish.
 - `BOOT-FIT-SIGNATURE-METADATA`: signature nodes exist. Their presence does not establish cryptographic validity or enforcement.
 - Control-FDT `required` properties are displayed as stored key policy. The report does not prove that the running bootloader uses that device tree.
 

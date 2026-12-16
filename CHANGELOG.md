@@ -4,6 +4,27 @@
 
 ### Added
 
+- `fat edge-ai scan` accepts a file or saved project alongside directory scans.
+  It reads embedded TFLite graphs and three Novatek layouts, tracks companions
+  and partial recovery, and distinguishes opaque wrappers and hints from models.
+  `--json --schema v2` includes tensor data and locations. `fat edge-ai diff`
+  compares content, descriptors and I/O. Extraction and analysis refresh the
+  same project inventory, including app trees without a selected rootfs.
+- Native extraction recovers clean UBI v1 dynamic volumes and clean UBIFS v4
+  filesystems with simple keys and uncompressed or LZO1X data. It also recovers
+  complete Hikvision DFR and FD packs, including those embedded in DAV images
+  as LZMA streams with declared sizes. Unresolved regions remain visible.
+- Edge AI inventories distinguish same-tree model links, matches in another
+  tree, file-only matches and unresolved references. They show encrypted ZIP
+  member names and report Hikvision wrapper fields without decoding the contents.
+
+- `fat search scripts --rootfs` finds shell scripts by `.sh` extension or a
+  first-line shell shebang (`sh`, `bash`, `ash`, `dash`, `hush`, `ksh`, `mksh`,
+  `zsh`, including `env` and BusyBox/ToyBox wrappers). It scans the supplied
+  directory, including files alongside nested filesystems. Use `--path` to
+  narrow the scan, `--summary` for one line per script or `--json` for
+  `script-search-report/v1`.
+
 - `audit shell --rootfs` runs the built-in shell sink profile and the shell
   taint pass over the same tree, then joins every sink hit with the
   source-to-sink flows that end on its file, line, and family. Sink-only hits
@@ -48,12 +69,17 @@
   Network reports label recorded readiness in text and include each matched
   endpoint's `recorded_state` in JSON.
 - `inspect bmc` reports static AMI FMH partition names, offsets, sizes, and derived MTD mapping.
+- `inspect bmc` qualifies `BOOT-FIT-HASH-ONLY` as stored metadata with untested bootloader enforcement and documents that a hash-only FIT is not proof of an unsigned boot chain.
 - `inspect bmc` groups matching environment values and puts the FIT
   configuration and components together. `rehost profiles list` labels
   profile names, boot modes and machines.
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
 - `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
+- `fat crypto` and `fat crypto-extract` show live progress stages on interactive
+  runs and a structured terminal report; `--full` expands capped rows and is
+  now supported on `crypto-extract`.
+
 - `emulate` prints a compact failure reason for each launch attempt, including
   fallback and restart attempts, instead of a large generic run view.
 
@@ -62,6 +88,9 @@
 - `search --all-files` searches text files line by line and raw binary files as
   printable strings with byte offsets.
 
+- Shell audit, taint and script search recognize shebangs without a trailing
+  newline and distinguish `env` option arguments from the interpreter.
+  A `fish` shebang or a path containing `sh` alone no longer qualifies.
 - `fat taint` confirms Reaching Definitions flows on angr 10, reporting
   `confirmed-rd` instead of `co-occurrence-only`; primary-source findings return
   to High severity and command-execution flows can reach Critical.

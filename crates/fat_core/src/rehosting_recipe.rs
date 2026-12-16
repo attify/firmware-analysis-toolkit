@@ -13,7 +13,8 @@ pub struct HookSpec {
     /// Human-readable name (e.g. "system", "nvram_get").
     pub name: String,
     /// Which argument registers to dereference as null-terminated strings.
-    /// Uses MIPS register names: "a0", "a1", "a2", "a3".
+    /// Accepts MIPS ("a0"–"a3"), ARM32 ("r0"–"r3"), AArch64 ("x0"–"x3"),
+    /// or ABI-neutral ("arg0"–"arg3") register names.
     #[serde(default)]
     pub string_args: Vec<String>,
 }
@@ -44,7 +45,7 @@ impl InstrumentationConfig {
         for hook in &self.hooks {
             let mut entry = format!("hook=0x{:08x}:{}", hook.address, hook.name);
             // Build a bitmask from the explicit register list.
-            // bit 0 = a0, bit 1 = a1, bit 2 = a2, bit 3 = a3.
+            // bit 0 = arg0, bit 1 = arg1, bit 2 = arg2, bit 3 = arg3.
             let mask = Self::string_args_to_mask(&hook.string_args);
             if mask != 0 {
                 entry.push_str(&format!(":m{mask:x}"));
@@ -61,15 +62,21 @@ impl InstrumentationConfig {
     }
 
     /// Convert a list of register names to a 4-bit bitmask.
+    ///
+    /// Accepts MIPS (`a0`–`a3`), ARM32 (`r0`–`r3`), AArch64 (`x0`–`x3`),
+    /// and ABI-neutral (`arg0`–`arg3`) names. Unknown names are ignored.
     fn string_args_to_mask(args: &[String]) -> u8 {
         let mut mask: u8 = 0;
         for arg in args {
-            match arg.as_str() {
-                "a0" => mask |= 1 << 0,
-                "a1" => mask |= 1 << 1,
-                "a2" => mask |= 1 << 2,
-                "a3" => mask |= 1 << 3,
-                _ => {}
+            let bit = match arg.as_str() {
+                "a0" | "r0" | "x0" | "arg0" => Some(0),
+                "a1" | "r1" | "x1" | "arg1" => Some(1),
+                "a2" | "r2" | "x2" | "arg2" => Some(2),
+                "a3" | "r3" | "x3" | "arg3" => Some(3),
+                _ => None,
+            };
+            if let Some(bit) = bit {
+                mask |= 1 << bit;
             }
         }
         mask
@@ -482,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn string_args_to_mask_arm32_r_registers() {
+        let args: Vec<String> = vec!["r0", "r1", "r2", "r3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0xf);
+        let args = vec!["r1".to_string(), "r3".to_string()];
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0xa);
+    }
+
+    #[test]
+    fn string_args_to_mask_aarch64_x_registers() {
+        let args = vec!["x0".to_string(), "x2".to_string()];
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0x5);
+        let args = vec!["x3".to_string()];
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0x8);
+    }
+
+    #[test]
+    fn string_args_to_mask_abi_neutral_arg_registers() {
+        let args: Vec<String> = vec!["arg0", "arg1", "arg2", "arg3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0xf);
+        let args = vec!["arg1".to_string(), "arg2".to_string()];
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0x6);
+    }
+
+    #[test]
+    fn string_args_to_mask_mixed_arch_aliases() {
+        let args: Vec<String> = vec!["a0", "r1", "x2", "arg3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(InstrumentationConfig::string_args_to_mask(&args), 0xf);
+    }
+
+    #[test]
     fn plugin_arg_no_hooks() {
         let cfg = InstrumentationConfig {
             plugin_path: PathBuf::from("/path/to/fat-hook.so"),
@@ -528,6 +574,17 @@ mod tests {
         };
         let arg = cfg.plugin_arg("/tmp/t.jsonl");
         assert!(arg.contains(":m2"));
+    }
+
+    #[test]
+    fn plugin_arg_hook_arm_register_name() {
+        let cfg = InstrumentationConfig {
+            plugin_path: PathBuf::from("fat-hook.so"),
+            hooks: vec![hook("popen", 0x000126c0, &["r1", "r3"])],
+            json_output: true,
+        };
+        let arg = cfg.plugin_arg("/tmp/t.jsonl");
+        assert!(arg.contains("hook=0x000126c0:popen:ma"), "{arg}");
     }
 
     #[test]

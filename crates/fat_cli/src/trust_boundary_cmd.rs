@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
 
@@ -402,11 +403,95 @@ fn merge_roles(report: &TrustBoundaryReport) -> Vec<TrustBearingBinary> {
     merged.into_values().collect()
 }
 
-pub(crate) fn build_trust_map_json_report(report: &TrustBoundaryReport) -> TrustMapJsonReport {
-    let governing = report
-        .update_binaries
+/// Symbol substrings that identify firmware-update-specific behavior, as
+/// opposed to generic TLS/SSH primitives (`EVP_*`, `RSA_public_decrypt`) that
+/// also match update patterns.
+const UPDATE_SPECIFIC_SYMBOL_HINTS: &[&str] = &[
+    "rsaverify",
+    "fwup",
+    "firmware_update",
+    "flash_write",
+    "mtd_write",
+    "sysupgrade",
+    "verifyimage",
+    "verifyfirmwareimage",
+    "verifybiosimage",
+    "verifysignature",
+];
+
+/// Ranking key used to select the single governing updater among all
+/// firmware-update candidates, independent of filesystem walk order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct UpdateCandidateRank {
+    has_update_specific_symbol: bool,
+    is_executable: bool,
+    has_executed_entrypoint: bool,
+    update_specific_symbols: usize,
+    crypto_or_verify_symbols: usize,
+}
+
+fn is_shared_library_path(path: &str) -> bool {
+    let basename = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    basename.ends_with(".so") || basename.contains(".so.")
+}
+
+fn is_update_specific_symbol(symbol: &str) -> bool {
+    let symbol = symbol.to_ascii_lowercase();
+    UPDATE_SPECIFIC_SYMBOL_HINTS
         .iter()
-        .max_by(|a, b| score_role(a).total_cmp(&score_role(b)));
+        .any(|hint| symbol.contains(hint))
+}
+
+fn update_specific_symbol_count(role: &BinaryRole) -> usize {
+    let mut symbols = BTreeSet::new();
+    for evidence in &role.evidence {
+        if evidence.tier != "crypto-or-verify-symbol"
+            || (evidence.kind != "import" && evidence.kind != "export")
+        {
+            continue;
+        }
+        let symbol = evidence
+            .detail
+            .rsplit_once(": ")
+            .map(|(_, symbol)| symbol.trim())
+            .unwrap_or(evidence.detail.trim());
+        if is_update_specific_symbol(symbol) {
+            symbols.insert(symbol);
+        }
+    }
+    symbols.len()
+}
+
+fn rank_update_candidate(role: &BinaryRole) -> UpdateCandidateRank {
+    let tier_counts = count_tiers(role);
+    let update_specific_symbols = update_specific_symbol_count(role);
+    UpdateCandidateRank {
+        has_update_specific_symbol: update_specific_symbols > 0,
+        is_executable: !is_shared_library_path(&role.path),
+        has_executed_entrypoint: tier_counts.executed_entrypoint > 0,
+        update_specific_symbols,
+        crypto_or_verify_symbols: tier_counts.crypto_or_verify_symbol,
+    }
+}
+
+fn compare_update_candidates(left: &BinaryRole, right: &BinaryRole) -> Ordering {
+    rank_update_candidate(left)
+        .cmp(&rank_update_candidate(right))
+        .then_with(|| raw_score_role(left).total_cmp(&raw_score_role(right)))
+        .then_with(|| right.path.cmp(&left.path))
+}
+
+fn governing_update_candidate(update_binaries: &[BinaryRole]) -> Option<&BinaryRole> {
+    update_binaries
+        .iter()
+        .max_by(|left, right| compare_update_candidates(left, right))
+}
+
+pub(crate) fn build_trust_map_json_report(report: &TrustBoundaryReport) -> TrustMapJsonReport {
+    let governing = governing_update_candidate(&report.update_binaries);
     let governing_path = governing.map(|role| role.path.clone());
     let governing_libs = governing
         .map(|role| role.linked_libraries.clone())
@@ -647,7 +732,28 @@ pub(crate) fn candidate_classification(
     }
 }
 
+/// Linked-dependency evidence is capped before scoring so long vendor
+/// `DT_NEEDED` lists do not drown out execution and symbol evidence.
+const MAX_SCORED_LINKED_DEPENDENCIES: usize = 3;
+
 fn trust_score(
+    role: &BinaryRole,
+    on_governing_path: bool,
+    linked_from_governing_path: bool,
+    tier_counts: &TrustTierCounts,
+    candidate_classification: &str,
+) -> f64 {
+    raw_trust_score(
+        role,
+        on_governing_path,
+        linked_from_governing_path,
+        tier_counts,
+        candidate_classification,
+    )
+    .clamp(0.0, 0.99)
+}
+
+fn raw_trust_score(
     role: &BinaryRole,
     on_governing_path: bool,
     linked_from_governing_path: bool,
@@ -662,7 +768,10 @@ fn trust_score(
     };
 
     score += tier_counts.executed_entrypoint as f64 * 0.20;
-    score += tier_counts.linked_dependency as f64 * 0.12;
+    score += tier_counts
+        .linked_dependency
+        .min(MAX_SCORED_LINKED_DEPENDENCIES) as f64
+        * 0.12;
     score += tier_counts.crypto_or_verify_symbol as f64 * 0.10;
     score += tier_counts.string_hint as f64 * 0.03;
 
@@ -678,7 +787,7 @@ fn trust_score(
         score -= 0.08;
     }
 
-    score.clamp(0.0, 0.99)
+    score
 }
 
 fn path_confidence_for(candidate_classification: &str, tier_counts: &TrustTierCounts) -> String {
@@ -723,7 +832,8 @@ fn build_negative_evidence(
     if tier_counts.executed_entrypoint == 0 {
         negative_evidence.push("no executed-entrypoint evidence".into());
     }
-    if !linked_from_governing_path
+    if !on_governing_path
+        && !linked_from_governing_path
         && (tier_counts.linked_dependency > 0 || tier_counts.crypto_or_verify_symbol > 0)
     {
         negative_evidence.push("supporting evidence present, but no governing-path linkage".into());
@@ -750,11 +860,32 @@ pub(crate) fn linked_from_governing_path(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    governing_libs.iter().any(|lib| lib == basename)
+    governing_libs
+        .iter()
+        .any(|lib| soname_matches(lib, basename))
         || dependency_chains.iter().any(|chain| {
             chain.binary == governing_path
-                && chain.imports_from.iter().any(|imp| imp.library == basename)
+                && chain
+                    .imports_from
+                    .iter()
+                    .any(|imp| soname_matches(&imp.library, basename))
         })
+}
+
+/// Match a `DT_NEEDED` SONAME against a library basename while respecting
+/// dot-separated version suffixes (for example, `libflash.so.13` matches
+/// `libflash.so.13.37.0`, but `libflash.so` does not match `libflash_extra.so`).
+fn soname_matches(lib: &str, basename: &str) -> bool {
+    if lib.is_empty() || basename.is_empty() {
+        return lib == basename;
+    }
+    lib == basename
+        || basename
+            .strip_prefix(lib)
+            .is_some_and(|rest| rest.starts_with('.'))
+        || lib
+            .strip_prefix(basename)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 fn role_label(role: &BinaryRole) -> String {
@@ -772,10 +903,14 @@ fn role_label(role: &BinaryRole) -> String {
     }
 }
 
-fn score_role(role: &BinaryRole) -> f64 {
+fn raw_score_role(role: &BinaryRole) -> f64 {
     let tier_counts = count_tiers(role);
     let candidate_classification = candidate_classification(role, false, false, &tier_counts);
-    trust_score(role, false, false, &tier_counts, &candidate_classification)
+    raw_trust_score(role, false, false, &tier_counts, &candidate_classification)
+}
+
+fn score_role(role: &BinaryRole) -> f64 {
+    raw_score_role(role).clamp(0.0, 0.99)
 }
 
 /// Maximum number of symbol evidence lines to print per binary in text mode.
@@ -839,5 +974,336 @@ mod tests {
         let classification = candidate_classification(&role, false, false, &tier_counts);
 
         assert_eq!(classification, "helper-only");
+    }
+
+    #[test]
+    fn governing_updater_does_not_emit_no_governing_path_linkage_caveat() {
+        let flasher = firmware_update_role(
+            "/usr/local/bin/flasher",
+            vec![
+                update_symbol("VerifyImageSign"),
+                init_ref("/etc/init.d/flasher"),
+            ],
+        );
+
+        let summary = summarize_candidate(&flasher, true, false);
+
+        assert_eq!(summary.candidate_classification, "governing-updater");
+        assert!(!summary
+            .negative_evidence
+            .iter()
+            .any(|note| note.contains("no governing-path linkage")));
+
+        let supporting = firmware_update_role(
+            "/usr/local/lib/libflash.so.13",
+            vec![update_symbol("VerifyImageSign")],
+        );
+        let supporting_summary = summarize_candidate(&supporting, false, false);
+        assert!(supporting_summary
+            .negative_evidence
+            .iter()
+            .any(|note| note == "supporting evidence present, but no governing-path linkage"));
+    }
+
+    fn update_symbol(symbol: &str) -> Evidence {
+        evidence(
+            "crypto-or-verify-symbol",
+            "import",
+            &format!("Imports firmware-verification symbol: {symbol}"),
+        )
+    }
+
+    fn init_ref(script: &str) -> Evidence {
+        evidence(
+            "executed-entrypoint",
+            "init-script",
+            &format!("Referenced in {script}"),
+        )
+    }
+
+    fn linked_dependencies(count: usize) -> Vec<Evidence> {
+        (0..count)
+            .map(|index| {
+                evidence(
+                    "linked-dependency",
+                    "library-link",
+                    &format!("Links libvendor{index}.so.1"),
+                )
+            })
+            .collect()
+    }
+
+    fn firmware_update_role(path: &str, evidence: Vec<Evidence>) -> BinaryRole {
+        BinaryRole {
+            path: path.into(),
+            role: "firmware-update".into(),
+            evidence,
+            linked_libraries: Vec::new(),
+        }
+    }
+
+    fn trust_map_for(update_binaries: Vec<BinaryRole>) -> TrustMapJsonReport {
+        let report = TrustBoundaryReport {
+            rootfs_path: "/tmp/rootfs".into(),
+            binaries_scanned: update_binaries.len(),
+            update_binaries,
+            auth_binaries: Vec::new(),
+            crypto_binaries: Vec::new(),
+            dependency_chains: Vec::new(),
+        };
+        build_trust_map_json_report(&report)
+    }
+
+    fn governing_path(update_binaries: Vec<BinaryRole>) -> Option<String> {
+        trust_map_for(update_binaries)
+            .governing_update_path
+            .map(|candidate| candidate.path)
+    }
+
+    #[test]
+    fn governing_selection_is_walk_order_invariant() {
+        let saturated = |path: &str| {
+            let mut evidence = vec![update_symbol("VerifyImageSign")];
+            evidence.extend(linked_dependencies(47));
+            firmware_update_role(path, evidence)
+        };
+        let roles = vec![
+            saturated("/usr/lib/libalpha.so.1.0"),
+            saturated("/usr/lib/libbeta.so.2.0"),
+            saturated("/usr/lib/libgamma.so.3.0"),
+        ];
+        let reversed = roles.iter().rev().cloned().collect::<Vec<_>>();
+
+        let forward = trust_map_for(roles);
+        let backward = trust_map_for(reversed);
+
+        let forward_path = forward
+            .governing_update_path
+            .as_ref()
+            .map(|candidate| candidate.path.as_str());
+        let backward_path = backward
+            .governing_update_path
+            .as_ref()
+            .map(|candidate| candidate.path.as_str());
+        assert_eq!(forward_path, Some("/usr/lib/libalpha.so.1.0"));
+        assert_eq!(backward_path, forward_path);
+        assert_eq!(forward.classification, "governing-updater");
+    }
+
+    #[test]
+    fn update_specific_updater_beats_generic_ssh_daemons() {
+        let flasher = firmware_update_role(
+            "/usr/local/bin/flasher",
+            vec![
+                update_symbol("RSA_public_decrypt"),
+                update_symbol("VerifyImageSign"),
+                update_symbol("VerifySignatureWithDigest"),
+                init_ref("/etc/init.d/flasher"),
+            ],
+        );
+        let sshd = firmware_update_role(
+            "/sbin/sshd",
+            vec![
+                update_symbol("RSA_public_decrypt"),
+                init_ref("/etc/init.d/init-sp.sh"),
+                init_ref("/etc/init.d/ssh"),
+                init_ref("/etc/init.d/ssh-main"),
+            ],
+        );
+        let stunnel4 = firmware_update_role(
+            "/bin/stunnel4",
+            vec![
+                update_symbol("EVP_DecryptInit_ex"),
+                init_ref("/etc/init.d/forcekill"),
+                init_ref("/etc/init.d/init-sp.sh"),
+                init_ref("/etc/init.d/stunnel4"),
+            ],
+        );
+        let ntpd = firmware_update_role(
+            "/sbin/ntpd",
+            vec![
+                update_symbol("EVP_VerifyFinal"),
+                init_ref("/etc/init.d/forcekill"),
+                init_ref("/etc/init.d/ntp"),
+                init_ref("/etc/init.d/setntpdate"),
+            ],
+        );
+        let openssl = firmware_update_role(
+            "/bin/openssl",
+            vec![
+                update_symbol("EVP_DecryptInit_ex"),
+                init_ref("/etc/init.d/gen_openssl_trigger.sh"),
+            ],
+        );
+
+        assert_eq!(
+            governing_path(vec![
+                sshd.clone(),
+                stunnel4.clone(),
+                ntpd.clone(),
+                openssl.clone(),
+                flasher.clone(),
+            ]),
+            Some("/usr/local/bin/flasher".into())
+        );
+        assert_eq!(
+            governing_path(vec![flasher, openssl, ntpd, stunnel4, sshd]),
+            Some("/usr/local/bin/flasher".into())
+        );
+    }
+
+    #[test]
+    fn executable_updater_beats_shared_library_plugin() {
+        let flasher = firmware_update_role(
+            "/usr/local/bin/flasher",
+            vec![
+                update_symbol("VerifyImageSign"),
+                init_ref("/etc/init.d/flasher"),
+            ],
+        );
+        let libcompcpld = firmware_update_role("/usr/local/lib/libcompcpld.so.13.15.0", {
+            let mut evidence = vec![
+                update_symbol("VerifyImageSign"),
+                update_symbol("start_cpld_firmware_update"),
+            ];
+            evidence.extend(linked_dependencies(47));
+            evidence
+        });
+
+        assert_eq!(
+            governing_path(vec![libcompcpld.clone(), flasher.clone()]),
+            Some("/usr/local/bin/flasher".into())
+        );
+        assert_eq!(
+            governing_path(vec![flasher, libcompcpld]),
+            Some("/usr/local/bin/flasher".into())
+        );
+
+        let only_library = firmware_update_role(
+            "/usr/local/lib/libflash.so.13.37.0",
+            vec![update_symbol("VerifyFirmwareImage")],
+        );
+        assert_eq!(
+            governing_path(vec![only_library]),
+            Some("/usr/local/lib/libflash.so.13.37.0".into())
+        );
+    }
+
+    #[test]
+    fn executed_entrypoint_breaks_ties_between_update_executables() {
+        let launched = firmware_update_role(
+            "/usr/local/bin/flasher",
+            vec![
+                update_symbol("VerifyImageSign"),
+                init_ref("/etc/init.d/flasher"),
+            ],
+        );
+        let unlaunched = firmware_update_role(
+            "/usr/local/bin/spx_restservice",
+            vec![
+                update_symbol("VerifyImageSign"),
+                update_symbol("VerifyFirmwareImage"),
+                update_symbol("VerifySignatureWithDigest"),
+            ],
+        );
+
+        assert_eq!(
+            governing_path(vec![unlaunched.clone(), launched.clone()]),
+            Some("/usr/local/bin/flasher".into())
+        );
+        assert_eq!(
+            governing_path(vec![launched, unlaunched]),
+            Some("/usr/local/bin/flasher".into())
+        );
+    }
+
+    #[test]
+    fn linked_dependency_score_contribution_is_capped() {
+        let many = firmware_update_role("/usr/lib/libmany.so", linked_dependencies(47));
+        let capped = firmware_update_role("/usr/lib/libtriple.so", linked_dependencies(3));
+
+        assert!(score_role(&many) < 0.99);
+        assert!((score_role(&many) - score_role(&capped)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn linked_from_governing_path_matches_versioned_soname() {
+        use fat_taint::recon::trust_boundary::ImportFrom;
+
+        let versioned = "/usr/local/lib/libflash.so.13.37.0";
+        let governing = Some("/usr/local/bin/flasher");
+        let governing_libs = vec!["libflash.so.13".to_string()];
+        let chains = vec![DependencyChain {
+            binary: "/usr/local/bin/flasher".into(),
+            links: vec!["libflash.so.13".into()],
+            imports_from: vec![ImportFrom {
+                library: "libflash.so.13".into(),
+                symbols: vec!["VerifyImageSign".into()],
+            }],
+        }];
+
+        assert!(linked_from_governing_path(
+            versioned,
+            governing,
+            &governing_libs,
+            &[]
+        ));
+        assert!(linked_from_governing_path(
+            versioned,
+            governing,
+            &[],
+            &chains
+        ));
+        assert!(linked_from_governing_path(
+            "/usr/local/lib/libflash.so",
+            governing,
+            &governing_libs,
+            &[]
+        ));
+        assert!(linked_from_governing_path(
+            "/usr/lib/libsecurity.so",
+            governing,
+            &["libsecurity.so".to_string()],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn linked_from_governing_path_rejects_prefix_collisions() {
+        use fat_taint::recon::trust_boundary::ImportFrom;
+
+        let governing = Some("/usr/local/bin/flasher");
+        assert!(!linked_from_governing_path(
+            "/usr/local/lib/libflash_extra.so",
+            governing,
+            &["libflash.so".to_string()],
+            &[]
+        ));
+        assert!(!linked_from_governing_path(
+            "/usr/local/lib/libflash_extra.so.13",
+            governing,
+            &["libflash.so.13".to_string()],
+            &[]
+        ));
+        assert!(!linked_from_governing_path(
+            "/usr/local/lib/libflash.so.10",
+            governing,
+            &["libflash.so.1".to_string()],
+            &[]
+        ));
+        let chains = vec![DependencyChain {
+            binary: "/usr/local/bin/flasher".into(),
+            links: vec!["libflash.so.13".into()],
+            imports_from: vec![ImportFrom {
+                library: "libflash.so.13".into(),
+                symbols: vec!["VerifyImageSign".into()],
+            }],
+        }];
+        assert!(!linked_from_governing_path(
+            "/usr/local/lib/libflash_extra.so.13",
+            governing,
+            &[],
+            &chains
+        ));
     }
 }

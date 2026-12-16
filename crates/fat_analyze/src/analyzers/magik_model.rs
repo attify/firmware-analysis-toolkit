@@ -1,37 +1,16 @@
-use super::edge_ai_common::{
-    find_extracted_root, infer_extracted_root_from_observed_path, inference_filename_finding,
-};
-use super::model_metadata::metadata;
-use crate::engine::Analyzer;
-use crate::request::NormalizedAnalysisRequest;
-use fat_core::finding::{Finding, FindingSeverity, FindingSubject};
-use fat_plugin_api::{
-    AnalysisResult, AnalysisTrigger, AnalyzerClass, ArtifactInputRef, PluginDescriptor,
-    PluginTrustTier,
-};
-use std::fs;
+use super::edge_ai_common;
+use super::model_metadata::{metadata, ModelMetadata};
+use crate::edge_ai::{scan_edge_ai_root, EdgeAiFormat};
+use crate::{Analyzer, NormalizedAnalysisRequest};
+use fat_core::finding::Finding;
+use fat_plugin_api::{AnalysisResult, PluginDescriptor};
 use std::path::Path;
-
 // Known MAGIK magic numbers (little-endian u32 at offset 0)
 const MAGIK_MAGICS: &[(u32, &str)] = &[
     (0x08AC, "MAGIK persondet"),
     (0x1D4C, "MAGIK YOLOv5"),
     (0x0428, "MAGIK MNIST"),
 ];
-
-/// Shared-object names published by open-source inference runtimes.
-///
-/// A match here is a filename observation and nothing more. It does not
-/// identify the runtime, and it never establishes a model format: `format:
-/// magik` is claimed only where [`parse_magik_header`] actually parses a
-/// header. Device-vendor library names are deliberately absent — that a file
-/// called `libvendoredgeai.so` is that vendor's AI runtime is a claim about one
-/// product, and it belongs in an operator-supplied profile rather than in a
-/// generic analyzer.
-const AI_LIBRARY_NAME_PATTERNS: &[&str] = &["libtflite", "libonnxruntime", "libncnn"];
-
-#[derive(Debug, Default)]
-pub struct MagikModelAnalyzer;
 
 #[derive(Debug, Clone)]
 struct MagikHeader {
@@ -44,7 +23,7 @@ struct MagikHeader {
 }
 
 fn parse_magik_header(data: &[u8]) -> Option<MagikHeader> {
-    if data.len() < 36 {
+    if data.len() <= 36 {
         return None;
     }
 
@@ -65,16 +44,18 @@ fn parse_magik_header(data: &[u8]) -> Option<MagikHeader> {
     let channels = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
     let _unknown = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
     let num_layers = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
-    let _header_size = u32::from_le_bytes([data[32], data[33], data[34], data[35]]);
+    let header_size = u32::from_le_bytes([data[32], data[33], data[34], data[35]]);
 
-    // Sanity checks
+    if !(36..data.len()).contains(&(header_size as usize)) {
+        return None;
+    }
     if width == 0 || width > 4096 {
         return None;
     }
     if height == 0 || height > 4096 {
         return None;
     }
-    if channels > 4 {
+    if !(1..=4).contains(&channels) {
         return None;
     }
     if num_layers == 0 || num_layers > 1000 {
@@ -91,175 +72,44 @@ fn parse_magik_header(data: &[u8]) -> Option<MagikHeader> {
     })
 }
 
+pub(crate) fn inspect(data: &[u8]) -> Option<ModelMetadata> {
+    let header = parse_magik_header(data)?;
+    Some(metadata([
+        ("format", "magik".to_string()),
+        ("artifact_kind", "model".to_string()),
+        ("variant", header.variant),
+        (
+            "input_shape",
+            format!("{}x{}x{}", header.width, header.height, header.channels),
+        ),
+        ("width", header.width.to_string()),
+        ("height", header.height.to_string()),
+        ("channels", header.channels.to_string()),
+        ("layer_count", header.num_layers.to_string()),
+        ("file_size_bytes", header.file_size.to_string()),
+    ]))
+}
+
+#[derive(Debug, Default)]
+pub struct MagikModelAnalyzer;
+
 pub fn scan_rootfs(root: &Path) -> Vec<Finding> {
-    scan_directory(root, root)
+    scan_edge_ai_root(root, &[EdgeAiFormat::Magik])
+        .map(|r| r.findings)
+        .unwrap_or_default()
 }
-
-pub(crate) fn scan_directory(root: &Path, base_root: &Path) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let mut model_count: usize = 0;
-    let mut lib_count: usize = 0;
-
-    scan_dir_recurse(
-        root,
-        base_root,
-        &mut findings,
-        &mut model_count,
-        &mut lib_count,
-    );
-
-    findings
-}
-
-fn scan_dir_recurse(
-    dir: &Path,
-    base_root: &Path,
-    findings: &mut Vec<Finding>,
-    model_count: &mut usize,
-    lib_count: &mut usize,
-) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_dir_recurse(&path, base_root, findings, model_count, lib_count);
-            continue;
-        }
-
-        // A name match is an observation, not a runtime or model identity.
-        for pattern in AI_LIBRARY_NAME_PATTERNS {
-            if let Some(finding) = inference_filename_finding(
-                &path,
-                base_root,
-                pattern,
-                format!("ai-library-{}", *lib_count + 1),
-                "magik-model",
-            ) {
-                *lib_count += 1;
-                findings.push(finding);
-            }
-        }
-
-        // Check file extension
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !ext.is_empty() && ext != "bin" && ext != "so" {
-            continue;
-        }
-
-        // Skip very small files
-        let Ok(path_metadata) = path.metadata() else {
-            continue;
-        };
-        if path_metadata.len() < 36 {
-            continue;
-        }
-
-        // Read and check for MAGIK magic
-        let Ok(data) = fs::read(&path) else {
-            continue;
-        };
-        if let Some(header) = parse_magik_header(&data) {
-            *model_count += 1;
-            let rel = path
-                .strip_prefix(base_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
-
-            let description = format!(
-                "MAGIK model: {} ({}x{}x{}, {} layers, {:.0}KB) — extractable for white-box adversarial attacks",
-                header.variant,
-                header.width,
-                header.height,
-                header.channels,
-                header.num_layers,
-                header.file_size as f64 / 1024.0
-            );
-
-            findings.push(
-                Finding::new(
-                    format!("magik-model-{model_count}"),
-                    description,
-                    FindingSeverity::High,
-                    FindingSubject::File { rel_path: rel },
-                )
-                .with_metadata(metadata([
-                    ("format", "magik".to_string()),
-                    ("artifact_kind", "model".to_string()),
-                    ("variant", header.variant),
-                    (
-                        "input_shape",
-                        format!("{}x{}x{}", header.width, header.height, header.channels),
-                    ),
-                    ("width", header.width.to_string()),
-                    ("height", header.height.to_string()),
-                    ("channels", header.channels.to_string()),
-                    ("layer_count", header.num_layers.to_string()),
-                    ("file_size_bytes", header.file_size.to_string()),
-                ]))
-                .with_plugin_id("magik-model"),
-            );
-        }
-    }
-}
-
 impl Analyzer for MagikModelAnalyzer {
     fn descriptor(&self) -> PluginDescriptor {
-        PluginDescriptor::new(
-            "magik-model",
-            "MAGIK Model Extractor",
-            AnalyzerClass::Static,
-            PluginTrustTier::FirstParty,
-        )
-        .with_supported_triggers(vec![
-            AnalysisTrigger::ExtractionCompleted,
-            AnalysisTrigger::AnalysisRequested,
-        ])
-        .with_supported_artifacts(vec![ArtifactInputRef::optional(
-            fat_core::artifacts::ArtifactKind::Analysis,
-        )])
+        edge_ai_common::descriptor("magik-model", "Magik model scanner")
     }
-
     fn analyze(&self, request: &NormalizedAnalysisRequest) -> AnalysisResult {
-        let root = match request.snapshot.as_ref().and_then(find_extracted_root) {
-            Some(path) => path,
-            None => {
-                let candidate = request
-                    .artifact_documents
-                    .iter()
-                    .filter_map(|doc| doc.rel_path.as_ref())
-                    .find_map(|p| infer_extracted_root_from_observed_path(Path::new(p)));
-
-                match candidate {
-                    Some(p) => p,
-                    None => return AnalysisResult::default(),
-                }
-            }
-        };
-
-        let base_root = root.parent().unwrap_or(&root).to_path_buf();
-        let findings = scan_directory(&root, &base_root);
-
-        if findings.is_empty() {
-            return AnalysisResult::default();
-        }
-
-        AnalysisResult {
-            findings,
-            diagnostics: vec![],
-            produced_artifacts: vec![],
-            produced_artifact_ids: vec![],
-        }
+        edge_ai_common::project(request, "magik-model")
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn elf(extra: &[u8]) -> Vec<u8> {
         let mut bytes = b"\x7fELF".to_vec();
@@ -272,7 +122,7 @@ mod tests {
         for (name, bytes) in files {
             fs::write(dir.path().join(name), bytes).expect("write fixture");
         }
-        scan_directory(dir.path(), dir.path())
+        scan_rootfs(dir.path())
     }
 
     fn library_findings(findings: &[Finding]) -> Vec<&Finding> {

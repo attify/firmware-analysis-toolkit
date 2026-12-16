@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::output::OutputTree;
 
-pub(crate) fn is_tar(bytes: &[u8]) -> bool {
+pub fn is_tar(bytes: &[u8]) -> bool {
     let Some(block) = bytes.get(..512) else {
         return false;
     };
@@ -100,4 +100,23 @@ pub(crate) fn unpack_zip(bytes: &[u8], output: &mut OutputTree) -> io::Result<Ve
         }
     }
     Ok(children)
+}
+
+/// Inspect the directory without decompressing or opening encrypted members.
+pub fn encrypted_zip_members(bytes: &[u8]) -> io::Result<Vec<String>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() > 65536 {
+        return Err(io::Error::other("ZIP member budget exceeded"));
+    }
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        let file = archive.by_index_raw(i)?;
+        if file.encrypted() {
+            if names.len() >= 1024 {
+                return Err(io::Error::other("encrypted ZIP member budget exceeded"));
+            }
+            names.push(file.name()?.chars().take(512).collect());
+        }
+    }
+    Ok(names)
 }

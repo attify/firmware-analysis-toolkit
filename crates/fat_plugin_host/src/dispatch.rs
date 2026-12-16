@@ -24,6 +24,17 @@ pub fn dispatch_target_analysis(
     trigger: AnalysisTrigger,
     snapshot: Option<AnalysisSnapshot>,
 ) -> DynResult<AnalysisResult> {
+    dispatch_target_analysis_with_inventory(project_dir, target_id, trigger, snapshot, None)
+}
+
+/// The caller supplies the same inventory it saves alongside the project summary.
+pub fn dispatch_target_analysis_with_inventory(
+    project_dir: &Path,
+    target_id: &str,
+    trigger: AnalysisTrigger,
+    snapshot: Option<AnalysisSnapshot>,
+    inventory: Option<&fat_analyze::edge_ai::Inventory>,
+) -> DynResult<AnalysisResult> {
     let store = RuntimeStore::open(project_dir)?;
     let project = load_project(project_dir)?;
     let target_artifacts = store.read_target_artifacts(target_id)?;
@@ -35,8 +46,19 @@ pub fn dispatch_target_analysis(
         request = request.with_snapshot(snapshot);
     }
 
+    if let Some(inv) = inventory {
+        request.edge_ai_findings = inv.findings();
+    }
     let mut result = fat_analyze::built_in_engine().analyze_request(&request);
     persist_target_findings(&store, target_id, &result.findings)?;
+    if let Some(inv) = inventory {
+        reconcile_inventory(
+            &store,
+            target_id,
+            &request.edge_ai_findings,
+            inv.coverage.incomplete,
+        )?;
+    }
     persist_target_diagnostics(&store, &project, target_id, &result.diagnostics)?;
     result.produced_artifact_ids = persist_produced_artifacts(
         &store,
@@ -178,6 +200,95 @@ fn build_document(
         content_type,
         text_content,
     ))
+}
+
+// Plugins that can produce inventory findings: "<plugin>-<24 lowercase hex>".
+const EDGE_AI_PLUGINS: &[&str] = &[
+    "edge-ai",
+    "tflite-model",
+    "magik-model",
+    "onnx-model",
+    "dlc-model",
+    "nvtm-model",
+    "ai3-model",
+    "novatek-model",
+    "hikvision-model",
+];
+
+// Pre-inventory built-in IDs and the plugin attributed to each one, as emitted
+// by the analyzers at d59fa56. Counters start at one and have no padding.
+const LEGACY_EDGE_AI_IDS: &[(&str, &str)] = &[
+    ("tflite-model", "tflite-model"),
+    ("tflite-binary", "tflite-model"),
+    ("tflite-embedded", "tflite-model"),
+    ("ai-library-tflite", "tflite-model"),
+    ("magik-model", "magik-model"),
+    ("ai-library", "magik-model"),
+    ("dlc-model", "dlc-model"),
+    ("ai-library-dlc", "dlc-model"),
+    ("onnx-model", "onnx-model"),
+    ("ai-library-onnx", "onnx-model"),
+];
+
+fn numeric_suffix(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| {
+            matches!(suffix.as_bytes().first(), Some(b'1'..=b'9'))
+                && suffix.parse::<usize>().is_ok()
+        })
+}
+
+fn is_owned_edge_ai_id(id: &str, plugin: &str) -> bool {
+    let current_key = EDGE_AI_PLUGINS.contains(&plugin)
+        && id
+            .strip_prefix(plugin)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|key| {
+                key.len() == 24
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+    current_key
+        || LEGACY_EDGE_AI_IDS
+            .iter()
+            .any(|&(prefix, owner)| plugin == owner && numeric_suffix(id, prefix))
+}
+
+// Limit cleanup to our own generated IDs. A partial pass cannot demonstrate
+// removal, so preserve the previous observation and mark it as historical.
+fn reconcile_inventory(
+    store: &RuntimeStore,
+    target: &str,
+    current: &[Finding],
+    partial: bool,
+) -> DynResult<()> {
+    let ids = current
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for old in store.read_target_findings(target)? {
+        let Some(plugin) = old.plugin_id.as_deref() else {
+            continue;
+        };
+        if ids.contains(old.id.as_str()) || !is_owned_edge_ai_id(&old.id, plugin) {
+            continue;
+        }
+        let path = store.target_finding_path(target, &old.id);
+        if partial {
+            let history = store
+                .target_path(target)
+                .parent()
+                .unwrap()
+                .join("previous-edge-ai");
+            fs::create_dir_all(&history)?;
+            fs::rename(&path, history.join(format!("{}.json", old.id)))?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_target_findings(
@@ -358,4 +469,137 @@ fn load_project(project_dir: &Path) -> DynResult<Project> {
 fn sort_diagnostics(mut diagnostics: Vec<DiagnosticRecord>) -> Vec<DiagnosticRecord> {
     diagnostics.sort_by(|left, right| left.diagnostic_id.cmp(&right.diagnostic_id));
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fat_core::finding::{FindingSeverity, FindingSubject};
+
+    const TARGET: &str = "target-1";
+    const KEY: &str = "0123456789abcdef01234567";
+
+    fn finding(id: &str, plugin: &str) -> Finding {
+        Finding::new(
+            id,
+            "edge AI observation",
+            FindingSeverity::Info,
+            FindingSubject::File {
+                rel_path: "firmware.bin".into(),
+            },
+        )
+        .with_plugin_id(plugin)
+    }
+
+    fn seed(store: &RuntimeStore, entries: &[(&str, &str)]) {
+        for &(id, plugin) in entries {
+            store
+                .write_target_finding(TARGET, &finding(id, plugin))
+                .unwrap();
+        }
+    }
+
+    fn ids(store: &RuntimeStore) -> Vec<String> {
+        let mut ids = store
+            .read_target_findings(TARGET)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    fn history(store: &RuntimeStore) -> std::path::PathBuf {
+        store
+            .target_path(TARGET)
+            .parent()
+            .unwrap()
+            .join("previous-edge-ai")
+    }
+
+    #[test]
+    fn complete_scan_retires_owned_legacy_and_inventory_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(tmp.path()).unwrap();
+        seed(
+            &store,
+            &[
+                ("tflite-model-3", "tflite-model"),
+                ("tflite-binary-1", "tflite-model"),
+                ("tflite-embedded-2", "tflite-model"),
+                ("ai-library-tflite-1", "tflite-model"),
+                ("magik-model-4", "magik-model"),
+                ("ai-library-2", "magik-model"),
+                ("dlc-model-1", "dlc-model"),
+                ("ai-library-dlc-1", "dlc-model"),
+                ("onnx-model-1", "onnx-model"),
+                ("ai-library-onnx-1", "onnx-model"),
+                ("edge-ai-deadbeefdeadbeefdeadbeef", "edge-ai"),
+                (&format!("nvtm-model-{KEY}"), "nvtm-model"),
+            ],
+        );
+        let current = finding("dlc-model-aaaaaaaaaaaaaaaaaaaaaaaa", "dlc-model");
+        store.write_target_finding(TARGET, &current).unwrap();
+
+        reconcile_inventory(&store, TARGET, std::slice::from_ref(&current), false).unwrap();
+
+        assert_eq!(ids(&store), vec![current.id]);
+        assert!(!history(&store).exists());
+    }
+
+    #[test]
+    fn partial_scan_moves_owned_ids_to_previous_edge_ai() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(tmp.path()).unwrap();
+        let stale = [
+            ("tflite-binary-2", "tflite-model"),
+            ("ai-library-1", "magik-model"),
+            (&format!("tflite-model-{KEY}"), "tflite-model"),
+        ];
+        seed(&store, &stale);
+        seed(&store, &[("other-static-1", "other-plugin")]);
+
+        reconcile_inventory(&store, TARGET, &[], true).unwrap();
+
+        assert_eq!(ids(&store), vec!["other-static-1".to_string()]);
+        let moved = history(&store);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), stale.len());
+        for (id, _) in stale {
+            assert!(moved.join(format!("{id}.json")).is_file(), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn similar_prefixes_and_noncanonical_keys_are_retained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(tmp.path()).unwrap();
+        let retained = [
+            ("tflite-binary-extra-1", "tflite-model"),
+            ("ai-library-other-1", "magik-model"),
+            ("tflite-model-deadbeef", "tflite-model"),
+            ("tflite-model-0123456789ABCDEF01234567", "tflite-model"),
+            ("edge-ai-0123456789abcdef0123456", "edge-ai"),
+            ("edge-ai-0123456789abcdef012345678", "edge-ai"),
+            ("tflite-model-1e3", "tflite-model"),
+            ("tflite-model-0002", "tflite-model"),
+            ("ai-library-0", "magik-model"),
+            ("tflite-binary-18446744073709551616", "tflite-model"),
+            ("tflite-binary-1", "other-plugin"),
+            ("ai-library-1", "tflite-model"),
+            ("nvtm-model-7", "nvtm-model"),
+            ("tflite-model-", "tflite-model"),
+        ];
+        seed(&store, &retained);
+        let mut expected = retained
+            .iter()
+            .map(|(id, _)| (*id).to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+
+        reconcile_inventory(&store, TARGET, &[], false).unwrap();
+
+        assert_eq!(ids(&store), expected);
+        assert!(!history(&store).exists());
+    }
 }

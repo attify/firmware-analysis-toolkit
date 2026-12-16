@@ -19,7 +19,7 @@ Some of the features include classifying unknown firmware, extracts filesystems,
 - **Extracted Linux filesystems:** inventory, startup intent, trust-bearing binaries, crypto material, and string evidence
 - **ELF binaries:** imports, exports, handler tables, stripped-code sinks, decompilation, and source-to-sink taint
 - **Bare-metal and MCU images:** vector tables, memory maps, peripheral hints, flash-write authority, and boot handoff evidence
-- **Edge AI artifacts:** MAGIK/JZDL, TFLite, ONNX, and Qualcomm DLC files plus visible inference runtimes
+- **Edge AI artifacts:** [inventory and compare](docs/guides/edge-ai-android.md) MAGIK, TFLite, ONNX and Novatek models, Hikvision packs, DLC candidates and library hints
 - **Android applications:** APK inventory, discovery leads, locality, capability chains, and handoff boundaries
 - **Source repositories:** invariant queries, patch guidance, and nearby variant searches
 

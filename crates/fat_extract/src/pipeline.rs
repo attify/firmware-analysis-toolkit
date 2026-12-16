@@ -94,23 +94,31 @@ impl From<PathBuf> for ChildInput {
 
 #[derive(Clone, Copy)]
 enum Format {
+    Hikvision,
     Zip,
     Tar,
     Gzip,
     Squashfs,
     Cramfs,
     Jffs2,
+    Ubi,
+    Ubifs,
+    Dav,
 }
 
 impl Format {
     fn label(self) -> &'static str {
         match self {
+            Self::Hikvision => "hikvision-pack",
             Self::Zip => "zip",
             Self::Tar => "tar",
             Self::Gzip => "gzip",
             Self::Squashfs => "squashfs",
             Self::Cramfs => "cramfs",
             Self::Jffs2 => "jffs2",
+            Self::Ubi => "ubi",
+            Self::Ubifs => "ubifs",
+            Self::Dav => "dav",
         }
     }
 }
@@ -196,19 +204,26 @@ pub fn extract(
                 continue;
             }
         };
-        let whole = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        let mut whole = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
             Some(Format::Zip)
+        } else if bytes.starts_with(crate::hikvision::MAGIC) {
+            Some(Format::Hikvision)
+        } else if bytes.starts_with(b"UBI#") {
+            Some(Format::Ubi)
+        } else if bytes.starts_with(&[0x31, 0x18, 0x10, 0x06]) {
+            Some(Format::Ubifs)
         } else if archive::is_tar(&bytes) {
             Some(Format::Tar)
         } else {
             None
         };
         let mut cursor = 0;
+        let mut dav = crate::dav::Probes::default();
         loop {
             let next = if let Some(format) = whole {
                 (cursor == 0).then_some((0, format))
             } else {
-                next_region(&scanner, &bytes, cursor)
+                next_region(&scanner, &bytes, cursor, &mut dav)
             };
             let Some((offset, format)) = next else {
                 break;
@@ -270,6 +285,11 @@ pub fn extract(
                     record.status = ArtifactStatus::Recovered;
                     record.output = Some(path.clone());
                     cursor = offset.saturating_add(record.size as usize).max(cursor);
+                    // Only a validated UBIFS extent lets us scan a trailing region
+                    // without treating fragments inside the filesystem as streams.
+                    if matches!(format, Format::Ubifs) && cursor < bytes.len() {
+                        whole = None;
+                    }
                     let mut children = children;
                     children.sort_by(|a, b| a.path.cmp(&b.path));
                     queue.extend(children.into_iter().map(|child| WorkItem {
@@ -286,11 +306,13 @@ pub fn extract(
             }
             report.artifacts.push(record);
         }
+        report.truncated |= dav.truncated;
     }
     Ok(report)
 }
 
 const SIGNATURES: &[(&[u8], Format)] = &[
+    (crate::dav::PREFIX, Format::Dav),
     (b"hsqs", Format::Squashfs),
     (b"sqsh", Format::Squashfs),
     (b"qshs", Format::Squashfs),
@@ -309,6 +331,7 @@ fn next_region(
     scanner: &aho_corasick::AhoCorasick,
     bytes: &[u8],
     mut start: usize,
+    dav: &mut crate::dav::Probes,
 ) -> Option<(usize, Format)> {
     while let Some(tail) = bytes.get(start..) {
         let matched = scanner.find(tail)?;
@@ -316,6 +339,7 @@ fn next_region(
         let format = SIGNATURES[matched.pattern().as_usize()].1;
         let candidate = &bytes[offset..];
         let plausible = match format {
+            Format::Dav => offset != 0 && dav.plausible(candidate),
             Format::Squashfs => candidate.get(28..32).is_some_and(|version| {
                 let little = u16::from_le_bytes([version[0], version[1]]);
                 let big = u16::from_be_bytes([version[0], version[1]]);
@@ -328,7 +352,7 @@ fn next_region(
             Format::Cramfs => candidate.get(16..32) == Some(b"Compressed ROMFS"),
             _ => true,
         };
-        if offset == 0 || plausible {
+        if (offset == 0 && !matches!(format, Format::Dav)) || plausible {
             return Some((offset, format));
         }
         start += matched.end();
@@ -392,6 +416,14 @@ fn decode(
     let mut output = OutputTree::new(path, limits)?;
     let mut snapshot_guard = None;
     let children = match format {
+        Format::Hikvision => {
+            let mut paths = Vec::new();
+            for member in crate::hikvision::members(bytes)? {
+                output.write_file(&member.name, member.bytes, 0o644)?;
+                paths.push(member.name.into());
+            }
+            paths
+        }
         Format::Zip => archive::unpack_zip(bytes, &mut output)?
             .into_iter()
             .map(ChildInput::from)
@@ -445,6 +477,30 @@ fn decode(
                     snapshot: Some(snapshot),
                 })
                 .collect()
+        }
+        Format::Ubi => crate::ubi::extract(bytes, &mut output)?
+            .into_iter()
+            .map(ChildInput::from)
+            .collect(),
+        Format::Ubifs => {
+            let cache = tempfile::tempdir_in(snapshots)?;
+            let recovered = crate::ubifs::extract(bytes, &mut output, cache.path())?;
+            snapshot_guard = Some(cache);
+            record.size = recovered.size as u64;
+            recovered
+                .children
+                .into_iter()
+                .map(|(path, snapshot)| ChildInput {
+                    path,
+                    snapshot: Some(snapshot),
+                })
+                .collect()
+        }
+        Format::Dav => {
+            let (path, consumed) = crate::dav::extract(bytes, &mut output)?;
+            record.size = consumed;
+            record.detail = Some("Hikvision model pack in an embedded LZMA stream".into());
+            vec![path.into()]
         }
         Format::Cramfs => unreachable!(),
     };

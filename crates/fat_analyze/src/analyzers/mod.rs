@@ -2,7 +2,7 @@ pub mod binary_static;
 pub mod config_static;
 pub mod credential_static;
 pub mod dlc_model;
-mod edge_ai_common;
+pub(crate) mod edge_ai_common;
 pub mod failure_clustering;
 pub mod magik_model;
 mod model_metadata;

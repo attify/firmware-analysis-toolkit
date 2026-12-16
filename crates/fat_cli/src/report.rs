@@ -33,10 +33,14 @@ pub struct Report {
 
 impl Report {
     pub fn new(title: &str) -> Self {
-        Self::with_layout(title, Palette::stdout(), terminal_width())
+        Self::with_palette(title, Palette::stdout())
     }
 
-    fn with_layout(title: &str, palette: Palette, width: usize) -> Self {
+    pub fn with_palette(title: &str, palette: Palette) -> Self {
+        Self::with_layout(title, palette, terminal_width())
+    }
+
+    pub(crate) fn with_layout(title: &str, palette: Palette, width: usize) -> Self {
         let mut report = Self {
             palette,
             width: width.clamp(1, MAX_WIDTH),
