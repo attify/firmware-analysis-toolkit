@@ -50,6 +50,7 @@
   profile names, boot modes and machines.
 - `identify` shows structured firmware as a file layout with offsets, sizes,
   and nested objects. `--details` lists the layout before byte measurements.
+- `identify` lists ZIP and TAR members with bounded member-relative layout and skip reasons.
 
 ### Fixed
 

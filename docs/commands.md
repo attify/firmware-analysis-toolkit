@@ -7,7 +7,7 @@
 | Command | Purpose |
 | --- | --- |
 | `new`, `list`, `info`, `delete` | Manage project workspaces under `.fat-projects/` |
-| `identify` | Classify evidence in an unknown file or directory |
+| `identify` | Classify evidence in an unknown file or directory and list ZIP and TAR members with member-relative layout and skip reasons |
 | `extract` | Recursively unpack firmware and record filesystem recovery and per-artifact outcomes |
 | `extract-payload`, `carve` | Extract a known byte range or format-sized object |
 | `analyze` | Derive project signals, findings, and the bootloader snapshot |

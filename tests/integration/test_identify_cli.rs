@@ -1141,13 +1141,27 @@ fn fat_identify_reports_project_extraction_state_without_next_steps() {
     );
 }
 
-fn identify_json(path: &std::path::Path) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_fat"))
-        .args(["identify", path.to_str().unwrap(), "--json"])
+fn identify_json_with(path: &std::path::Path, file_flag: bool) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+    command.arg("identify");
+    if file_flag {
+        command.arg("--file");
+    }
+    let output = command
+        .arg(path.to_str().unwrap())
+        .arg("--json")
         .output()
         .expect("fat identify runs");
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).expect("identify JSON")
+}
+
+fn identify_json(path: &std::path::Path) -> Value {
+    identify_json_with(path, false)
+}
+
+fn identify_json_file(path: &std::path::Path) -> Value {
+    identify_json_with(path, true)
 }
 
 fn moxa_like_identify_fixture() -> Vec<u8> {
@@ -2120,4 +2134,417 @@ fn identify_recognized_architecture_omits_unresolved_family_row() {
         json["mcu"]["identification"]["family_confidence"],
         "unresolved"
     );
+}
+
+// Synthetic containers only; all members are fixtures built in-process.
+fn zip_fixture(entries: &[(&str, &[u8], zip::CompressionMethod)]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes, method) in entries {
+        let options = zip::write::SimpleFileOptions::default().compression_method(*method);
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn tar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut bytes);
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, *name, *data).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    bytes
+}
+
+fn identify_archive_text(file: &std::path::Path, details: bool, columns: u16) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fat"));
+    command
+        .args(["identify", "--file", file.to_str().unwrap()])
+        .env("FAT_COLOR", "never")
+        .env("COLUMNS", columns.to_string())
+        .env_remove("NO_COLOR");
+    if details {
+        command.arg("--details");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn json_has_skip_reason(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            (key == "skip_reason" && child.as_str().is_some_and(|reason| reason.contains(needle)))
+                || json_has_skip_reason(child, needle)
+        }),
+        Value::Array(items) => items.iter().any(|item| json_has_skip_reason(item, needle)),
+        _ => false,
+    }
+}
+
+#[test]
+fn identify_zip_lists_stored_member_and_nested_layout() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("vendor.zip");
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    std::fs::write(
+        &file,
+        zip_fixture(&[("firmware.bin", &payload, zip::CompressionMethod::Stored)]),
+    )
+    .unwrap();
+
+    let report = identify_json_file(&file);
+    assert_eq!(report["likely_class"], "archive-container");
+    assert_eq!(report["archive"]["format"], "zip");
+    let member = &report["archive"]["members"][0];
+    assert_eq!(member["name"], "firmware.bin");
+    assert_eq!(member["size"].as_u64(), Some(payload.len() as u64));
+    assert_eq!(member["status"], "inspected");
+    let findings = member["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|hit| hit["format"] == "jffs2" && hit["offset"].as_u64() == Some(0)),
+        "{findings:?}"
+    );
+    assert!(
+        report["structure"].is_null(),
+        "raw layout must not be reused"
+    );
+
+    let plain = identify_archive_text(&file, false, 100);
+    for text in [
+        "Archive",
+        "ZIP",
+        "firmware.bin",
+        "JFFS2",
+        "0x00000000",
+        "Offset in member",
+    ] {
+        assert!(plain.contains(text), "missing {text} in {plain}");
+    }
+    assert_eq!(
+        plain.matches("Archive ─").count(),
+        1,
+        "archive summary must appear once: {plain}"
+    );
+    assert!(!plain.contains("Summary ─"), "{plain}");
+    assert!(
+        !plain.contains("Firmware indicators: embedded compression"),
+        "archive streams must not be top-level firmware indicators: {plain}"
+    );
+    let detailed = identify_archive_text(&file, true, 100);
+    for text in ["Archive", "JFFS2", "0x00000000", "bytes"] {
+        assert!(detailed.contains(text), "missing {text} in {detailed}");
+    }
+}
+
+#[test]
+fn identify_deflated_zip_reports_nested_layout() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("deflated.zip");
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    std::fs::write(
+        &file,
+        zip_fixture(&[(
+            "nested/image.bin",
+            &payload,
+            zip::CompressionMethod::Deflated,
+        )]),
+    )
+    .unwrap();
+
+    let report = identify_json_file(&file);
+    let member = &report["archive"]["members"][0];
+    assert_eq!(member["name"], "nested/image.bin");
+    assert_eq!(member["status"], "inspected");
+    assert_eq!(
+        member["bytes_inspected"].as_u64(),
+        Some(payload.len() as u64)
+    );
+    assert!(member["findings"]
+        .as_array()
+        .is_some_and(|hits| hits.iter().any(|hit| hit["format"] == "jffs2")));
+    assert!(identify_archive_text(&file, true, 100).contains("JFFS2"));
+}
+
+#[test]
+fn identify_tar_lists_members_and_inspects_text_without_regions() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("firmware.tar");
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    std::fs::write(
+        &file,
+        tar_fixture(&[("README.txt", b"sample"), ("image.bin", &payload)]),
+    )
+    .unwrap();
+
+    let report = identify_json_file(&file);
+    assert_eq!(report["archive"]["format"], "tar");
+    let members = report["archive"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["name"], "README.txt");
+    assert_eq!(members[0]["status"], "inspected");
+    assert!(members[0].get("findings").is_none_or(Value::is_null));
+    assert_eq!(members[1]["name"], "image.bin");
+    assert_eq!(members[1]["status"], "inspected");
+    assert!(members[1]["findings"]
+        .as_array()
+        .is_some_and(|hits| hits.iter().any(|hit| hit["format"] == "jffs2")));
+    let plain = identify_archive_text(&file, false, 100);
+    assert!(plain.contains("TAR"), "{plain}");
+    assert!(plain.contains("README.txt"), "{plain}");
+    assert!(!plain.contains("skipped: no layout regions"), "{plain}");
+}
+
+#[test]
+fn identify_archive_offsets_are_member_relative() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("prefixed.zip");
+    let mut payload = vec![0; 32];
+    payload.extend(firmware_formats::jffs2_fixture(
+        firmware_formats::FixtureEndian::Little,
+    ));
+    std::fs::write(
+        &file,
+        zip_fixture(&[("image.bin", &payload, zip::CompressionMethod::Stored)]),
+    )
+    .unwrap();
+
+    let report = identify_json_file(&file);
+    let findings = report["archive"]["members"][0]["findings"]
+        .as_array()
+        .unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|hit| hit["format"] == "jffs2" && hit["offset"].as_u64() == Some(32)),
+        "{findings:?}"
+    );
+    let plain = identify_archive_text(&file, false, 100);
+    assert!(plain.contains("Offset in member"), "{plain}");
+    assert!(plain.contains("0x00000020"), "{plain}");
+}
+
+#[test]
+fn identify_nested_archive_shows_skip_reason_with_member_path() {
+    let dir = tempdir().unwrap();
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    let inner = zip_fixture(&[
+        ("dir/", b"", zip::CompressionMethod::Stored),
+        ("image.bin", &payload, zip::CompressionMethod::Stored),
+    ]);
+    let file = dir.path().join("outer.zip");
+    std::fs::write(
+        &file,
+        zip_fixture(&[("inner.zip", &inner, zip::CompressionMethod::Stored)]),
+    )
+    .unwrap();
+
+    let report = identify_json_file(&file);
+    let nested = &report["archive"]["members"][0]["nested"];
+    assert_eq!(nested["format"], "zip");
+    assert!(nested["members"].as_array().is_some_and(|members| {
+        members.iter().any(|member| {
+            member["name"] == "dir/"
+                && member["skip_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("directory"))
+        })
+    }));
+    let plain = identify_archive_text(&file, false, 100);
+    assert!(plain.contains("inner.zip/dir/"), "{plain}");
+    assert!(plain.contains("skipped: directory member"), "{plain}");
+    assert!(plain.contains("inner.zip/image.bin"), "{plain}");
+}
+
+#[test]
+fn identify_archive_text_stays_readable_at_60_and_90_columns() {
+    let dir = tempdir().unwrap();
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    let file = dir.path().join("columns.zip");
+    std::fs::write(
+        &file,
+        zip_fixture(&[
+            ("notes.txt", b"sample", zip::CompressionMethod::Stored),
+            ("image.bin", &payload, zip::CompressionMethod::Stored),
+        ]),
+    )
+    .unwrap();
+
+    for columns in [60u16, 90] {
+        let plain = identify_archive_text(&file, false, columns);
+        assert!(
+            plain
+                .lines()
+                .all(|line| line.chars().count() <= usize::from(columns)),
+            "overflow at {columns}: {plain}"
+        );
+        let content = readable_output(plain.as_bytes());
+        for text in [
+            "Archive",
+            "Offset in member",
+            "image.bin",
+            "JFFS2",
+            "0x00000000",
+        ] {
+            assert!(
+                content.contains(text),
+                "missing {text} at {columns}: {plain}"
+            );
+        }
+    }
+}
+
+#[test]
+fn identify_archive_skips_symlink_traversal_and_malformed_paths() {
+    let dir = tempdir().unwrap();
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    let mut bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut bytes);
+        let mut link = tar::Header::new_gnu();
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_link_name("elsewhere.bin").unwrap();
+        builder
+            .append_data(&mut link, "link.bin", &b""[..])
+            .unwrap();
+        let mut traversal = tar::Header::new_gnu();
+        traversal.set_size(payload.len() as u64);
+        traversal.set_mode(0o644);
+        builder
+            .append_data(&mut traversal, "escape.bin", payload.as_slice())
+            .unwrap();
+        let mut regular = tar::Header::new_gnu();
+        regular.set_size(payload.len() as u64);
+        regular.set_mode(0o644);
+        builder
+            .append_data(&mut regular, "firmware.bin", payload.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    // The builder rejects `..`; patch a valid header to model an untrusted TAR.
+    // The zero-size symlink writes no data block, so this is the second header.
+    let header = &mut bytes[512..1024];
+    header[..100].fill(0);
+    header[..13].copy_from_slice(b"../escape.bin");
+    header[148..156].fill(b' ');
+    let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    let rendered = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(rendered.as_bytes());
+    let tar_file = dir.path().join("mixed.tar");
+    std::fs::write(&tar_file, bytes).unwrap();
+    let report = identify_json_file(&tar_file);
+    let members = report["archive"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3, "{members:?}");
+    assert!(
+        members.iter().any(|member| member["name"] == "link.bin"
+            && member["skip_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("symlink"))),
+        "{members:?}"
+    );
+    assert!(
+        members.iter().any(|member| member["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("escape.bin"))
+            && member["skip_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("unsafe"))),
+        "{members:?}"
+    );
+    assert!(members
+        .iter()
+        .any(|member| member["name"] == "firmware.bin" && member["status"] == "inspected"));
+
+    let broken = dir.path().join("truncated.zip");
+    let mut zip_bytes = zip_fixture(&[("payload.bin", b"data", zip::CompressionMethod::Stored)]);
+    zip_bytes.truncate(32);
+    std::fs::write(&broken, zip_bytes).unwrap();
+    let report = identify_json_file(&broken);
+    assert_eq!(report["likely_class"], "archive-container");
+    assert!(
+        report["archive"]["parse_error"].as_str().is_some(),
+        "{report}"
+    );
+    let plain = identify_archive_text(&broken, false, 100);
+    assert!(plain.contains("Member listing"), "{plain}");
+    assert!(!plain.contains("raw-firmware-blob"), "{plain}");
+}
+
+#[test]
+fn identify_archive_reports_member_and_depth_limits() {
+    use std::io::{Cursor, Write};
+    let dir = tempdir().unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..65 {
+        let name = format!("part{index}.bin");
+        writer
+            .start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(b"small").unwrap();
+    }
+    let file = dir.path().join("many.zip");
+    std::fs::write(&file, writer.finish().unwrap().into_inner()).unwrap();
+    let report = identify_json_file(&file);
+    assert_eq!(report["archive"]["members"].as_array().unwrap().len(), 64);
+    assert!(
+        report["archive"]["limit_notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("64") && notice.contains("65")),
+        "{report}"
+    );
+    let limits = &report["archive"]["limits"];
+    assert_eq!(limits["max_members"].as_u64(), Some(64));
+    assert_eq!(limits["max_depth"].as_u64(), Some(2));
+    assert_eq!(
+        limits["max_bytes_per_member"].as_u64(),
+        Some(64 * 1024 * 1024)
+    );
+    assert_eq!(limits["max_total_bytes"].as_u64(), Some(128 * 1024 * 1024));
+
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    let level3 = zip_fixture(&[("image.bin", &payload, zip::CompressionMethod::Stored)]);
+    let level2 = zip_fixture(&[("inner.zip", &level3, zip::CompressionMethod::Stored)]);
+    let level1 = zip_fixture(&[("inner.zip", &level2, zip::CompressionMethod::Stored)]);
+    let nested_file = dir.path().join("nested.zip");
+    std::fs::write(
+        &nested_file,
+        zip_fixture(&[("inner.zip", &level1, zip::CompressionMethod::Stored)]),
+    )
+    .unwrap();
+    let report = identify_json_file(&nested_file);
+    assert!(json_has_skip_reason(&report, "depth limit"), "{report}");
+    assert!(!report.to_string().contains("image.bin"));
+}
+
+#[test]
+fn identify_raw_image_output_has_no_archive_section() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("raw.bin");
+    let payload = firmware_formats::jffs2_fixture(firmware_formats::FixtureEndian::Little);
+    std::fs::write(&file, payload).unwrap();
+    let report = identify_json_file(&file);
+    assert_eq!(report["likely_class"], "structured-firmware-container");
+    assert!(report.get("archive").is_none(), "{report}");
+    let plain = identify_archive_text(&file, false, 100);
+    assert!(!plain.contains("Archive"), "{plain}");
+    assert!(plain.contains("0x00000000"), "{plain}");
 }

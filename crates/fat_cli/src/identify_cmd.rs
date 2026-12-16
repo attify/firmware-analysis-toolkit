@@ -38,7 +38,13 @@ pub struct IdentifyReport {
     pub mcu: Option<McuSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcu_diagnostics: Option<McuIdentification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveReport>,
 }
+
+pub use archive::ArchiveReport;
+
+mod archive;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StructureSummary {
@@ -291,6 +297,9 @@ fn reusable_project_rootfs(project: &Path, rootfs: &Path) -> bool {
 
 fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<IdentifyReport> {
     let bytes = fs::read(path)?;
+    if let Some(report) = archive::maybe_report(path, &path_kind, &bytes)? {
+        return Ok(report);
+    }
     let snapshot = analyze_firmware_bytes(&bytes)?;
     let layout = build_layout_report_with_bytes(&snapshot, &bytes)?;
     let mut structure = summarize_structure(
@@ -319,6 +328,7 @@ fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<Identify
             structure: Some(structure),
             mcu: None,
             mcu_diagnostics: None,
+            archive: None,
         });
     }
 
@@ -371,6 +381,7 @@ fn collect_raw_blob_report(path: &Path, path_kind: String) -> DynResult<Identify
             None
         },
         mcu,
+        archive: None,
     })
 }
 
@@ -393,6 +404,7 @@ fn executable_report(path: &Path, path_kind: String) -> IdentifyReport {
         structure: None,
         mcu: None,
         mcu_diagnostics: None,
+        archive: None,
     }
 }
 
@@ -452,6 +464,7 @@ fn directory_report(
         structure: None,
         mcu: None,
         mcu_diagnostics: None,
+        archive: None,
     }
 }
 
@@ -1591,6 +1604,10 @@ fn render_report(report: &IdentifyReport, input: &Path, details: bool) {
         if let Some(mcu) = mcu {
             render_mcu_identification(&mut view, &mcu.identification);
         }
+    }
+
+    if let Some(archive) = report.archive.as_ref() {
+        archive::append_report(&mut view, archive, details);
     }
 
     if let Some(structure) = report.structure.as_ref() {
