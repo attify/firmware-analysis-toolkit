@@ -34,6 +34,7 @@
 
 - [How to read FAT output](epistemics.md)
 - [Architecture](architecture.md)
+  - [Rust plugin API](plugin-api.md)
 - [Capabilities in depth](capabilities.md)
 - [External campaign evidence](external-campaigns.md)
 

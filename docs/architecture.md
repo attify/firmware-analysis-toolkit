@@ -1,6 +1,6 @@
 # Architecture
 
-The workspace contains thirteen crates. `fat_cli` is the only binary crate; the others are libraries.
+The `fat_cli` crate builds the `fat` executable. It depends directly on all twelve workspace libraries.
 
 ```text
 fat_cli
@@ -8,22 +8,31 @@ fat_cli
 ├── fat_extract      recursive native extraction and fallback orchestration
 ├── fat_analyze      analyzer engine and registry
 ├── fat_emulate      emulation planning and session orchestration
-│   ├── fat_backend  backend abstraction and registry
-│   └── fat_family   signal-based device-family classification
+├── fat_backend      backend abstraction and registry
+├── fat_family       signal-based device-family classification
 ├── fat_bootloader   bootloader profiles and runtime operations
 ├── fat_query        typed evidence graph and query adapters
 ├── fat_taint        firmware-wide taint analysis
-├── fat_package      release and runtime-data packaging
-├── fat_plugin_api   plugin contracts
-└── fat_plugin_host  plugin discovery and dispatch
+├── fat_package      vendor firmware packages, key formats and signature relationships
+├── fat_plugin_api   Rust analyzer plugin contracts
+└── fat_plugin_host  plugin registry, analysis dispatch and result storage
 ```
 
-The main extension points are:
+`fat_package` parses vendor formats such as Unitree `.upk` images. FAT uses [a separate release workflow](RELEASING.md) to build its own binary archives and runtime-data bundles.
 
-- `Analyzer` in `fat_analyze`, registered with `AnalysisEngine`;
-- `Backend` in `fat_backend`, ranked by architecture and family affinity;
-- family traits in `fat_family`, scored from observed firmware signals; and
-- the evidence IR in `fat_query`, shared by static, runtime, and source adapters.
+## Analyzer plugins and built-in analyzers
+
+For a Rust application, use `fat-toolkit-plugin-api`, FAT's only supported library API. Implement `AnalyzerPlugin` to describe the events and input kinds your plugin handles in `descriptor()`. The caller passes an `AnalysisRequest` to `analyze()` and decides how to store the returned `AnalysisResult`. See the [runnable example](plugin-api.md#count-the-logs-attached-to-a-run).
+
+The CLI uses a separate path for built-in analyzers. When a run finishes, `fat_plugin_host` reads the run's artifacts and diagnostics into a `NormalizedAnalysisRequest`. The `AnalysisEngine` selects registered analyzers by trigger. The host then saves findings, diagnostics and generated artifacts.
+
+To add a built-in analyzer, implement `fat_analyze::Analyzer` and register it in `fat_analyze::built_in_registry()`. Implementing `AnalyzerPlugin` alone does not add an analyzer to the CLI.
+
+## Other internal extension points
+
+- `fat_backend` ranks `Backend` implementations by architecture and family affinity.
+- `fat_family` scores device families from observed firmware signals.
+- `fat_query` shares an evidence model across static, runtime and source adapters.
 
 For build, test, and contribution workflow, see [Development](https://attify.github.io/firmware-analysis-toolkit/DEVELOPMENT.html) and [Contributing](https://attify.github.io/firmware-analysis-toolkit/CONTRIBUTING.html).
 
