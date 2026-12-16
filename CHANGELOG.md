@@ -49,6 +49,9 @@
 
 ### Fixed
 
+- `search --all-files` searches text files line by line and raw binary files as
+  printable strings with byte offsets.
+
 - `fat taint` confirms Reaching Definitions flows on angr 10, reporting
   `confirmed-rd` instead of `co-occurrence-only`; primary-source findings return
   to High severity and command-execution flows can reach Critical.

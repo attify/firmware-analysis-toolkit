@@ -47,12 +47,15 @@ workflow and limits.
 | Command | Purpose |
 | --- | --- |
 | `ls`, `tree` | Inventory-oriented filesystem views with optional evidence-backed labels |
-| `search`, `xref-search` | Search printable strings and resolve pointer or code references |
+| `search` | Search printable strings. `--all-files` searches text files line by line and raw binary files as printable strings with byte offsets |
+| `xref-search` | Resolve pointer and code references |
 | `source-map`, `startup-map` | Map inputs to consumers and startup metadata to binaries |
 | `trust-map`, `trust-boundary` | Identify governing update paths and trust boundaries |
 | `crypto-census`, `crypto`, `crypto-extract` | Locate reused crypto material and embedded keys, certificates, or blobs |
 | `edge-ai` | Discover Edge AI models and library filename hints |
 | `android` | Analyze APK inventory, discovery leads, locality, and capability chains |
+
+See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and search profiles.
 
 ## Binary analysis
 
