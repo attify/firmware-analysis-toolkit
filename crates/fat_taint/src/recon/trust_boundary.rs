@@ -72,6 +72,12 @@ const UPDATE_PATTERNS: &[&str] = &[
     "RSA_public_decrypt",
     "EVP_DecryptInit",
     "EVP_VerifyFinal",
+    "EVP_PKEY_verify",
+    "EVP_DigestVerifyFinal",
+    "VerifyImageSign",
+    "VerifyFirmwareImage",
+    "VerifyBiosImage",
+    "VerifySignatureWithDigest",
     "fwupgrade",
     "firmware_update",
     "flash_write",
@@ -97,6 +103,22 @@ const CRYPTO_PATTERNS: &[&str] = &[
     "decrypt",
 ];
 
+/// Standard rootfs directories searched for ELF binaries and shared libraries.
+///
+/// Executables come first (including vendor trees under `/usr/local`), followed
+/// by shared-library directories. Directories that do not exist are skipped.
+pub const ROOTFS_ELF_DIRS: &[&str] = &[
+    "bin",
+    "sbin",
+    "usr/bin",
+    "usr/sbin",
+    "usr/local/bin",
+    "usr/local/sbin",
+    "usr/lib",
+    "usr/local/lib",
+    "lib",
+];
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -119,14 +141,16 @@ fn is_elf(path: &Path) -> bool {
 
 /// Collect all ELF files under the standard rootfs binary/library directories.
 /// Deduplicates by inode to avoid scanning busybox symlinks multiple times.
-fn collect_elfs(rootfs: &Path) -> Vec<PathBuf> {
-    use std::collections::HashSet;
-
-    let search_dirs = ["bin", "sbin", "usr/bin", "usr/sbin", "usr/lib", "lib"];
+///
+/// When several names share an inode (for example a versioned shared library
+/// and its unversioned `.so` symlink alias), the real non-symlink file wins
+/// regardless of directory iteration order.
+pub fn collect_rootfs_elfs(rootfs: &Path) -> Vec<PathBuf> {
     let mut elfs = Vec::new();
-    let mut seen_inodes: HashSet<u64> = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_inodes: HashMap<u64, usize> = HashMap::new();
 
-    for dir in &search_dirs {
+    for &dir in ROOTFS_ELF_DIRS {
         let full = rootfs.join(dir);
         if !full.is_dir() {
             continue;
@@ -138,15 +162,27 @@ fn collect_elfs(rootfs: &Path) -> Vec<PathBuf> {
         for entry in walker {
             let p = entry.path().to_path_buf();
             if p.is_file() && is_elf(&p) {
-                // Deduplicate by inode (handles busybox symlinks, hardlinks)
+                // Deduplicate by inode (handles busybox symlinks, hardlinks).
+                // Prefer a real non-symlink path over a symlink alias so exact
+                // path matching sees the versioned library file.
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
                     if let Ok(meta) = std::fs::metadata(&p) {
                         let ino = meta.ino();
-                        if !seen_inodes.insert(ino) {
-                            continue; // Already scanned this binary via another name
+                        if let Some(&idx) = seen_inodes.get(&ino) {
+                            let existing_is_symlink = std::fs::symlink_metadata(&elfs[idx])
+                                .map(|m| m.file_type().is_symlink())
+                                .unwrap_or(false);
+                            let new_is_symlink = std::fs::symlink_metadata(&p)
+                                .map(|m| m.file_type().is_symlink())
+                                .unwrap_or(false);
+                            if existing_is_symlink && !new_is_symlink {
+                                elfs[idx] = p;
+                            }
+                            continue; // Already collected this binary via another name
                         }
+                        seen_inodes.insert(ino, elfs.len());
                     }
                 }
                 elfs.push(p);
@@ -277,6 +313,8 @@ const BORING_LIBS: &[&str] = &[
     "librt.so",
     "libresolv",
     "libnss",
+    "ld-linux",
+    "ld-musl",
 ];
 
 /// Returns true if a library name is security-relevant (not generic C runtime).
@@ -379,11 +417,16 @@ fn classify_binary(
     if !update_symbols.is_empty() {
         let mut evidence = Vec::new();
         for sym in &update_symbols {
+            let is_export = exports.exports.iter().any(|e| e == sym);
             evidence.push(Evidence {
                 tier: "crypto-or-verify-symbol".to_string(),
-                kind: "import".to_string(),
+                kind: if is_export { "export" } else { "import" }.to_string(),
                 strength: "strong".to_string(),
-                detail: format!("Imports/exports firmware-verification symbol: {sym}"),
+                detail: format!(
+                    "{} firmware-verification symbol: {}",
+                    if is_export { "Exports" } else { "Imports" },
+                    sym
+                ),
             });
         }
         for lib in linked.iter().filter(|l| is_interesting_lib(l)) {
@@ -624,7 +667,7 @@ where
 
     check_rabin2()?;
 
-    let elfs = collect_elfs(rootfs);
+    let elfs = collect_rootfs_elfs(rootfs);
     let binaries_scanned = elfs.len();
 
     let init_scripts = scan_init_scripts(rootfs);
@@ -718,6 +761,35 @@ mod tests {
         assert!(matches_any("mtd_write", UPDATE_PATTERNS));
         assert!(!matches_any("printf", UPDATE_PATTERNS));
         assert!(!matches_any("malloc", UPDATE_PATTERNS));
+    }
+
+    #[test]
+    fn test_matches_openssl_and_bmc_update_patterns() {
+        for symbol in [
+            "EVP_PKEY_verify",
+            "EVP_PKEY_verify_init",
+            "EVP_DigestVerifyFinal",
+            "VerifyImageSign",
+            "VerifyFirmwareImage",
+            "VerifyBiosImage",
+            "VerifySignatureWithDigest",
+        ] {
+            assert!(
+                matches_any(symbol, UPDATE_PATTERNS),
+                "expected {symbol} to match UPDATE_PATTERNS"
+            );
+        }
+        assert!(!matches_any("printf", UPDATE_PATTERNS));
+        assert!(!matches_any("verify_peer", UPDATE_PATTERNS));
+    }
+
+    #[test]
+    fn test_is_interesting_lib_filters_dynamic_linkers() {
+        assert!(!is_interesting_lib("ld-linux-armhf.so.3"));
+        assert!(!is_interesting_lib("ld-linux.so.3"));
+        assert!(!is_interesting_lib("ld-musl-arm.so.1"));
+        assert!(is_interesting_lib("libflash.so.13"));
+        assert!(!is_interesting_lib("libc.so.6"));
     }
 
     #[test]
@@ -1003,12 +1075,63 @@ mod tests {
         elf_content.extend_from_slice(&[0u8; 100]);
         std::fs::write(bin_dir.join("myelf"), &elf_content).unwrap();
 
-        let elfs = collect_elfs(rootfs);
+        let elfs = collect_rootfs_elfs(rootfs);
         assert_eq!(elfs.len(), 1, "should only find the ELF file");
         assert!(
             elfs[0].ends_with("myelf"),
             "expected myelf, got: {}",
             elfs[0].display()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_collect_elfs_finds_usr_local_and_dedupes_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+
+        let local_bin = rootfs.join("usr/local/bin");
+        let local_lib = rootfs.join("usr/local/lib");
+        let compmanager = local_lib.join("compmanager");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&compmanager).unwrap();
+
+        let elf_content = [0x7f, b'E', b'L', b'F', 0, 0, 0, 0];
+        std::fs::write(local_bin.join("flasher"), elf_content).unwrap();
+        std::fs::write(local_lib.join("libflash.so.13.37.0"), elf_content).unwrap();
+        // The unversioned SONAME symlink sorts before the real versioned file.
+        std::os::unix::fs::symlink("libflash.so.13.37.0", local_lib.join("libflash.so")).unwrap();
+        std::fs::write(local_lib.join("libcompcpld.so.13.15.0"), elf_content).unwrap();
+        std::os::unix::fs::symlink(
+            "../libcompcpld.so.13.15.0",
+            compmanager.join("libcompcpld.so.13.15.0"),
+        )
+        .unwrap();
+
+        let elfs = collect_rootfs_elfs(rootfs);
+        assert_eq!(elfs.len(), 3, "expected 3 unique ELFs, got: {elfs:?}");
+        assert!(elfs.iter().any(|p| p.ends_with("usr/local/bin/flasher")));
+        assert!(
+            elfs.iter()
+                .any(|p| p.ends_with("usr/local/lib/libflash.so.13.37.0")),
+            "real versioned library must be collected, got: {elfs:?}"
+        );
+        assert!(
+            !elfs.iter().any(|p| p.ends_with("libflash.so")),
+            "symlink alias libflash.so must yield to the real file: {elfs:?}"
+        );
+        let compcpld_paths: Vec<_> = elfs
+            .iter()
+            .filter(|p| p.ends_with("libcompcpld.so.13.15.0"))
+            .collect();
+        assert_eq!(
+            compcpld_paths.len(),
+            1,
+            "symlink must be deduplicated by inode: {elfs:?}"
+        );
+        assert!(
+            compcpld_paths[0].ends_with("usr/local/lib/libcompcpld.so.13.15.0"),
+            "real library must win over the compmanager symlink alias: {elfs:?}"
         );
     }
 

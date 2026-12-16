@@ -21,23 +21,32 @@
  * unavailable.
  *
  * Build (macOS arm64):
- *   cc -shared -fPIC -o fat-hook.so fat-hook-plugin.c \
+ *   mkdir -p ~/.fat && cc -shared -fPIC -o ~/.fat/fat-hook.so fat-hook-plugin.c \
  *      $(pkg-config --cflags glib-2.0) \
  *      -I$(brew --prefix)/include -undefined dynamic_lookup
  *
  * Usage:
- *   qemu-system-mipsel ... \
- *     -plugin fat-hook.so,hook=0x0043a070:hardware_reg,log=trace.jsonl \
+ *   qemu-system-arm ... \
+ *     -plugin ~/.fat/fat-hook.so,hook=0x000126c0:system:m1,log=trace.jsonl \
  *     -d plugin
  *
+ * Register name profiles (selected from info->target_name):
+ *   MIPS:    args a0-a3, return v0, ra, sp
+ *   ARM32:   args r0-r3, return r0, lr, sp
+ *   AArch64: args x0-x3, return x0, x30 (fallback lr), sp
+ * JSON output keeps stable canonical keys (a0-a3, v0, ra, sp, aN_str)
+ * so Rust trace consumers do not depend on the guest architecture.
+ *
  * Hook format:  hook=0xADDRESS:name[:flags]
- *   mX  — exact hex bitmask (bit 0=a0, 1=a1, 2=a2, 3=a3)
- *          m1=a0, m2=a1, m5=a0+a2, mf=all four
- *   sN  — legacy prefix shorthand (s1=a0, s2=a0+a1, s=all)
+ *   mX  — exact hex bitmask over argument slots
+ *          (bit 0=arg0, 1=arg1, 2=arg2, 3=arg3)
+ *          m1=arg0, m2=arg1, m5=arg0+arg2, mf=all four
+ *   sN  — legacy prefix shorthand (s1=arg0, s2=arg0+arg1, s=all)
  */
 
 #include <qemu-plugin.h>
 #include <glib.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,9 +64,17 @@ typedef enum {
     REG_COUNT
 } RegIndex;
 
+/* Target-specific QEMU register names for each logical slot. Defaults to
+ * MIPS and is overwritten in vcpu_init_cb from info->target_name. */
 static const char *reg_names[REG_COUNT] = {
     "a0", "a1", "a2", "a3", "v0", "ra", "sp"
 };
+
+/* Optional second-choice names (e.g. AArch64 "lr" for "x30"). */
+static const char *reg_fallback_names[REG_COUNT] = { NULL };
+
+/* Raw register bytes from QEMU are in target byte order. */
+static bool target_big_endian = false;
 
 static struct qemu_plugin_register *reg_handles[REG_COUNT] = { NULL };
 static bool regs_initialized = false;
@@ -95,16 +112,71 @@ static char *target_name = NULL;
 /* Register / memory helpers                                           */
 /* ------------------------------------------------------------------ */
 
-static uint32_t read_reg_value(RegIndex idx)
+/* Pick the register name profile for the guest architecture reported by
+ * QEMU in info->target_name. */
+static void select_arch_registers(const char *target)
+{
+    if (!target) return;
+
+    if (strncmp(target, "aarch64", 7) == 0 || strcmp(target, "arm64") == 0) {
+        static const char *const names[REG_COUNT] = {
+            "x0", "x1", "x2", "x3", "x0", "x30", "sp"
+        };
+        static const char *const fallbacks[REG_COUNT] = {
+            NULL, NULL, NULL, NULL, NULL, "lr", NULL
+        };
+        for (int i = 0; i < REG_COUNT; i++) {
+            reg_names[i] = names[i];
+            reg_fallback_names[i] = fallbacks[i];
+        }
+        target_big_endian = strstr(target, "_be") != NULL;
+    } else if (strcmp(target, "arm") == 0 || strcmp(target, "armeb") == 0) {
+        static const char *const names[REG_COUNT] = {
+            "r0", "r1", "r2", "r3", "r0", "lr", "sp"
+        };
+        for (int i = 0; i < REG_COUNT; i++) {
+            reg_names[i] = names[i];
+            reg_fallback_names[i] = NULL;
+        }
+        target_big_endian = strcmp(target, "armeb") == 0;
+    } else if (strncmp(target, "mips", 4) == 0) {
+        /* MIPS: mips/mips64 are big-endian, mipsel/mips64el little-endian. */
+        static const char *const names[REG_COUNT] = {
+            "a0", "a1", "a2", "a3", "v0", "ra", "sp"
+        };
+        static const char *const fallbacks[REG_COUNT] = {
+            "r4", "r5", "r6", "r7", "r2", "r31", "r29"
+        };
+        for (int i = 0; i < REG_COUNT; i++) {
+            reg_names[i] = names[i];
+            reg_fallback_names[i] = fallbacks[i];
+        }
+        target_big_endian = strstr(target, "el") == NULL;
+    }
+}
+
+/* Read a register as an unsigned 64-bit value. QEMU returns true/false
+ * and resizes reg_buf to the target register width (4 bytes on 32-bit
+ * MIPS/ARM, 8 bytes on AArch64) in target byte order. */
+static uint64_t read_reg_value(RegIndex idx)
 {
     if (!reg_handles[idx] || !reg_buf) return 0;
 
     g_byte_array_set_size(reg_buf, 0);
-    int size = qemu_plugin_read_register(reg_handles[idx], reg_buf);
-    if (size < 4) return 0;
+    if (!qemu_plugin_read_register(reg_handles[idx], reg_buf)) return 0;
 
-    uint32_t val;
-    memcpy(&val, reg_buf->data, 4);
+    guint size = reg_buf->len;
+    if (size == 0) return 0;
+    if (size > sizeof(uint64_t)) size = (guint)sizeof(uint64_t);
+
+    uint64_t val = 0;
+    for (guint i = 0; i < size; i++) {
+        if (target_big_endian) {
+            val = (val << 8) | reg_buf->data[i];
+        } else {
+            val |= (uint64_t)reg_buf->data[i] << (8 * i);
+        }
+    }
     return val;
 }
 
@@ -163,7 +235,7 @@ static void json_escape(const char *src, char *dst, size_t dst_len)
 static void json_emit_reg(FILE *out, const char *name, RegIndex idx)
 {
     if (reg_handles[idx]) {
-        fprintf(out, ",\"%s\":\"0x%08x\"", name, read_reg_value(idx));
+        fprintf(out, ",\"%s\":\"0x%08" PRIx64 "\"", name, read_reg_value(idx));
     } else {
         fprintf(out, ",\"%s\":null", name);
     }
@@ -180,15 +252,13 @@ static void hook_exec_cb(unsigned int vcpu_index, void *udata)
         /* Degraded mode: no ABI register handles resolved */
         if (json_output) {
             fprintf(out,
-                "{\"hook\":\"%s\",\"addr\":\"0x%08lx\",\"hit\":%lu,"
+                "{\"hook\":\"%s\",\"addr\":\"0x%08" PRIx64 "\",\"hit\":%" PRIu64 ","
                 "\"vcpu\":%u,\"mode\":\"degraded\"}\n",
-                hook->name, (unsigned long)hook->address,
-                (unsigned long)hook->hit_count, vcpu_index);
+                hook->name, hook->address, hook->hit_count, vcpu_index);
         } else {
-            fprintf(out, "[FAT-HOOK] %s hit #%lu at 0x%08lx (vcpu=%u) "
+            fprintf(out, "[FAT-HOOK] %s hit #%" PRIu64 " at 0x%08" PRIx64 " (vcpu=%u) "
                     "[degraded: no register data]\n",
-                    hook->name, (unsigned long)hook->hit_count,
-                    (unsigned long)hook->address, vcpu_index);
+                    hook->name, hook->hit_count, hook->address, vcpu_index);
         }
         if (flush_interval && (hook->hit_count % flush_interval) == 0) {
             fflush(out);
@@ -197,7 +267,7 @@ static void hook_exec_cb(unsigned int vcpu_index, void *udata)
     }
 
     /* Read registers — only resolved handles return real values */
-    uint32_t arg_vals[MAX_STRING_ARGS] = { 0 };
+    uint64_t arg_vals[MAX_STRING_ARGS] = { 0 };
     static const RegIndex arg_regs[MAX_STRING_ARGS] = {
         REG_A0, REG_A1, REG_A2, REG_A3
     };
@@ -218,12 +288,14 @@ static void hook_exec_cb(unsigned int vcpu_index, void *udata)
     }
 
     if (json_output) {
-        fprintf(out, "{\"hook\":\"%s\",\"addr\":\"0x%08lx\",\"hit\":%lu,"
+        fprintf(out, "{\"hook\":\"%s\",\"addr\":\"0x%08" PRIx64 "\",\"hit\":%" PRIu64 ","
                 "\"vcpu\":%u",
-                hook->name, (unsigned long)hook->address,
-                (unsigned long)hook->hit_count, vcpu_index);
+                hook->name, hook->address, hook->hit_count, vcpu_index);
 
-        /* Emit each register — null if handle is unresolved */
+        /* Emit each register — null if handle is unresolved.
+         * Keys stay canonical (a0-a3, v0, ra, sp) across architectures so
+         * fat trace-ingest parses the same schema for MIPS/ARM/AArch64;
+         * the values come from the target-specific registers in reg_names[]. */
         json_emit_reg(out, "a0", REG_A0);
         json_emit_reg(out, "a1", REG_A1);
         json_emit_reg(out, "a2", REG_A2);
@@ -236,22 +308,30 @@ static void hook_exec_cb(unsigned int vcpu_index, void *udata)
             if (str_ok[i]) {
                 char escaped[MAX_STRING_LEN * 2];
                 json_escape(str_bufs[i], escaped, sizeof(escaped));
-                fprintf(out, ",\"%s_str\":\"%s\"", reg_names[i], escaped);
+                fprintf(out, ",\"a%d_str\":\"%s\"", i, escaped);
             }
         }
         fprintf(out, "}\n");
     } else {
-        fprintf(out, "[FAT-HOOK] %s hit #%lu at 0x%08lx (vcpu=%u)\n",
-                hook->name, (unsigned long)hook->hit_count,
-                (unsigned long)hook->address, vcpu_index);
-        for (int r = 0; r < REG_COUNT; r++) {
+        fprintf(out, "[FAT-HOOK] %s hit #%" PRIu64 " at 0x%08" PRIx64 " (vcpu=%u)\n",
+                hook->name, hook->hit_count, hook->address, vcpu_index);
+        fprintf(out, "  args:");
+        for (int r = REG_A0; r <= REG_A3; r++) {
             if (reg_handles[r]) {
-                fprintf(out, "  %s=0x%08x", reg_names[r], read_reg_value(r));
+                fprintf(out, " %s=0x%08" PRIx64, reg_names[r], read_reg_value(r));
             } else {
-                fprintf(out, "  %s=???", reg_names[r]);
+                fprintf(out, " %s=???", reg_names[r]);
             }
-            if (r == REG_A3 || r == REG_SP) fprintf(out, "\n");
         }
+        fprintf(out, "\n  ret:");
+        for (int r = REG_V0; r <= REG_SP; r++) {
+            if (reg_handles[r]) {
+                fprintf(out, " %s=0x%08" PRIx64, reg_names[r], read_reg_value(r));
+            } else {
+                fprintf(out, " %s=???", reg_names[r]);
+            }
+        }
+        fprintf(out, "\n");
 
         for (int i = 0; i < MAX_STRING_ARGS; i++) {
             if (str_ok[i]) {
@@ -269,8 +349,9 @@ static void hook_exec_cb(unsigned int vcpu_index, void *udata)
 /* Translation callback                                               */
 /* ------------------------------------------------------------------ */
 
-static void tb_trans_cb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
+static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
+    (void)userdata;
     size_t n_insns = qemu_plugin_tb_n_insns(tb);
 
     for (size_t i = 0; i < n_insns; i++) {
@@ -293,13 +374,21 @@ static void tb_trans_cb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 /* vCPU init — cache register handles and allocate reusable buffers   */
 /* ------------------------------------------------------------------ */
 
-static void vcpu_init_cb(qemu_plugin_id_t id, unsigned int vcpu_index)
+static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
 {
+    (void)userdata;
     if (regs_initialized) return;
 
     /* Allocate reusable buffers */
     reg_buf = g_byte_array_sized_new(8);
     mem_buf = g_byte_array_sized_new(MAX_STRING_LEN);
+
+    select_arch_registers(target_name);
+    fprintf(stderr,
+            "[FAT-HOOK] Register profile for '%s': arg=%s,%s,%s,%s ret=%s ra=%s sp=%s\n",
+            target_name ? target_name : "(unknown)",
+            reg_names[REG_A0], reg_names[REG_A1], reg_names[REG_A2], reg_names[REG_A3],
+            reg_names[REG_V0], reg_names[REG_RA], reg_names[REG_SP]);
 
     GArray *regs = qemu_plugin_get_registers();
     if (!regs) {
@@ -314,13 +403,38 @@ static void vcpu_init_cb(qemu_plugin_id_t id, unsigned int vcpu_index)
     for (guint i = 0; i < regs->len; i++) {
         qemu_plugin_reg_descriptor *rd =
             &g_array_index(regs, qemu_plugin_reg_descriptor, i);
+        if (!rd->name) continue;
 
+        bool matched = false;
         for (int r = 0; r < REG_COUNT; r++) {
             if (strcmp(rd->name, reg_names[r]) == 0) {
                 reg_handles[r] = rd->handle;
-                fprintf(stderr, "[FAT-HOOK]   cached: %s (idx=%u)\n",
-                        rd->name, i);
+                matched = true;
             }
+        }
+        if (matched) {
+            fprintf(stderr, "[FAT-HOOK]   cached: %s (idx=%u)\n",
+                    rd->name, i);
+        }
+    }
+
+    /* Second pass: fill still-unresolved slots from fallback names. */
+    for (guint i = 0; i < regs->len; i++) {
+        qemu_plugin_reg_descriptor *rd =
+            &g_array_index(regs, qemu_plugin_reg_descriptor, i);
+        if (!rd->name) continue;
+
+        bool matched = false;
+        for (int r = 0; r < REG_COUNT; r++) {
+            if (!reg_handles[r] && reg_fallback_names[r] &&
+                strcmp(rd->name, reg_fallback_names[r]) == 0) {
+                reg_handles[r] = rd->handle;
+                matched = true;
+            }
+        }
+        if (matched) {
+            fprintf(stderr, "[FAT-HOOK]   cached fallback: %s (idx=%u)\n",
+                    rd->name, i);
         }
     }
 
@@ -356,14 +470,15 @@ static void vcpu_init_cb(qemu_plugin_id_t id, unsigned int vcpu_index)
             "\n"
             "[FAT-HOOK] *** DEGRADED MODE: ABI register names not found ***\n"
             "[FAT-HOOK] The '%s' target exposes %u register descriptors, but none\n"
-            "[FAT-HOOK] match the expected MIPS ABI names (a0-a3, v0, ra, sp).\n"
-            "[FAT-HOOK] This plugin currently only maps MIPS calling convention\n"
-            "[FAT-HOOK] registers. For other architectures, register name mapping\n"
-            "[FAT-HOOK] needs to be added.\n"
+            "[FAT-HOOK] match the expected names (%s %s %s %s, %s, %s, %s).\n"
+            "[FAT-HOOK] Supported profiles: MIPS (a0-a3, v0, ra, sp), ARM32\n"
+            "[FAT-HOOK] (r0-r3, lr, sp), AArch64 (x0-x3, x30/lr, sp).\n"
             "[FAT-HOOK]\n"
             "[FAT-HOOK] Hook hits will be logged with address and count only.\n"
             "\n",
-            target_name, target_reg_count);
+            target_name, target_reg_count,
+            reg_names[REG_A0], reg_names[REG_A1], reg_names[REG_A2], reg_names[REG_A3],
+            reg_names[REG_V0], reg_names[REG_RA], reg_names[REG_SP]);
     } else if (!all_regs) {
         /* Partial: some ABI names resolved, others didn't */
         fprintf(stderr,
@@ -384,8 +499,9 @@ static void vcpu_init_cb(qemu_plugin_id_t id, unsigned int vcpu_index)
 /* Exit callback                                                      */
 /* ------------------------------------------------------------------ */
 
-static void plugin_exit_cb(qemu_plugin_id_t id, void *udata)
+static void plugin_exit_cb(void *userdata)
 {
+    (void)userdata;
     FILE *out = log_file ? log_file : stderr;
 
     const char *mode = all_regs ? "full" : any_regs ? "partial" : "degraded";
@@ -396,18 +512,16 @@ static void plugin_exit_cb(qemu_plugin_id_t id, void *udata)
                 mode, resolved_count, REG_COUNT);
         for (int i = 0; i < num_hooks; i++) {
             if (i > 0) fprintf(out, ",");
-            fprintf(out, "{\"name\":\"%s\",\"addr\":\"0x%08lx\",\"hits\":%lu}",
-                    hooks[i].name, (unsigned long)hooks[i].address,
-                    (unsigned long)hooks[i].hit_count);
+            fprintf(out, "{\"name\":\"%s\",\"addr\":\"0x%08" PRIx64 "\",\"hits\":%" PRIu64 "}",
+                    hooks[i].name, hooks[i].address, hooks[i].hit_count);
         }
         fprintf(out, "]}\n");
     } else {
         fprintf(out, "\n[FAT-HOOK] === Summary (%s mode, %d/%d regs) ===\n",
                 mode, resolved_count, REG_COUNT);
         for (int i = 0; i < num_hooks; i++) {
-            fprintf(out, "[FAT-HOOK] %s (0x%08lx): %lu hits\n",
-                    hooks[i].name, (unsigned long)hooks[i].address,
-                    (unsigned long)hooks[i].hit_count);
+            fprintf(out, "[FAT-HOOK] %s (0x%08" PRIx64 "): %" PRIu64 " hits\n",
+                    hooks[i].name, hooks[i].address, hooks[i].hit_count);
         }
     }
 
@@ -470,8 +584,8 @@ static void parse_hook(const char *arg)
         }
     }
 
-    fprintf(stderr, "[FAT-HOOK] Registered: %s at 0x%08lx (string_args=0x%02x)\n",
-            hooks[num_hooks].name, (unsigned long)hooks[num_hooks].address,
+    fprintf(stderr, "[FAT-HOOK] Registered: %s at 0x%08" PRIx64 " (string_args=0x%02x)\n",
+            hooks[num_hooks].name, hooks[num_hooks].address,
             hooks[num_hooks].string_args_mask);
     num_hooks++;
 }
@@ -529,8 +643,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                 "  Usage: -plugin fat-hook.so,hook=0xADDR:name[:mX]\n");
     }
 
-    qemu_plugin_register_vcpu_init_cb(id, vcpu_init_cb);
-    qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans_cb);
+    qemu_plugin_register_vcpu_init_cb(id, vcpu_init_cb, NULL);
+    qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans_cb, NULL);
     qemu_plugin_register_atexit_cb(id, plugin_exit_cb, NULL);
 
     return 0;

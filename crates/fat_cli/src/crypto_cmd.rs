@@ -12,7 +12,9 @@ use crate::trust_boundary_cmd::{
 };
 use fat_package::keys::{find_ascii_hex_aes_keys, find_ms_publickeyblob_base64_blobs};
 use fat_taint::recon::r2;
-use fat_taint::recon::trust_boundary::{analyze_rootfs_with_progress, TrustBoundaryReport};
+use fat_taint::recon::trust_boundary::{
+    analyze_rootfs_with_progress, TrustBoundaryReport, ROOTFS_ELF_DIRS,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -144,6 +146,7 @@ struct DecompileTarget {
 
 const CRYPTO_PATTERNS: &[(&str, &str)] = &[
     // OpenSSL
+    ("RSA_public_decrypt", "asymmetric"),
     ("RSA_private_decrypt", "asymmetric"),
     ("RSA_public_encrypt", "asymmetric"),
     ("RSA_verify", "asymmetric"),
@@ -158,8 +161,16 @@ const CRYPTO_PATTERNS: &[(&str, &str)] = &[
     ("EVP_EncryptInit_ex", "symmetric"),
     ("EVP_DigestInit_ex", "hash"),
     ("EVP_DigestUpdate", "hash"),
+    ("EVP_DigestFinal_ex", "hash"),
     ("EVP_PKEY_sign", "asymmetric"),
+    ("EVP_PKEY_verify", "asymmetric"),
+    ("EVP_DigestVerifyInit", "asymmetric"),
+    ("EVP_DigestVerifyUpdate", "asymmetric"),
+    ("EVP_DigestVerifyFinal", "asymmetric"),
     ("EVP_VerifyFinal", "asymmetric"),
+    ("PEM_read_bio_PUBKEY", "asymmetric"),
+    ("PEM_read_PUBKEY", "asymmetric"),
+    ("PEM_read_bio_RSA_PUBKEY", "asymmetric"),
     ("DES_set_key", "symmetric"),
     ("DES_ecb_encrypt", "symmetric"),
     ("MD5_Init", "hash"),
@@ -261,12 +272,12 @@ fn classify_crypto(
 ) -> CryptoClassification {
     let mut evidence = Vec::new();
 
-    let has_verify = imports
-        .iter()
-        .any(|i| i.name.contains("Verify") || i.name.contains("verify"));
-    let has_decrypt = imports
-        .iter()
-        .any(|i| i.name.contains("decrypt") || i.name.contains("Decrypt"));
+    let has_verify = imports.iter().any(|i| {
+        i.name.contains("Verify") || i.name.contains("verify") || i.name == "RSA_public_decrypt"
+    });
+    let has_decrypt = imports.iter().any(|i| {
+        (i.name.contains("decrypt") || i.name.contains("Decrypt")) && i.name != "RSA_public_decrypt"
+    });
     let has_bulk_crypto = imports.iter().any(|i| i.category == "symmetric");
     let has_rsa = imports
         .iter()
@@ -967,62 +978,79 @@ fn validate_key_with_openssl(pem: &str, key_type: &str) -> bool {
     }
 }
 
+fn should_skip_rootfs_ancestor(ancestor: &Path) -> bool {
+    let basename = ancestor.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(basename, "bin" | "sbin" | "usr" | "lib") {
+        return true;
+    }
+    basename == "local"
+        && ancestor
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("usr")
+}
+
 pub(crate) fn infer_rootfs_context(file: &Path) -> Option<(PathBuf, String)> {
     let parent = file.parent()?;
+    // Canonicalize the target once so symlinked rootfs roots and symlinked
+    // binaries resolve to the real file when it exists on disk. Pure path
+    // callers (non-existent test paths) cleanly fall back to the lexical path.
+    let canonical_file = fs::canonicalize(file).ok();
     for ancestor in parent.ancestors() {
-        let basename = ancestor.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(basename, "bin" | "sbin" | "usr" | "lib") {
+        if ancestor == Path::new("/") {
+            continue;
+        }
+        if should_skip_rootfs_ancestor(ancestor) {
             continue;
         }
         let relative = file.strip_prefix(ancestor).ok()?;
-        let normalized = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+        let lexical = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+        let normalized = canonical_file
+            .as_deref()
+            .and_then(|canonical| canonical_rootfs_relative(canonical, ancestor))
+            .unwrap_or(lexical);
         if is_rootfs_binary_path(&normalized) {
-            return Some((ancestor.to_path_buf(), normalized));
+            let rootfs = if ancestor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                ancestor.to_path_buf()
+            };
+            return Some((rootfs, normalized));
         }
     }
     None
 }
 
-fn is_rootfs_binary_path(path: &str) -> bool {
-    [
-        "/bin/",
-        "/sbin/",
-        "/usr/bin/",
-        "/usr/sbin/",
-        "/usr/lib/",
-        "/lib/",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
+/// Resolve a canonicalized binary path against the canonicalized rootfs
+/// ancestor, returning a rootfs-relative path when the target stays inside it.
+fn canonical_rootfs_relative(canonical_file: &Path, ancestor: &Path) -> Option<String> {
+    let rootfs = if ancestor.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ancestor
+    };
+    let canonical_rootfs = fs::canonicalize(rootfs).ok()?;
+    let relative = canonical_file.strip_prefix(&canonical_rootfs).ok()?;
+    Some(format!(
+        "/{}",
+        relative.to_string_lossy().replace('\\', "/")
+    ))
 }
 
-fn is_elf(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+fn is_rootfs_binary_path(path: &str) -> bool {
+    let Some(relative) = path.strip_prefix('/') else {
         return false;
     };
-    use std::io::Read;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && magic == [0x7f, b'E', b'L', b'F']
+    ROOTFS_ELF_DIRS.iter().any(|dir| {
+        relative
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 pub(crate) fn collect_rootfs_elfs(rootfs: &Path) -> Vec<PathBuf> {
-    let mut elfs = Vec::new();
-    for dir in ["bin", "sbin", "usr/bin", "usr/sbin", "usr/lib", "lib"] {
-        let full = rootfs.join(dir);
-        if !full.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(full)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if path.is_file() && is_elf(path) {
-                elfs.push(path.to_path_buf());
-            }
-        }
-    }
-    elfs
+    fat_taint::recon::trust_boundary::collect_rootfs_elfs(rootfs)
 }
 
 fn scan_rootfs_key_reuse_with_progress(
@@ -1041,12 +1069,20 @@ fn scan_rootfs_key_reuse_with_progress(
 
     let elfs = collect_rootfs_elfs(rootfs);
     let total = elfs.len();
+    #[cfg(unix)]
+    let target_inode = {
+        use std::os::unix::fs::MetadataExt;
+        let target = rootfs.join(binary_path.trim_start_matches('/'));
+        std::fs::metadata(&target)
+            .ok()
+            .map(|metadata| metadata.ino())
+    };
     let mut seen_in: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (index, elf) in elfs.iter().enumerate() {
-        let Ok(relative) = elf.strip_prefix(rootfs) else {
-            continue;
+        let relative = match elf.strip_prefix(rootfs) {
+            Ok(relative) => format!("/{}", relative.to_string_lossy().replace('\\', "/")),
+            Err(_) => elf.to_string_lossy().into_owned(),
         };
-        let relative = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
         let reuse_note = if seen_in.is_empty() {
             None
         } else {
@@ -1059,6 +1095,17 @@ fn scan_rootfs_key_reuse_with_progress(
         progress.update_counter(index + 1, total, &relative, reuse_note.as_deref());
         if relative == binary_path {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if target_inode.is_some_and(|target| {
+                std::fs::metadata(elf)
+                    .ok()
+                    .is_some_and(|metadata| metadata.ino() == target)
+            }) {
+                continue;
+            }
         }
         let Ok(data) = std::fs::read(elf) else {
             continue;
@@ -1317,6 +1364,14 @@ impl CryptoCommandMode {
     }
 }
 
+fn inferred_rootfs_for_cli(file: &Path, no_rootfs: bool) -> Option<(PathBuf, String)> {
+    if no_rootfs {
+        None
+    } else {
+        infer_rootfs_context(file)
+    }
+}
+
 fn crypto_stage_total(has_rootfs: bool, has_export: bool) -> usize {
     3 + if has_rootfs { 2 } else { 0 } + if has_export { 1 } else { 0 }
 }
@@ -1326,6 +1381,7 @@ pub fn run(
     json_output: bool,
     output_dir: Option<&Path>,
     full: bool,
+    no_rootfs: bool,
     mode: CryptoCommandMode,
 ) -> DynResult<()> {
     if !file.is_file() {
@@ -1336,7 +1392,7 @@ pub fn run(
         eprintln!("Crypto analysis: {}", file.display());
     }
 
-    let inferred_rootfs = infer_rootfs_context(file);
+    let inferred_rootfs = inferred_rootfs_for_cli(file, no_rootfs);
     let stage_total = crypto_stage_total(inferred_rootfs.is_some(), output_dir.is_some());
     let mut progress = CryptoProgress::new(mode.progress_label(), file, json_output);
     let report = analyze_crypto_with_progress_inner(
@@ -2801,5 +2857,258 @@ return var_ah;
             "expected linked-path rationale: {:?}",
             context.why
         );
+    }
+
+    // ── infer_rootfs_context / collect_rootfs_elfs ─────────────────────
+
+    #[test]
+    fn test_infer_rootfs_context_for_usr_local_bin() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("/tmp/asus-rootfs/usr/local/bin/flasher")),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/bin/flasher".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_for_usr_local_lib_nested() {
+        assert_eq!(
+            infer_rootfs_context(Path::new(
+                "/tmp/asus-rootfs/usr/local/lib/compmanager/libcompcpld.so.13.15.0"
+            )),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/lib/compmanager/libcompcpld.so.13.15.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_keeps_rootfs_named_local() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("/tmp/local/bin/httpd")),
+            Some((PathBuf::from("/tmp/local"), "/bin/httpd".into()))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_for_relative_usr_local_path() {
+        assert_eq!(
+            infer_rootfs_context(Path::new("usr/local/bin/flasher")),
+            Some((PathBuf::from("."), "/usr/local/bin/flasher".into()))
+        );
+    }
+
+    #[test]
+    fn test_infer_rootfs_context_skips_host_root() {
+        assert!(infer_rootfs_context(Path::new("/usr/local/bin/brew")).is_none());
+        assert!(infer_rootfs_context(Path::new("/usr/bin/ls")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_infer_rootfs_context_resolves_symlink_within_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let real = rootfs.join("usr/local/lib/libcompcpld.so.13.15.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        let nested = rootfs.join("usr/local/lib/compmanager");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = nested.join("libcompcpld.so.13.15.0");
+        std::os::unix::fs::symlink("../libcompcpld.so.13.15.0", &link).unwrap();
+
+        assert_eq!(
+            infer_rootfs_context(&link),
+            Some((
+                rootfs.to_path_buf(),
+                "/usr/local/lib/libcompcpld.so.13.15.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_no_rootfs_disables_rootfs_inference() {
+        let file = Path::new("/tmp/asus-rootfs/usr/local/bin/flasher");
+        assert!(inferred_rootfs_for_cli(file, true).is_none());
+        assert_eq!(
+            inferred_rootfs_for_cli(file, false),
+            Some((
+                PathBuf::from("/tmp/asus-rootfs"),
+                "/usr/local/bin/flasher".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_collect_rootfs_elfs_includes_usr_local_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let expected = [
+            "usr/local/bin/flasher",
+            "usr/local/sbin/helper",
+            "usr/local/lib/libflash.so.13.37.0",
+            "usr/local/lib/compmanager/libcompcpld.so.13.15.0",
+        ];
+        for relative in expected {
+            let path = rootfs.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        }
+        std::fs::write(rootfs.join("usr/local/bin/script.sh"), b"#!/bin/sh\n").unwrap();
+
+        let elfs = collect_rootfs_elfs(rootfs);
+        let found: std::collections::HashSet<String> = elfs
+            .iter()
+            .map(|path| {
+                path.strip_prefix(rootfs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        for relative in expected {
+            assert!(
+                found.contains(relative),
+                "expected {relative} in collected elfs: {found:?}"
+            );
+        }
+        assert!(!found.contains("usr/local/bin/script.sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_rootfs_elfs_prefers_real_file_over_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path();
+        let real = rootfs.join("usr/local/lib/libflash.so.13.37.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+        let bin_dir = rootfs.join("usr/local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink("../lib/libflash.so.13.37.0", bin_dir.join("alias")).unwrap();
+
+        let elfs = collect_rootfs_elfs(rootfs);
+        let found: std::collections::HashSet<String> = elfs
+            .iter()
+            .map(|path| {
+                path.strip_prefix(rootfs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(found.contains("usr/local/lib/libflash.so.13.37.0"));
+        assert!(!found.contains("usr/local/bin/alias"));
+    }
+
+    // ── OpenSSL verification patterns ──────────────────────────────────
+
+    #[test]
+    fn test_classify_imports_openssl_verify_and_public_decrypt_symbols() {
+        let imports = vec![
+            Import {
+                name: "RSA_public_decrypt".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify_init".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyInit".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyUpdate".into(),
+            },
+            Import {
+                name: "EVP_DigestVerifyFinal".into(),
+            },
+            Import {
+                name: "EVP_DigestFinal_ex".into(),
+            },
+            Import {
+                name: "PEM_read_bio_PUBKEY".into(),
+            },
+            Import {
+                name: "PEM_read_PUBKEY".into(),
+            },
+            Import {
+                name: "PEM_read_bio_RSA_PUBKEY".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 10);
+        let category_of = |name: &str| {
+            classified
+                .iter()
+                .find(|item| item.name == name)
+                .map(|item| item.category.as_str())
+        };
+        for name in [
+            "RSA_public_decrypt",
+            "EVP_PKEY_verify_init",
+            "EVP_PKEY_verify",
+            "EVP_DigestVerifyInit",
+            "EVP_DigestVerifyUpdate",
+            "EVP_DigestVerifyFinal",
+            "PEM_read_bio_PUBKEY",
+            "PEM_read_PUBKEY",
+            "PEM_read_bio_RSA_PUBKEY",
+        ] {
+            assert_eq!(category_of(name), Some("asymmetric"), "symbol {name}");
+        }
+        assert_eq!(category_of("EVP_DigestFinal_ex"), Some("hash"));
+    }
+
+    #[test]
+    fn test_classify_crypto_libflash_signature_verifier() {
+        let imports = vec![
+            Import {
+                name: "EVP_PKEY_verify_init".into(),
+            },
+            Import {
+                name: "EVP_PKEY_verify".into(),
+            },
+            Import {
+                name: "PEM_read_bio_PUBKEY".into(),
+            },
+            Import {
+                name: "EVP_DigestInit_ex".into(),
+            },
+            Import {
+                name: "EVP_DigestUpdate".into(),
+            },
+            Import {
+                name: "EVP_DigestFinal_ex".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 6);
+        let class = classify_crypto(&classified, &[], &Some("OpenSSL".into()));
+        assert_eq!(class.role, "signature-verifier");
+    }
+
+    #[test]
+    fn test_classify_crypto_flasher_public_decrypt_role() {
+        let imports = vec![
+            Import {
+                name: "RSA_public_decrypt".into(),
+            },
+            Import {
+                name: "SHA1_Init".into(),
+            },
+            Import {
+                name: "RSA_size".into(),
+            },
+        ];
+        let classified = classify_imports(&imports);
+        assert_eq!(classified.len(), 3);
+        let class = classify_crypto(&classified, &[], &Some("OpenSSL".into()));
+        assert_eq!(class.role, "signature-verifier");
+        assert!(class.evidence[0].contains("verification but no decryption"));
     }
 }

@@ -68,7 +68,7 @@ pub fn launch_native_system_with(
                 &spec.qemu_binary,
                 format!(
                     "instrumentation plugin not found: {} — build it with: \
-                     cc -shared -fPIC -o fat-hook.so scripts/fat-hook-plugin.c \
+                     mkdir -p ~/.fat && cc -shared -fPIC -o ~/.fat/fat-hook.so scripts/fat-hook-plugin.c \
                      $(pkg-config --cflags glib-2.0) -I$(brew --prefix)/include \
                      -undefined dynamic_lookup",
                     instrumentation.plugin_path.display()
