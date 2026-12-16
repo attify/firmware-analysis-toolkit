@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
@@ -23,25 +23,9 @@ use fat_core::staging::{StagingManifest, StagingStrategy};
 use fat_core::target_model::TargetModel;
 use fat_core::targets::derive_target_id;
 
-// Keep both sockets alive for as long as the returned guard lives: the client's ephemeral
-// local port stays reserved with no listener on it, so the runtime probe gets connect-refused.
-struct NoListenerPort {
-    _listener: TcpListener,
-    _client: TcpStream,
-    port: u16,
-}
-
-fn no_listener_port() -> NoListenerPort {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
-    let client =
-        TcpStream::connect(listener.local_addr().expect("listener addr")).expect("loopback client");
-    let port = client.local_addr().expect("client addr").port();
-    NoListenerPort {
-        _listener: listener,
-        _client: client,
-        port,
-    }
-}
+#[path = "../support/port.rs"]
+mod port;
+use port::no_listener_port;
 
 fn service_launch_manifest(name: &str, pid: u32, command: &str, port: u16) -> String {
     let uri = format!("http://127.0.0.1:{port}");
