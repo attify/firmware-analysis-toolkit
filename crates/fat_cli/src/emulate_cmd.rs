@@ -1069,8 +1069,8 @@ fn rebind_stopped_bmc_session_plan(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((plan, 1)),
         Err(error) => {
             return Err(format!(
-                "cannot read native BMC session {}: {error}",
-                plan.session.session_id
+                "cannot read native BMC session record ({kind:?})",
+                kind = error.kind()
             )
             .into());
         }
@@ -1079,8 +1079,8 @@ fn rebind_stopped_bmc_session_plan(
         .read_runs(existing.session_id.as_str())
         .map_err(|error| {
             format!(
-                "cannot read native BMC session {} runs: {error}",
-                existing.session_id
+                "cannot read native BMC session runs ({kind:?})",
+                kind = error.kind()
             )
         })?;
     let Some(max_sequence) = runs.iter().map(|run| run.sequence_in_session).max() else {
@@ -1104,15 +1104,12 @@ fn rebind_stopped_bmc_session_plan(
                 && live.state != crate::emulate_list::ProcessState::Stale
         })
     {
-        return Err(staging_conflict_error(project_dir, &plan, &existing, latest).into());
+        return Err(staging_conflict_error(project_dir, &plan, latest).into());
     }
 
-    let sequence = max_sequence.checked_add(1).ok_or_else(|| {
-        format!(
-            "native BMC session {} run sequence overflows at {max_sequence}",
-            existing.session_id
-        )
-    })?;
+    let sequence = max_sequence
+        .checked_add(1)
+        .ok_or_else(|| format!("native BMC run sequence overflows at {max_sequence}"))?;
     let mut rebound = rebind_plan_to_existing_session(
         plan,
         existing.project_id.as_str(),
@@ -1138,17 +1135,13 @@ fn rebind_stopped_bmc_session_plan(
 fn staging_conflict_error(
     project_dir: &Path,
     plan: &fat_emulate::EmulationPlan,
-    existing: &fat_core::sessions::SessionRecord,
     latest: &fat_core::runs::RunRecord,
 ) -> String {
     let mut staging_plan = plan.clone();
     staging_plan.run.record.run_id = latest.run_id.clone();
     let staging_root = runtime_staging_root(project_dir, &staging_plan);
     format!(
-        "session {} (requested '{}') has live native BMC run {} staging at {}; run `fat emulate --stop` or pass a fresh --session-id",
-        existing.session_id,
-        plan.requested_session_id,
-        latest.run_id,
+        "a live native BMC run still owns staging at {}; run `fat emulate --stop` or pass a fresh --session-id",
         staging_root.display(),
     )
 }
@@ -4213,11 +4206,8 @@ fn native_bmc_staging_conflict_error(
     path: &Path,
 ) -> DiagnosticRecord {
     let detail = format!(
-        "staging at {} for session {} (requested '{}', run {}) already exists; use a fresh --session-id or `fat emulate --gc` to prune stopped-run staging",
+        "staging at {} already exists; pass a fresh --session-id or run `fat emulate --gc` to prune stopped-run staging",
         path.display(),
-        plan.session.session_id,
-        plan.requested_session_id,
-        plan.run.record.run_id,
     );
     DiagnosticRecord::new(
         plan.run.record.run_id.clone(),
@@ -4757,7 +4747,11 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains(plan.session.session_id.as_str()));
+        assert!(!error.contains(plan.session.session_id.as_str()), "{error}");
+        assert!(
+            !error.contains(plan.requested_session_id.as_str()),
+            "{error}"
+        );
         assert!(error.contains(
             runtime_staging_root(project.path(), &plan)
                 .display()
@@ -4782,6 +4776,7 @@ mod tests {
         let store = RuntimeStore::open(project.path()).unwrap();
         let plan = native_bmc_plan("demo-corrupt");
         let session_id = plan.session.session_id.clone();
+        let requested_id = plan.requested_session_id.clone();
         store.write_session(&plan.session).unwrap();
         std::fs::write(store.session_path(session_id.as_str()), b"{bad json").unwrap();
 
@@ -4789,8 +4784,10 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("cannot read"));
-        assert!(error.contains(session_id.as_str()));
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains("InvalidData"), "{error}");
+        assert!(!error.contains(session_id.as_str()), "{error}");
+        assert!(!error.contains(requested_id.as_str()), "{error}");
     }
 
     #[test]
@@ -4798,6 +4795,8 @@ mod tests {
         let project = tempdir().unwrap();
         let store = RuntimeStore::open(project.path()).unwrap();
         let plan = native_bmc_plan("demo-overflow");
+        let session_id = plan.session.session_id.clone();
+        let requested_id = plan.requested_session_id.clone();
         let run = fat_core::runs::RunRecord::new(
             plan.session.session_id.clone(),
             plan.recipe.recipe_id.clone(),
@@ -4815,18 +4814,33 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("overflow"));
+        assert!(error.contains("overflow"), "{error}");
+        assert!(!error.contains(session_id.as_str()), "{error}");
+        assert!(!error.contains(requested_id.as_str()), "{error}");
     }
 
     #[test]
     fn native_bmc_staging_conflict_names_path_and_recovery() {
         let plan = native_bmc_plan("demo-conflict");
-        let path = std::path::Path::new("/staging/demo-conflict/run/flash.bin");
+        let path = std::path::Path::new(
+            "/staging/stgsess-0123456789abcdef/stgrun-fedcba9876543210/flash.bin",
+        );
         let diagnostic = native_bmc_staging_conflict_error(&plan, path);
         assert!(diagnostic.summary.contains(&path.display().to_string()));
-        assert!(diagnostic
-            .summary
-            .contains(plan.session.session_id.as_str()));
+        assert!(
+            !diagnostic
+                .summary
+                .contains(plan.session.session_id.as_str()),
+            "{}",
+            diagnostic.summary
+        );
+        assert!(
+            !diagnostic
+                .summary
+                .contains(plan.requested_session_id.as_str()),
+            "{}",
+            diagnostic.summary
+        );
         assert!(diagnostic.summary.contains("--session-id"));
         assert!(diagnostic.summary.contains("--gc"));
     }
