@@ -30,6 +30,11 @@
 
 ### Changed
 
+- `emulate` and `fat doctor` check prerequisites for the selected backend mode:
+  managed-bundle assets are verified, the system kernel directory and digest
+  are checked, qemu-direct launch tools are separated from boot readiness, and
+  docker-native is reported without a CLI launch adapter.
+
 - `preflight` reports embedded BMC profile IDs on an exact input hash match,
   but selecting an embedded profile still requires `--pack`; backend ranking
   is unchanged.

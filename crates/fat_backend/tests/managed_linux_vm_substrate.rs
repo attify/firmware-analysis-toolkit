@@ -67,6 +67,47 @@ fn managed_linux_vm_reports_missing_bundle_inputs_as_unavailable() {
 }
 
 #[test]
+fn managed_linux_vm_rejects_empty_bundle_assets() {
+    let tempdir = make_temp_dir("managed-linux-vm-empty-assets");
+    let bundle_dir = tempdir.path().join("bundle");
+    fs::create_dir_all(&bundle_dir).expect("bundle dir");
+    fs::write(bundle_dir.join("base-image.qcow2"), b"").expect("empty base image");
+    fs::write(bundle_dir.join("guest-agent"), b"").expect("empty guest agent");
+
+    let contract = fat_backend::managed_linux_vm::inspect_managed_linux_vm_bundle(bundle_dir, "v1")
+        .expect_err("empty bundle assets must not pass inspection");
+
+    assert_eq!(contract.health.status, BackendSubstrateStatus::Unavailable);
+    assert!(
+        contract.health.detail.contains("base-image.qcow2 is empty"),
+        "{}",
+        contract.health.detail
+    );
+    assert!(
+        contract.health.detail.contains("guest-agent is empty"),
+        "{}",
+        contract.health.detail
+    );
+}
+
+#[test]
+fn managed_linux_vm_accepts_nonempty_bundle_assets_without_exec_bit() {
+    let tempdir = make_temp_dir("managed-linux-vm-usable-assets");
+    let bundle_dir = tempdir.path().join("bundle");
+    fs::create_dir_all(&bundle_dir).expect("bundle dir");
+    // Plain fs::write leaves both files non-executable; that is a usable
+    // bundle for inspection, unlike zero-byte placeholders.
+    fs::write(bundle_dir.join("base-image.qcow2"), b"image").expect("base image");
+    fs::write(bundle_dir.join("guest-agent"), b"agent").expect("guest agent");
+
+    let bundle =
+        fat_backend::managed_linux_vm::inspect_managed_linux_vm_bundle(bundle_dir.clone(), "v1")
+            .expect("usable bundle");
+    assert_eq!(bundle.base_image, bundle_dir.join("base-image.qcow2"));
+    assert_eq!(bundle.guest_agent, bundle_dir.join("guest-agent"));
+}
+
+#[test]
 fn managed_linux_vm_prepares_upstream_firmae_without_bundle_stubs() {
     let tempdir = make_temp_dir("managed-linux-vm-upstream-prepare");
     let bundle_dir = tempdir.path().join("bundle");

@@ -688,6 +688,18 @@ pub fn run(strict: bool, json: bool) -> DynResult<()> {
     let palette = crate::style::Palette::stdout();
     let tool_findings = probe_external_tools();
     let kernel_dir = check_system_kernel_dir();
+    // Only catalog facts cross into the backend check: the CLI owns loading
+    // the verified kernel catalog, the backend owns the env/asset inspection.
+    let kernel_profiles = fat_emulate::kernel_catalog::load_embedded_kernel_catalog()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|profile| fat_backend::model::KernelAssetProfile {
+            image_hint: profile.image_hint,
+            managed_bundle_id: profile.managed_bundle_id,
+            artifact_digest: profile.artifact_digest,
+        })
+        .collect::<Vec<_>>();
+    let kernel_prereqs = fat_backend::model::system_kernel_prerequisites(&kernel_profiles);
     let version = version_check();
     let data_dir = check_data_dir();
     let kernel_dir_hint = kernel_dir_remediation_hint();
@@ -723,6 +735,7 @@ pub fn run(strict: bool, json: bool) -> DynResult<()> {
             system_kernel_dir: KernelDirCheck {
                 status: kernel_dir,
                 hint: kernel_dir_hint,
+                prerequisites: kernel_prereqs.clone(),
             },
             version,
             data_dir,
@@ -825,6 +838,7 @@ pub fn run(strict: bool, json: bool) -> DynResult<()> {
             &version,
             &data_dir,
             kernel_dir_hint.as_deref(),
+            &kernel_prereqs,
         ));
 
         if !report.diagnostics.is_empty() {
@@ -915,6 +929,7 @@ pub fn run(strict: bool, json: bool) -> DynResult<()> {
             &version,
             &data_dir,
             kernel_dir_hint.as_deref(),
+            &kernel_prereqs,
         ) {
             println!("{line}");
         }
@@ -1013,8 +1028,8 @@ struct VersionCheck {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum KernelDirStatus {
-    /// The variable is unset; informational only — system-mode emulation
-    /// refuses to launch later without it.
+    /// The variable is unset; informational only — a verified managed bundle
+    /// can supply the kernel instead.
     Unset,
     /// The configured directory exists and the kernel catalog loaded.
     Ok { path: String, profiles: usize },
@@ -1029,6 +1044,10 @@ struct KernelDirCheck {
     #[serde(flatten)]
     status: KernelDirStatus,
     hint: Option<String>,
+    /// Usable-asset and digest/managed-store checks for native system mode.
+    /// These do not apply to the other emulation modes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prerequisites: Vec<BackendCheckRecord>,
 }
 
 /// Verdict of the data-dir doctor check: where FAT stores profiles and
@@ -1233,6 +1252,7 @@ fn environment_lines(
     version: &VersionCheck,
     data_dir: &DataDirStatus,
     hint: Option<&str>,
+    kernel_prereqs: &[BackendCheckRecord],
 ) -> Vec<String> {
     let mut lines = vec![palette.heading("Environment")];
     match &version.status {
@@ -1259,7 +1279,7 @@ fn environment_lines(
             palette.dot_muted(),
             palette.code("FAT_SYSTEM_KERNEL_DIR"),
             palette.muted(format!(
-                "unset — system-mode emulation will refuse until it is configured{hint_note}"
+                "unset — system mode needs this directory or a verified managed bundle{hint_note}"
             )),
         )),
         KernelDirStatus::Ok { path, profiles } => lines.push(format!(
@@ -1284,6 +1304,25 @@ fn environment_lines(
                 "kernel catalog failed to load: {error}{hint_note}"
             )),
         )),
+    }
+    // Inventory is reported above; here only the actionable kernel inputs.
+    for check in kernel_prereqs.iter().filter(|check| {
+        matches!(
+            check.subject.as_str(),
+            "kernel-asset" | "kernel-digest" | "managed-kernel-bundle"
+        )
+    }) {
+        let glyph = if check.passed {
+            palette.dot_ok()
+        } else {
+            palette.dot_bad()
+        };
+        lines.push(format!(
+            "{} {}  {}",
+            glyph,
+            palette.code(&check.subject),
+            palette.muted(&check.detail)
+        ));
     }
     match data_dir {
         DataDirStatus::EnvSet {
@@ -1414,6 +1453,29 @@ mod tests {
             classify_kernel_dir(None, false, Ok(0)),
             KernelDirStatus::Unset
         );
+    }
+
+    #[test]
+    fn environment_lines_unset_kernel_dir_allows_a_verified_bundle() {
+        let palette = crate::style::Palette::stdout_with_color(Some("never"));
+        let version = VersionCheck {
+            build_version: "test",
+            status: VersionCheckStatus::Skipped,
+        };
+        let lines = environment_lines(
+            &palette,
+            &KernelDirStatus::Unset,
+            &version,
+            &DataDirStatus::Unavailable,
+            None,
+            &[],
+        );
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("system mode needs this directory or a verified managed bundle"),
+            "{joined}"
+        );
+        assert!(!joined.contains("will refuse"), "{joined}");
     }
 
     #[test]
