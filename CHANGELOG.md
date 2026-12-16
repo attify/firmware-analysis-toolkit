@@ -4,6 +4,9 @@
 
 ### Added
 
+- An opt-in, offline fixture checks Linux guest boot and loopback HTTP readiness
+  with operator-supplied, hash-pinned kernel and static BusyBox inputs.
+
 - `audit shell --rootfs` runs the built-in shell sink profile and the shell
   taint pass over the same tree, then joins every sink hit with the
   source-to-sink flows that end on its file, line, and family. Sink-only hits

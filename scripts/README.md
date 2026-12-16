@@ -13,6 +13,7 @@ binary and runtime-data ZIPs include scripts declared in
 | Source for the embedded MIPSEL startup helper | `fat-init-trampoline-mipsel.S` |
 | Kernel builds and input verification | `fat-kernel-build.sh`, `fat-kernel-verify-source.sh` |
 | User-supplied emulation asset verification | `verify-external-assets.py` |
+| Opt-in real Linux boot + HTTP readiness fixture | `fat-linux-boot-http-fixture.sh` (see [fixture notes](../tests/fixtures/fat-linux-boot-http-fixture.md)) |
 | Dependency license reports | `generate-third-party-licenses.sh`, `sanitize-cargo-about.py`, `check-third-party-license-determinism.sh` |
 
 Start with `./scripts/install.sh --help` for installation options. The KUnit
