@@ -555,6 +555,13 @@ fn launch_session(
     let mut attempt_trace = plan.selection_trace.attempts.clone();
     let attempt_order = substrate_preference.default_order();
     let mut attempt_sequence = 1u32;
+    if bmc_requested {
+        // A stopped native BMC run keeps its staging for history. Rebind once,
+        // before any record for this launch exists.
+        let (rebound, sequence) = rebind_stopped_bmc_session_plan(project_dir, store, plan)?;
+        plan = rebound;
+        attempt_sequence = sequence;
+    }
 
     loop {
         // Re-apply pack overrides each iteration: substrate fallback / repair
@@ -688,6 +695,7 @@ fn launch_session(
                 &existing_session.run_ids,
                 current_run_id.as_str(),
                 attempt_sequence + 1,
+                RunOrigin::Fallback,
             );
             update_attempt_state(
                 &mut attempt_trace,
@@ -918,6 +926,7 @@ fn build_repair_retry_plan(
         &existing_session.run_ids,
         previous_run_id,
         next_sequence,
+        RunOrigin::Fallback,
     );
     rebound.rehosting_recipe = project_rehosting_recipe_for_plan(
         existing_session.target_id.as_str(),
@@ -1009,6 +1018,7 @@ fn rebind_plan_to_existing_session(
     existing_run_ids: &[String],
     previous_run_id: &str,
     sequence_in_session: u32,
+    origin: RunOrigin,
 ) -> fat_emulate::EmulationPlan {
     plan.session.project_id = project_id.to_string();
     plan.session.target_id = target_id.to_string();
@@ -1021,7 +1031,7 @@ fn rebind_plan_to_existing_session(
         plan.strategy.selected.backend_id.clone(),
         plan.strategy.selected.substrate,
         sequence_in_session,
-        RunOrigin::Fallback,
+        origin,
     )
     .with_derived_from_run_id(previous_run_id.to_string())
     .with_goal_progress_delta(GoalProgressDelta::new(
@@ -1044,6 +1054,103 @@ fn rebind_plan_to_existing_session(
         .unwrap_or(plan.requested_session_id.as_str())
         .to_string();
     plan
+}
+
+/// A stopped native BMC run retains immutable, per-run staging. Reusing the
+/// same requested session id must move to a fresh run so no earlier record or
+/// staged file is overwritten. A recorded live process is never rebound.
+fn rebind_stopped_bmc_session_plan(
+    project_dir: &Path,
+    store: &RuntimeStore,
+    plan: fat_emulate::EmulationPlan,
+) -> DynResult<(fat_emulate::EmulationPlan, u32)> {
+    let existing = match store.read_session(plan.session.session_id.as_str()) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((plan, 1)),
+        Err(error) => {
+            return Err(format!(
+                "cannot read native BMC session {}: {error}",
+                plan.session.session_id
+            )
+            .into());
+        }
+    };
+    let runs = store
+        .read_runs(existing.session_id.as_str())
+        .map_err(|error| {
+            format!(
+                "cannot read native BMC session {} runs: {error}",
+                existing.session_id
+            )
+        })?;
+    let Some(max_sequence) = runs.iter().map(|run| run.sequence_in_session).max() else {
+        return Ok((plan, 1));
+    };
+    let latest = runs
+        .iter()
+        .filter(|run| {
+            run.backend_driver == "qemu-direct"
+                && run.substrate_kind == fat_core::runs::SubstrateKind::NativeHost
+        })
+        .max_by_key(|run| run.sequence_in_session);
+    let Some(latest) = latest else {
+        return Ok((plan, 1));
+    };
+
+    if crate::emulate_list::collect_live_runs(store)?
+        .iter()
+        .any(|live| {
+            live.session.session_id == existing.session_id
+                && live.state != crate::emulate_list::ProcessState::Stale
+        })
+    {
+        return Err(staging_conflict_error(project_dir, &plan, &existing, latest).into());
+    }
+
+    let sequence = max_sequence.checked_add(1).ok_or_else(|| {
+        format!(
+            "native BMC session {} run sequence overflows at {max_sequence}",
+            existing.session_id
+        )
+    })?;
+    let mut rebound = rebind_plan_to_existing_session(
+        plan,
+        existing.project_id.as_str(),
+        existing.target_id.as_str(),
+        existing.session_id.as_str(),
+        existing.requested_session_id.as_deref(),
+        &existing.run_ids,
+        latest.run_id.as_str(),
+        sequence,
+        RunOrigin::Manual,
+    );
+    rebound.selection_trace = SelectionTrace::new(
+        existing.project_id.clone(),
+        existing.target_id.clone(),
+        existing.session_id.clone(),
+        rebound.run.record.run_id.clone(),
+    )
+    .with_preference(rebound.selection_trace.preference)
+    .with_attempts(rebound.selection_trace.attempts.clone());
+    Ok((rebound, sequence))
+}
+
+fn staging_conflict_error(
+    project_dir: &Path,
+    plan: &fat_emulate::EmulationPlan,
+    existing: &fat_core::sessions::SessionRecord,
+    latest: &fat_core::runs::RunRecord,
+) -> String {
+    let mut staging_plan = plan.clone();
+    staging_plan.run.record.run_id = latest.run_id.clone();
+    let staging_root = runtime_staging_root(project_dir, &staging_plan);
+    format!(
+        "session {} (requested '{}') has live native BMC run {} staging at {}; run `fat emulate --stop` or pass a fresh --session-id",
+        existing.session_id,
+        plan.requested_session_id,
+        latest.run_id,
+        staging_root.display(),
+    )
 }
 
 fn update_attempt_state(
@@ -1119,8 +1226,10 @@ fn persist_plan_execution_records(
     )
     .with_summary(if attempt_sequence == 1 {
         "initial launch attempt registered".to_string()
-    } else {
+    } else if plan.run.record.origin == RunOrigin::Fallback {
         format!("fallback launch attempt {attempt_sequence} registered")
+    } else {
+        format!("restart launch attempt {attempt_sequence} registered")
     });
     let readiness = build_readiness_report(
         project_record,
@@ -3279,7 +3388,14 @@ fn launch_native_system_session(
             &blueprint.launch,
             bmc,
         )
-        .map_err(|error| native_system_preparation_error(&plan, error.to_string()))
+        .map_err(|error| {
+            if let Some(conflict) = error.downcast_ref::<crate::bmc_emulate::StagingAlreadyExists>()
+            {
+                native_bmc_staging_conflict_error(&plan, &conflict.0)
+            } else {
+                native_system_preparation_error(&plan, error.to_string())
+            }
+        })
     } else {
         materialize_native_system_boot_assets(project_dir, &plan, &blueprint, probe)
     };
@@ -4072,6 +4188,7 @@ fn native_system_preparation_error(
     plan: &fat_emulate::EmulationPlan,
     detail: impl Into<String>,
 ) -> DiagnosticRecord {
+    let detail = detail.into();
     DiagnosticRecord::new(
         plan.run.record.run_id.clone(),
         DiagnosticPhase::Preparation,
@@ -4081,12 +4198,42 @@ fn native_system_preparation_error(
         DiagnosticSeverity::High,
         DiagnosticConfidence::High,
         DiagnosticActionability::RequiresSubstrateFix,
-        format!("fat-emulate: {}", detail.into()),
+        format!("fat-emulate: {detail}"),
         Vec::new(),
         Vec::new(),
         vec![
             "inspect the staged system boot assets".to_string(),
             "verify the extraction manifest rootfs and selected kernel inputs".to_string(),
+        ],
+    )
+}
+
+fn native_bmc_staging_conflict_error(
+    plan: &fat_emulate::EmulationPlan,
+    path: &Path,
+) -> DiagnosticRecord {
+    let detail = format!(
+        "staging at {} for session {} (requested '{}', run {}) already exists; use a fresh --session-id or `fat emulate --gc` to prune stopped-run staging",
+        path.display(),
+        plan.session.session_id,
+        plan.requested_session_id,
+        plan.run.record.run_id,
+    );
+    DiagnosticRecord::new(
+        plan.run.record.run_id.clone(),
+        DiagnosticPhase::Preparation,
+        DiagnosticOwner::BackendDriver,
+        DiagnosticClass::PreparationFailed,
+        Some("native-host-system-assets".to_string()),
+        DiagnosticSeverity::High,
+        DiagnosticConfidence::High,
+        DiagnosticActionability::RequiresSubstrateFix,
+        format!("fat-emulate: {detail}"),
+        Vec::new(),
+        Vec::new(),
+        vec![
+            "use a fresh --session-id for a new run".to_string(),
+            "prune stopped-run staging with `fat emulate --gc`".to_string(),
         ],
     )
 }
@@ -4493,8 +4640,9 @@ mod tests {
         assemble_native_system_partitions, docker_ext2_args, final_pack_capability_report,
         locate_native_system_rootfs, materialize_native_system_guest_adaptations,
         materialize_native_system_recipe_transforms, missing_kernel_asset,
-        native_system_init_handoff_candidates, native_system_preinit_script,
-        native_system_script_init, sha256_file_hex, validate_ext2_builder_image,
+        native_bmc_staging_conflict_error, native_system_init_handoff_candidates,
+        native_system_preinit_script, native_system_script_init, rebind_stopped_bmc_session_plan,
+        runtime_staging_root, sha256_file_hex, validate_ext2_builder_image,
         verify_native_system_kernel_identity, LogicalSubstrateKind,
     };
     use fat_core::rehosting_pack::PackPartitionRole;
@@ -4504,6 +4652,9 @@ mod tests {
         RecipeFilesystemTransform, RecipeGuestAdaptations, RecipeNetworkConfig,
         RecipePartitionMaterialization, RehostingRecipe,
     };
+    use fat_core::runs::{RunOrigin, RunStatus};
+    use fat_core::runtime_store::RuntimeStore;
+    use fat_core::sessions::SessionStatus;
     use fat_emulate::system_runner::SystemInitPlan;
     use fat_extract::manifest::{ExtractedFilesystemTree, ExtractionManifest};
     use tempfile::tempdir;
@@ -4517,6 +4668,167 @@ mod tests {
             SubstratePreference::SystemFirst,
             SubstrateKind::System,
         )
+    }
+
+    fn native_bmc_plan(requested: &str) -> fat_emulate::EmulationPlan {
+        let mut plan = fat_emulate::EmulationPlan::new(requested, "qemu-direct", vec![])
+            .expect("qemu-direct plan should be buildable");
+        plan.strategy.selected.backend_id = "qemu-direct".to_string();
+        plan.strategy.selected.substrate = fat_core::runs::SubstrateKind::NativeHost;
+        plan.run.record.backend_driver = "qemu-direct".to_string();
+        plan.run.record.substrate_kind = fat_core::runs::SubstrateKind::NativeHost;
+        plan
+    }
+
+    #[test]
+    fn stopped_native_bmc_session_restarts_with_a_fresh_run_and_staging() {
+        let project = tempdir().unwrap();
+        let store = RuntimeStore::open(project.path()).unwrap();
+        let plan = native_bmc_plan("demo");
+        let first = plan.run.record.clone().with_status(RunStatus::Completed);
+        let second = fat_core::runs::RunRecord::new(
+            plan.session.session_id.clone(),
+            plan.recipe.recipe_id.clone(),
+            "qemu-direct",
+            fat_core::runs::SubstrateKind::NativeHost,
+            2,
+            RunOrigin::Manual,
+        )
+        .with_status(RunStatus::Completed);
+        let session = plan
+            .session
+            .clone()
+            .with_status(SessionStatus::Completed)
+            .with_run_ids(vec![first.run_id.clone(), second.run_id.clone()]);
+        store.write_session(&session).unwrap();
+        store.write_run(&first).unwrap();
+        store.write_run(&second).unwrap();
+
+        let previous_staging = runtime_staging_root(project.path(), &plan);
+        std::fs::create_dir_all(&previous_staging).unwrap();
+        std::fs::write(previous_staging.join("flash.bin"), b"original flash").unwrap();
+
+        let (restart, sequence) =
+            rebind_stopped_bmc_session_plan(project.path(), &store, plan.clone()).unwrap();
+
+        assert_eq!(sequence, 3);
+        assert_eq!(restart.session.session_id, plan.session.session_id);
+        assert_eq!(restart.run.record.sequence_in_session, 3);
+        assert_ne!(restart.run.record.run_id, first.run_id);
+        assert_eq!(restart.run.record.origin, RunOrigin::Manual);
+        assert_eq!(
+            restart.run.record.derived_from_run_id.as_deref(),
+            Some(second.run_id.as_str())
+        );
+        assert_eq!(
+            restart.session.run_ids,
+            vec![
+                first.run_id.clone(),
+                second.run_id.clone(),
+                restart.run.record.run_id.clone()
+            ]
+        );
+        assert_eq!(restart.selection_trace.run_id, restart.run.record.run_id);
+        let next_staging = runtime_staging_root(project.path(), &restart);
+        assert_ne!(next_staging, previous_staging);
+        assert!(!next_staging.exists());
+        assert_eq!(
+            std::fs::read(previous_staging.join("flash.bin")).unwrap(),
+            b"original flash"
+        );
+    }
+
+    #[test]
+    fn active_native_bmc_session_conflict_names_staging_and_recovery() {
+        let project = tempdir().unwrap();
+        let store = RuntimeStore::open(project.path()).unwrap();
+        let plan = native_bmc_plan("demo-active");
+        let mut run = plan.run.record.clone().with_status(RunStatus::Running);
+        run.supervisor_pid = Some(std::process::id());
+        let session = plan
+            .session
+            .clone()
+            .with_status(SessionStatus::Active)
+            .with_run_ids(vec![run.run_id.clone()]);
+        store.write_session(&session).unwrap();
+        store.write_run(&run).unwrap();
+
+        let error = rebind_stopped_bmc_session_plan(project.path(), &store, plan.clone())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(plan.session.session_id.as_str()));
+        assert!(error.contains(
+            runtime_staging_root(project.path(), &plan)
+                .display()
+                .to_string()
+                .as_str()
+        ));
+        assert!(error.contains("--stop"));
+        assert!(error.contains("--session-id"));
+        assert!(!error.contains("--gc"));
+        assert_eq!(
+            store
+                .read_session(plan.session.session_id.as_str())
+                .unwrap()
+                .run_ids,
+            vec![run.run_id]
+        );
+    }
+
+    #[test]
+    fn corrupted_native_bmc_session_record_fails_clearly() {
+        let project = tempdir().unwrap();
+        let store = RuntimeStore::open(project.path()).unwrap();
+        let plan = native_bmc_plan("demo-corrupt");
+        let session_id = plan.session.session_id.clone();
+        store.write_session(&plan.session).unwrap();
+        std::fs::write(store.session_path(session_id.as_str()), b"{bad json").unwrap();
+
+        let error = rebind_stopped_bmc_session_plan(project.path(), &store, plan)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains(session_id.as_str()), "{error}");
+    }
+
+    #[test]
+    fn native_bmc_run_sequence_overflow_fails_cleanly() {
+        let project = tempdir().unwrap();
+        let store = RuntimeStore::open(project.path()).unwrap();
+        let plan = native_bmc_plan("demo-overflow");
+        let run = fat_core::runs::RunRecord::new(
+            plan.session.session_id.clone(),
+            plan.recipe.recipe_id.clone(),
+            "qemu-direct",
+            fat_core::runs::SubstrateKind::NativeHost,
+            u32::MAX,
+            RunOrigin::Manual,
+        )
+        .with_status(RunStatus::Completed);
+        let session = plan.session.clone().with_run_ids(vec![run.run_id.clone()]);
+        store.write_session(&session).unwrap();
+        store.write_run(&run).unwrap();
+
+        let error = rebind_stopped_bmc_session_plan(project.path(), &store, plan)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("overflow"), "{error}");
+    }
+
+    #[test]
+    fn native_bmc_staging_conflict_names_path_and_recovery() {
+        let plan = native_bmc_plan("demo-conflict");
+        let path = std::path::Path::new("/staging/demo-conflict/run/flash.bin");
+        let diagnostic = native_bmc_staging_conflict_error(&plan, path);
+        assert!(diagnostic.summary.contains(&path.display().to_string()));
+        assert!(diagnostic
+            .summary
+            .contains(plan.session.session_id.as_str()));
+        assert!(diagnostic.summary.contains("--session-id"));
+        assert!(diagnostic.summary.contains("--gc"));
     }
 
     #[test]

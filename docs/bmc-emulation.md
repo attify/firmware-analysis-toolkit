@@ -68,6 +68,8 @@ Use [`fat debug process` and `fat debug redfish-session`](bmc-session-debugging.
 
 For a controlled readiness check, `fat debug monitor --command stop` pauses the guest; `--status` should then report Redfish not ready. Resume with `fat debug monitor --command cont` and check again. The QEMU process remains running during this test. Stopped/failed runs retain historical observations but no longer advertise current attachable debug surfaces.
 
+Stopping a session keeps its records and per-run staging. Rerunning `fat emulate` with the same `--session-id` reuses the session under a fresh run id and a clean staging directory. The earlier run and its files remain for comparison. A session whose recorded process is still live cannot be reused. Stop it first or pass a fresh `--session-id`. Stopped-run staging can be pruned with `fat emulate --gc`.
+
 Per-run staging under `work/rehosting/` contains:
 
 - `bmc-boot-manifest.json`: source hash, profile, runtime version, command, asset hashes, boot-chain bypass and DTB changes.

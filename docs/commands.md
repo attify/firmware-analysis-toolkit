@@ -105,3 +105,5 @@ logs, result, and cleanup outcome in a FAT project. See
 ## BMC emulation
 
 `fat rehost profiles list` lists embedded BMC profiles. Use `fat emulate --project <project> --pack <id-or-yaml>`, then `--status` to probe Redfish and `--stop` to terminate the owned QEMU process. `fat debug shell`, `monitor`, and `gdb` attach to the recorded serial socket, monitor socket, and debugger port. See [BMC emulation](bmc-emulation.md) for full-flash/vendor-kernel modes, image hashes and fidelity limits.
+
+After `--stop`, restarting with the same `--session-id` uses a new native BMC run and fresh staging.
