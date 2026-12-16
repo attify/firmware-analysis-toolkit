@@ -27,6 +27,7 @@ For firmware with case-distinct names, create the project on a case-sensitive vo
 | `inspect` | Inspect headers, layout, carved artifacts, BMC flash, or bare-metal metadata |
 | `inspect bmc` | Report FIT authentication metadata, located platform markers, CRC-valid U-Boot environments, and static AMI FMH partitions with derived MTD mapping from raw flash |
 | `inspect update`, `inspect envelope` | Build update-envelope and trust-path evidence |
+| `inspect luajit` | Statically inspect LuaJIT version-1 bytecode dumps without executing them |
 | `detect-encryption`, `compare` | Measure opaque wrappers and compare envelope boundaries |
 | `diff role`, `diff firmware` | Compare binaries by role or projects across filesystem, configuration, and binary layers |
 | `bootloader` | Inspect bootloader images, environments, handoff, and sessions |
@@ -69,6 +70,8 @@ See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and sear
 | `taint --lang shell` | Trace source-to-sink flows through shell scripts with a tree-sitter-bash AST |
 | `audit shell` | Sweep a rootfs of shell scripts with sink profiles and attach source-to-sink provenance |
 | `sdk-trace`, `bundle-reality`, `runtime-plane` | Inspect dependencies and compare runtime metadata with filesystem reality |
+
+See [LuaJIT bytecode](guides/binary-analysis.md#luajit-bytecode) for the reported fields, offsets and limits. `--file` is accepted in place of the positional path.
 
 ## Invariants, chains, and verification
 

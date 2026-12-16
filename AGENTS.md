@@ -78,6 +78,7 @@ Use readable times and omit the session and run ID line from the text summaries 
 `fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run.
 `--script` files are applied after analysis and before `pdg`; they are user-authored r2 commands (`afn`, `afvn`, `CC`) and remain the reviewable source of truth for names.
 Report script failures with the script path and line, and do not treat r2ghidra's install hint as pseudocode.
+Never execute LuaJIT bytecode in `inspect luajit`. Keep text and `--json` on one model.
 
 ## Shell audit
 
