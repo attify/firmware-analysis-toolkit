@@ -124,6 +124,9 @@
   uses a new run and staging.
 - `trust-map`, `update-path`, and `trust-boundary` now print their text reports
   to stdout.
+- Native emulation verifies that runtime directories actually exist before
+  starting init and hands off to stock OpenWrt `/sbin/init` when no explicit
+  init is configured, so boot no longer stalls around `ubusd`.
 
 ## [2.1.0]
 
