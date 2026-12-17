@@ -33,6 +33,8 @@ The probe ignores curl configuration, credentials and proxies, does not follow r
 
 For the supported ASUS HPM image, use the same project workflow with `--pack bmc-asus-bhs-1.20.02`. It selects the original Z14PN kernel/DTB and disables `/ahb/apb/hace@1e6d0000`: the tested QEMU HACE implementation lacks the cipher operation needed by this firmware. This change is recorded in the boot manifest. Sensor, I2C and host-device errors remain visible.
 
+For the ASRock B650D4U 7.02.00 raw flash image, use `--pack bmc-asrock-b650d4u-7.02.00`. It boots the original FIT kernel and `fdt@ast2600evb_a1.dtb` with `root=/dev/mtdblock3`; the original DTB is unchanged and no device-tree nodes are disabled. The 64 MiB flash region is staged from the input image, ignoring the trailing 264-byte update trailer. Sensor, I2C and host-device errors remain visible.
+
 BMC profiles select the native `qemu-direct` system runtime. Do not pass `--port`, `--kernel-class`, generic partition repairs, or another backend. Each emulated MAC uses a distinct restricted user-network subnet; only the profile's management MAC forwards HTTPS to loopback. No guest outbound network access is enabled.
 
 ## Profiles and input identities
@@ -49,6 +51,7 @@ Embedded profiles require explicit `--pack` selection. `fat rehost match <projec
 | `bmc-romulus-vendor-kernel` | Same Romulus image | Vendor kernel + original initramfs | Same hash as above |
 | `bmc-tiogapass` | OpenBMC TiogaPass static MTD, 32 MiB | Full flash | `36395de059fcd98f316c3d4399b3110befaa176406afa00d1f84292f3933393e` |
 | `bmc-asus-bhs-1.20.02` | ASUS ESC8000-E12 `BHS_Gen_1.20.02.hpm` | Vendor kernel; HACE disabled | `20954d5d143552ba68be44902d3de17828d88d8f2eb5e86cd2a6584fd75f3a81` |
+| `bmc-asrock-b650d4u-7.02.00` | ASRock B650D4U 7.02.00 BMC raw flash image, 64 MiB | Vendor kernel; original DTB unchanged | `db2b83bd106b9aa65255e242e64e89ddce65fe82f37ffda537c987f67a969083` |
 | `bmc-aspeed-ast2500-v11.04` | ASPEED v11.04 AST2500 default Linux 6.12 static MTD, 32 MiB | Full flash | `a6befbd5b957a7662516b2795b05c3d9176a18eb4caeeb6e059c6efdeaef4e69` |
 
 The ASPEED image comes from the official [v11.04 release](https://github.com/AspeedTech-BMC/openbmc/releases/tag/v11.04), asset `ast2500-default-612-obmc.tar.gz` (archive SHA-256 `29986e9ecfa7527f00db78f3bf2f7385964cda106a1b68db5295bdc7bb6397b0`). Select its `obmc-phosphor-image-ast2500-default-612.static.mtd` member, not the compressed archive, as the project input. Firmware binaries and extracted filesystems are not distributed with FAT.

@@ -38,6 +38,10 @@
   `fat simulate joint` replays a MuJoCo hinge through the QEMU receiver with
   optional ROS 2 delivery or offline rosbag2 verification.
 
+- The embedded `bmc-asrock-b650d4u-7.02.00` profile selects the original FIT
+  kernel and DTB for the matching ASRock B650D4U image. FAT checks the full
+  input SHA-256 and stages the first 64 MiB, excluding the 264-byte trailer.
+
 - `fat sensor-demo` checks a bundled Cortex-M3 UART receiver in QEMU with a digit trace and a masked interrupt control.
 
 - `observe net` and `debug suggest` include recorded run status, network

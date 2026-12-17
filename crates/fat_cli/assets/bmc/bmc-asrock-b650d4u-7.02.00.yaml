@@ -1,0 +1,36 @@
+id: bmc-asrock-b650d4u-7.02.00
+kind: rehosting-pack
+version: '1'
+modified_fixture: true
+match:
+  firmware_sha256:
+  - db2b83bd106b9aa65255e242e64e89ddce65fe82f37ffda537c987f67a969083
+runtime:
+  substrate: system
+  bmc_boot:
+    machine: ast2600-evb,fmc-model=mx66u51235f
+    flash_offset: 0
+    flash_size: 67108864
+    source_sha256: db2b83bd106b9aa65255e242e64e89ddce65fe82f37ffda537c987f67a969083
+    nic_count: 4
+    management_nic: 0
+    vendor_kernel:
+      fit_offset: 40501312
+      kernel_node: kernel@1
+      dtb_node: fdt@ast2600evb_a1.dtb
+      boot_args: root=/dev/mtdblock3 ro ip=none console=ttyS4,115200 rootfstype=squashfs
+        imagebooted=1
+validators:
+- goal: redfish-service
+  kind: http
+  port: 443
+  path: /redfish/v1/
+caveats:
+- QEMU emulates a subset of board devices; sensor and host-interface behavior requires
+  separate validation.
+- Flash writes are ephemeral QEMU snapshot changes.
+- Direct vendor-kernel boot bypasses SPL/U-Boot board selection. Original kernel and
+  filesystem bytes are retained.
+- The input image contains a 64 MiB flash region followed by a 264-byte trailer; only
+  the flash region is staged for QEMU.
+- The original DTB is used unchanged; no device-tree nodes are disabled.
