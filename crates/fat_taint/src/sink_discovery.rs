@@ -258,9 +258,52 @@ pub struct ConfidenceThresholds {
 }
 
 pub fn parse_sink_profile(yaml: &str) -> Result<SinkProfile, String> {
+    reject_declared_v2_fields_in_v1(yaml)?;
     let profile: SinkProfile = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
     profile.validate()?;
     Ok(profile)
+}
+
+/// Check field presence on the raw YAML mapping before deserialization.
+///
+/// A version 1 reader rejects `command_pattern` and
+/// `requires_unquoted_argument` as unknown keys even when their value is
+/// `null` or `false`. Deserialized values alone cannot distinguish those
+/// declarations from absent fields, so inspect the keys directly.
+fn reject_declared_v2_fields_in_v1(yaml: &str) -> Result<(), String> {
+    let raw: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+    let Some(root) = raw.as_mapping() else {
+        return Ok(());
+    };
+    let version = root
+        .get(serde_yaml::Value::String("version".to_string()))
+        .and_then(serde_yaml::Value::as_u64);
+    let Some(version) = version else {
+        return Ok(());
+    };
+    if version >= 2 {
+        return Ok(());
+    }
+    let Some(families) = root
+        .get(serde_yaml::Value::String("families".to_string()))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(());
+    };
+    for (family_key, family_value) in families {
+        let Some(family) = family_value.as_mapping() else {
+            continue;
+        };
+        let family_name = family_key.as_str().unwrap_or("<unknown>");
+        for field in ["command_pattern", "requires_unquoted_argument"] {
+            if family.contains_key(serde_yaml::Value::String(field.to_string())) {
+                return Err(format!(
+                    "family '{family_name}' declares version 2 field '{field}', but profile version is {version}; set version: 2"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn score_candidate(
@@ -950,13 +993,31 @@ families:
 
     #[test]
     fn version_1_profiles_reject_version_2_shell_fields() {
-        for field in ["command_pattern: eval", "requires_unquoted_argument: true"] {
+        for field in [
+            "command_pattern: eval",
+            "command_pattern: null",
+            "requires_unquoted_argument: true",
+            "requires_unquoted_argument: false",
+        ] {
             let yaml = format!(
                 "name: old\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    {field}\n"
             );
             let error = parse_sink_profile(&yaml).unwrap_err();
-            assert!(error.contains("version 2"), "{error}");
+            assert!(error.contains("version 2"), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn version_2_profiles_accept_explicit_default_values() {
+        let yaml = concat!(
+            "name: v2\nversion: 2\nfamilies:\n",
+            "  dynamic-eval:\n",
+            "    pattern: 'eval'\n",
+            "    command_pattern: null\n",
+            "    requires_unquoted_argument: false\n",
+        );
+        let profile = parse_sink_profile(yaml).unwrap();
+        assert_eq!(profile.version, 2);
     }
 
     /// Compatibility matrix for sink profile versions:
@@ -1005,6 +1066,18 @@ families:
         assert!(serde_yaml::from_str::<LegacyProfile>(SHELL_COMMAND_EXEC_PROFILE_YAML).is_err());
         let current = parse_sink_profile(SHELL_COMMAND_EXEC_PROFILE_YAML).unwrap();
         assert_eq!(current.version, 2);
+
+        // Explicit defaults still count as declarations for both readers:
+        // the pre-PR reader rejects the unknown key and the current reader
+        // rejects the field on a version 1 profile.
+        for field in ["requires_unquoted_argument: false", "command_pattern: null"] {
+            let explicit_v1 = format!(
+                "name: explicit\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    {field}\n"
+            );
+            assert!(serde_yaml::from_str::<LegacyProfile>(&explicit_v1).is_err());
+            let error = parse_sink_profile(&explicit_v1).unwrap_err();
+            assert!(error.contains("version 2"), "{field}: {error}");
+        }
     }
 
     #[test]
