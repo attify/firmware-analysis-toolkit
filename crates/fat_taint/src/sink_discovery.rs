@@ -150,7 +150,7 @@ pub struct SinkProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect: Option<ProfileDetect>,
     /// Target class the profile consumes: `binary` (ELF evidence, the default)
-    /// or `shell` (line-scan over rootfs scripts).
+    /// or `shell` (AST scan of rootfs scripts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default)]
@@ -196,6 +196,15 @@ pub struct FamilyProfile {
     /// (`target: shell` profiles only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Optional regex anchored to the shell command name. When present, the
+    /// shell scanners only apply `pattern` to a command whose basename (or
+    /// BusyBox/ToyBox applet) matches this expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_pattern: Option<String>,
+    /// Require at least one unquoted variable expansion in a command argument.
+    /// Used by path-argument families so a quoted variable does not qualify.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_unquoted_argument: bool,
     /// Default severity reported for findings in this family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
@@ -249,9 +258,52 @@ pub struct ConfidenceThresholds {
 }
 
 pub fn parse_sink_profile(yaml: &str) -> Result<SinkProfile, String> {
+    reject_declared_v2_fields_in_v1(yaml)?;
     let profile: SinkProfile = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
     profile.validate()?;
     Ok(profile)
+}
+
+/// Check field presence on the raw YAML mapping before deserialization.
+///
+/// A version 1 reader rejects `command_pattern` and
+/// `requires_unquoted_argument` as unknown keys even when their value is
+/// `null` or `false`. Deserialized values alone cannot distinguish those
+/// declarations from absent fields, so inspect the keys directly.
+fn reject_declared_v2_fields_in_v1(yaml: &str) -> Result<(), String> {
+    let raw: serde_yaml::Value = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+    let Some(root) = raw.as_mapping() else {
+        return Ok(());
+    };
+    let version = root
+        .get(serde_yaml::Value::String("version".to_string()))
+        .and_then(serde_yaml::Value::as_u64);
+    let Some(version) = version else {
+        return Ok(());
+    };
+    if version >= 2 {
+        return Ok(());
+    }
+    let Some(families) = root
+        .get(serde_yaml::Value::String("families".to_string()))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(());
+    };
+    for (family_key, family_value) in families {
+        let Some(family) = family_value.as_mapping() else {
+            continue;
+        };
+        let family_name = family_key.as_str().unwrap_or("<unknown>");
+        for field in ["command_pattern", "requires_unquoted_argument"] {
+            if family.contains_key(serde_yaml::Value::String(field.to_string())) {
+                return Err(format!(
+                    "family '{family_name}' declares version 2 field '{field}', but profile version is {version}; set version: 2"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn score_candidate(
@@ -293,6 +345,15 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
     }
 
     for (family_name, family) in &profile.families {
+        if profile.version < 2
+            && (family.command_pattern.is_some() || family.requires_unquoted_argument)
+        {
+            return Err(format!(
+                "family '{family_name}' uses command_pattern/requires_unquoted_argument, introduced in sink profile version 2, but profile '{}' declares version {}",
+                profile.name, profile.version
+            ));
+        }
+
         for seed in &family.string_seeds {
             if seed.value.trim().is_empty() {
                 return Err(format!(
@@ -319,6 +380,25 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
                     "family '{family_name}' has an invalid pattern '{pattern}': {err}"
                 ));
             }
+        }
+
+        if let Some(command_pattern) = &family.command_pattern {
+            if command_pattern.trim().is_empty() {
+                return Err(format!(
+                    "family '{family_name}' has an empty command_pattern"
+                ));
+            }
+            if let Err(err) = regex::Regex::new(command_pattern) {
+                return Err(format!(
+                    "family '{family_name}' has an invalid command_pattern '{command_pattern}': {err}"
+                ));
+            }
+        }
+
+        if family.requires_unquoted_argument && family.pattern.is_none() {
+            return Err(format!(
+                "family '{family_name}' sets requires_unquoted_argument without a pattern"
+            ));
         }
 
         for pattern in &family.code_patterns {
@@ -364,6 +444,10 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_weight(value: f64, label: &str) -> Result<(), String> {
@@ -660,6 +744,7 @@ mod tests {
     fn parses_shell_command_exec_profile() {
         let profile = parse_sink_profile(SHELL_COMMAND_EXEC_PROFILE_YAML).unwrap();
         assert_eq!(profile.name, "shell-command-exec");
+        assert_eq!(profile.version, 2);
         assert_eq!(profile.target.as_deref(), Some("shell"));
         let expected = [
             ("dynamic-eval", Severity::High),
@@ -885,6 +970,114 @@ families:
     severity: high
 "#;
         assert!(parse_sink_profile(yaml).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_command_pattern() {
+        for command_pattern in ["", "   ", "(unclosed"] {
+            let yaml = format!(
+                "name: bad\nversion: 2\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    command_pattern: '{command_pattern}'\n"
+            );
+            assert!(
+                parse_sink_profile(&yaml).is_err(),
+                "accepted command_pattern {command_pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unquoted_argument_requirement_without_a_pattern() {
+        let yaml = "name: bad\nversion: 2\nfamilies:\n  dynamic-eval:\n    requires_unquoted_argument: true\n";
+        assert!(parse_sink_profile(yaml).is_err());
+    }
+
+    #[test]
+    fn version_1_profiles_reject_version_2_shell_fields() {
+        for field in [
+            "command_pattern: eval",
+            "command_pattern: null",
+            "requires_unquoted_argument: true",
+            "requires_unquoted_argument: false",
+        ] {
+            let yaml = format!(
+                "name: old\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    {field}\n"
+            );
+            let error = parse_sink_profile(&yaml).unwrap_err();
+            assert!(error.contains("version 2"), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn version_2_profiles_accept_explicit_default_values() {
+        let yaml = concat!(
+            "name: v2\nversion: 2\nfamilies:\n",
+            "  dynamic-eval:\n",
+            "    pattern: 'eval'\n",
+            "    command_pattern: null\n",
+            "    requires_unquoted_argument: false\n",
+        );
+        let profile = parse_sink_profile(yaml).unwrap();
+        assert_eq!(profile.version, 2);
+    }
+
+    /// Compatibility matrix for sink profile versions:
+    ///
+    /// | Profile | Pre-PR reader (v1) | Current reader |
+    /// | ------- | ------------------ | -------------- |
+    /// | v1      | pass               | pass           |
+    /// | v2      | reject unknown field | pass         |
+    #[test]
+    fn sink_profile_version_compatibility_matrix() {
+        #[derive(serde::Deserialize)]
+        struct LegacyProfile {
+            #[allow(dead_code)]
+            name: String,
+            #[allow(dead_code)]
+            version: u32,
+            #[allow(dead_code)]
+            description: Option<String>,
+            #[allow(dead_code)]
+            target: Option<String>,
+            families: BTreeMap<String, LegacyFamily>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyFamily {
+            #[allow(dead_code)]
+            pattern: Option<String>,
+            #[allow(dead_code)]
+            severity: Option<Severity>,
+            #[allow(dead_code)]
+            note: Option<String>,
+        }
+        impl LegacyProfile {
+            fn families_are_readable(&self) -> bool {
+                !self.families.is_empty()
+            }
+        }
+
+        let v1 = "name: legacy\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    severity: high\n";
+        let legacy_v1: LegacyProfile = serde_yaml::from_str(v1).unwrap();
+        assert!(legacy_v1.families_are_readable());
+        assert!(parse_sink_profile(v1).is_ok());
+
+        // Version 2 differs from version 1 specifically by adding fields the
+        // pre-PR reader rejects, so the version number is now meaningful.
+        assert!(serde_yaml::from_str::<LegacyProfile>(SHELL_COMMAND_EXEC_PROFILE_YAML).is_err());
+        let current = parse_sink_profile(SHELL_COMMAND_EXEC_PROFILE_YAML).unwrap();
+        assert_eq!(current.version, 2);
+
+        // Explicit defaults still count as declarations for both readers:
+        // the pre-PR reader rejects the unknown key and the current reader
+        // rejects the field on a version 1 profile.
+        for field in ["requires_unquoted_argument: false", "command_pattern: null"] {
+            let explicit_v1 = format!(
+                "name: explicit\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    {field}\n"
+            );
+            assert!(serde_yaml::from_str::<LegacyProfile>(&explicit_v1).is_err());
+            let error = parse_sink_profile(&explicit_v1).unwrap_err();
+            assert!(error.contains("version 2"), "{field}: {error}");
+        }
     }
 
     #[test]

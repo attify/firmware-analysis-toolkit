@@ -3,16 +3,20 @@
 //! The ELF string-seed discovery path in [`crate::sink_discovery`] does not
 //! apply to shell scripts, so this module consumes the same `SinkProfile`
 //! families via their per-family regex `pattern` and scans a rootfs directory
-//! of scripts line by line.
+//! of scripts on the tree-sitter-bash AST.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tree_sitter::Node;
 
+use crate::shell_match::{
+    compile_shell_rules, line_of, rule_matches_command_text, sanitized_node_text,
+    CompiledShellRule, REDACTED_KINDS,
+};
 use crate::sink_discovery::{Severity, SinkProfile};
 
 /// Scripts larger than this are skipped during the walk.
@@ -48,51 +52,25 @@ pub struct ShellFinding {
     pub matched_text: String,
 }
 
-/// One compiled family rule ready for line scanning.
-struct ShellRule {
-    family: String,
-    severity: Severity,
-    pattern: Regex,
-}
-
-fn compile_rules(profile: &SinkProfile) -> Result<Vec<ShellRule>, String> {
-    let mut rules = Vec::new();
-    for (family_name, family) in &profile.families {
-        // Families without a `pattern` are ELF-only seeds; they contribute
-        // nothing to a line scan.
-        let Some(pattern) = &family.pattern else {
-            continue;
-        };
-        let regex = Regex::new(pattern).map_err(|err| {
-            format!(
-                "profile '{}': family '{family_name}': invalid pattern: {err}",
-                profile.name
-            )
-        })?;
-        rules.push(ShellRule {
-            family: family_name.clone(),
-            severity: family.severity.unwrap_or(Severity::Medium),
-            pattern: regex,
-        });
-    }
-    Ok(rules)
-}
-
 /// Scan a rootfs directory of shell scripts against shell-target sink profiles.
 ///
 /// Candidate files are `*.sh` or carry a shell shebang; anything over
-/// [`MAX_SCRIPT_BYTES`] is skipped. Every line is matched against each
-/// family's pattern and hits are collected as findings.
+/// [`MAX_SCRIPT_BYTES`] is skipped. Commands are matched on the shell AST so
+/// a command pattern fires on the invoked command rather than on the same word
+/// inside another command's argument.
 pub fn scan_rootfs(root: &Path, profiles: &[&SinkProfile]) -> Result<ShellScanReport, String> {
-    let mut rules = Vec::new();
-    let mut names = Vec::new();
-    for profile in profiles {
-        rules.extend(compile_rules(profile)?);
-        names.push(profile.name.clone());
-    }
+    let rules = compile_shell_rules(profiles)?;
+    let names = profiles
+        .iter()
+        .map(|profile| profile.name.clone())
+        .collect();
 
     let mut findings = Vec::new();
     let mut files_scanned = 0usize;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .map_err(|err| format!("failed to load the bash grammar: {err}"))?;
 
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|err| format!("walking '{}': {err}", root.display()))?;
@@ -121,19 +99,19 @@ pub fn scan_rootfs(root: &Path, profiles: &[&SinkProfile]) -> Result<ShellScanRe
             .unwrap_or(path)
             .display()
             .to_string();
-        for (line_no, line) in text.lines().enumerate() {
-            for rule in &rules {
-                if rule.pattern.is_match(line) {
-                    findings.push(ShellFinding {
-                        file: display.clone(),
-                        line: (line_no + 1) as u32,
-                        family: rule.family.clone(),
-                        severity: rule.severity,
-                        matched_text: line.trim().to_string(),
-                    });
-                }
-            }
-        }
+        let tree = parser
+            .parse(text.as_bytes(), None)
+            .ok_or_else(|| format!("tree-sitter failed to parse '{display}'"))?;
+        let mut seen = HashSet::new();
+        scan_node(
+            tree.root_node(),
+            text.as_bytes(),
+            &text,
+            &rules,
+            &display,
+            &mut findings,
+            &mut seen,
+        );
     }
 
     findings.sort_by(|a, b| (&a.file, a.line, &a.family).cmp(&(&b.file, b.line, &b.family)));
@@ -153,6 +131,74 @@ pub fn scan_rootfs(root: &Path, profiles: &[&SinkProfile]) -> Result<ShellScanRe
         },
         findings,
     })
+}
+
+fn scan_node(
+    node: Node<'_>,
+    src: &[u8],
+    text: &str,
+    rules: &[CompiledShellRule],
+    file: &str,
+    findings: &mut Vec<ShellFinding>,
+    seen: &mut HashSet<(u32, String)>,
+) {
+    if REDACTED_KINDS.contains(&node.kind()) {
+        return;
+    }
+    match node.kind() {
+        "command" => {
+            let sanitized = sanitized_node_text(src, node);
+            for rule in rules {
+                if rule_matches_command_text(rule, node, src, &sanitized) {
+                    push_finding(node, rule, file, text, findings, seen);
+                }
+            }
+        }
+        "command_substitution" => {
+            // Families without a command anchor describe the substitution
+            // itself (`$(...)` / backticks) rather than an invoked command.
+            let sanitized = sanitized_node_text(src, node);
+            for rule in rules.iter().filter(|rule| rule.command_pattern.is_none()) {
+                if rule.pattern.is_match(&sanitized) {
+                    push_finding(node, rule, file, text, findings, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+    for child in children {
+        scan_node(child, src, text, rules, file, findings, seen);
+    }
+}
+
+fn push_finding(
+    node: Node<'_>,
+    rule: &CompiledShellRule,
+    file: &str,
+    text: &str,
+    findings: &mut Vec<ShellFinding>,
+    seen: &mut HashSet<(u32, String)>,
+) {
+    let line = line_of(node);
+    if !seen.insert((line, rule.family.clone())) {
+        return;
+    }
+    let matched_text = text
+        .lines()
+        .nth(line.saturating_sub(1) as usize)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    findings.push(ShellFinding {
+        file: file.to_string(),
+        line,
+        family: rule.family.clone(),
+        severity: rule.severity,
+        matched_text,
+    });
 }
 
 /// The matched line travels with shebang evidence so callers never reparse it.
@@ -663,5 +709,29 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn scanner_ignores_sink_words_inside_another_commands_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        write_script(
+            dir.path(),
+            "init/config_repair.sh",
+            concat!(
+                "#!/bin/sh\n",
+                "RESULT=$1\n",
+                "echo \"(T _ T) kback can not mount! result:[$RESULT] retry...\"\n",
+                "cp \"$RESULT\" /tmp/out\n",
+                "cp $RESULT /tmp/out\n",
+            ),
+        );
+
+        let report = scan(dir.path());
+        let hits: Vec<(u32, &str)> = report
+            .findings
+            .iter()
+            .map(|f| (f.line, f.family.as_str()))
+            .collect();
+        assert_eq!(hits, vec![(5, "unquoted-var-as-path")], "{hits:?}");
     }
 }

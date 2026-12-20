@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+use fat_taint::normalizer::clean::clean_source;
 use fat_taint::shell_audit::{audit_rootfs, ShellAuditReport};
 use fat_taint::shell_profile::load_shell_profile;
 use fat_taint::sink_discovery::SinkProfile;
@@ -17,6 +18,30 @@ type DynResult<T> = Result<T, Box<dyn Error>>;
 pub enum AuditCommand {
     /// Sweep a rootfs of shell scripts with sink profiles and attach provenance.
     Shell(ShellAuditArgs),
+    /// Build a Joern CPG from C sources and run command-injection proof queries.
+    C(CProofArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CProofArgs {
+    /// Directory containing C source files (for example normalized decompiler output).
+    #[arg(long)]
+    pub rootfs: PathBuf,
+    /// Input is r2ghidra/Ghidra decompiled C; clean copies before building the CPG.
+    #[arg(long)]
+    pub decompiled: bool,
+    /// Primary source function name to ask Joern about (repeatable).
+    #[arg(long = "primary-source")]
+    pub primary_source: Vec<String>,
+    /// Secondary persisted-state source function name to ask Joern about (repeatable).
+    #[arg(long = "secondary-source")]
+    pub secondary_source: Vec<String>,
+    /// Keep the generated CPG at this path instead of using a temporary file.
+    #[arg(long)]
+    pub cpg: Option<PathBuf>,
+    /// Emit machine-readable JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -42,7 +67,115 @@ pub struct ShellAuditArgs {
 pub fn run(command: AuditCommand) -> DynResult<()> {
     match command {
         AuditCommand::Shell(args) => run_shell(args),
+        AuditCommand::C(args) => run_c(args),
     }
+}
+
+fn run_c(args: CProofArgs) -> DynResult<()> {
+    if !args.rootfs.is_dir() {
+        return Err(format!("C source directory not found: {}", args.rootfs.display()).into());
+    }
+    let canonical_root = std::fs::canonicalize(&args.rootfs)?;
+    let root_is_hidden = canonical_root
+        .file_name()
+        .map(|name| name.to_string_lossy().starts_with('.'))
+        .unwrap_or(false);
+    if root_is_hidden && !args.decompiled {
+        return Err(format!(
+            "C source directory {} starts with '.', which c2cpg skips; pass --decompiled or move the sources to a visible directory",
+            args.rootfs.display()
+        )
+        .into());
+    }
+
+    let _cleaned_dir = if args.decompiled {
+        Some(prepare_cleaned_c_sources(&args.rootfs)?)
+    } else {
+        None
+    };
+    let source_dir = _cleaned_dir
+        .as_ref()
+        .map(|dir| dir.path())
+        .unwrap_or(&args.rootfs);
+
+    let retained_cpg = args.cpg.is_some();
+    let (_cpg_temp, cpg_path) = if let Some(path) = &args.cpg {
+        (None, path.clone())
+    } else {
+        let temp = tempfile::Builder::new().prefix("fat-audit-c-").tempdir()?;
+        let path = temp.path().join("sources.cpg.bin");
+        (Some(temp), path)
+    };
+
+    let output = fat_taint::proof::cpg::analyze_command_injection(
+        source_dir,
+        &cpg_path,
+        &args.primary_source,
+        &args.secondary_source,
+    )?;
+
+    if args.json {
+        let cpg_value = if retained_cpg {
+            serde_json::json!(cpg_path.display().to_string())
+        } else {
+            serde_json::Value::Null
+        };
+        let report = serde_json::json!({
+            "schema_version": "fat.c-cpg-audit.v1",
+            "rootfs": args.rootfs.display().to_string(),
+            "decompiled": args.decompiled,
+            "primary_sources": args.primary_source,
+            "secondary_sources": args.secondary_source,
+            "cpg": cpg_value,
+            "cpg_retained": retained_cpg,
+            "query_output": output,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        if retained_cpg {
+            eprintln!("CPG: {}", cpg_path.display());
+        } else {
+            eprintln!("CPG: temporary (not retained; pass --cpg <path> to keep it)");
+        }
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+/// Copy `.c` files into a visible temporary tree, applying the decompiled-C
+/// cleanup that c2cpg needs (`sym.*`, `_reloc.*`, undefined types). c2cpg
+/// ignores dot-prefixed directories, so the temporary directory must not use
+/// tempfile's default hidden prefix.
+fn prepare_cleaned_c_sources(root: &Path) -> DynResult<tempfile::TempDir> {
+    let temp = tempfile::Builder::new()
+        .prefix("fat-audit-c-clean-")
+        .tempdir()?;
+    let mut count = 0usize;
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("c") {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let destination = temp.path().join(relative);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = std::fs::read_to_string(path)?;
+        std::fs::write(destination, clean_source(&content))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("no .c files found under {}", root.display()).into());
+    }
+    Ok(temp)
 }
 
 fn run_shell(args: ShellAuditArgs) -> DynResult<()> {
@@ -206,4 +339,42 @@ fn render_chain(
         palette.code(format!("[{}]", flow.sink.family))
     ));
     parts.join(&format!(" {} ", palette.muted("→")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_cleaned_c_sources_copies_and_rewrites_r2_symbols() {
+        let source = tempfile::Builder::new()
+            .prefix("fat-c-src-")
+            .tempdir()
+            .unwrap();
+        let raw = "int sym.vuln(int32_t arg1) { return (*_reloc.system)(arg1); }\n";
+        std::fs::write(source.path().join("sample.c"), raw).unwrap();
+        std::fs::write(source.path().join("notes.txt"), "ignored").unwrap();
+
+        let cleaned = prepare_cleaned_c_sources(source.path()).unwrap();
+        assert!(
+            !cleaned
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .starts_with('.'),
+            "c2cpg skips dot-prefixed directories: {}",
+            cleaned.path().display()
+        );
+        assert!(!cleaned.path().join("notes.txt").exists());
+        let output = std::fs::read_to_string(cleaned.path().join("sample.c")).unwrap();
+        assert!(output.contains("int sym_vuln("), "{output}");
+        assert!(output.contains("system(arg1)"), "{output}");
+        assert!(!output.contains("_reloc"), "{output}");
+        // The input tree is never mutated.
+        assert_eq!(
+            std::fs::read_to_string(source.path().join("sample.c")).unwrap(),
+            raw
+        );
+    }
 }

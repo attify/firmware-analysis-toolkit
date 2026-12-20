@@ -70,6 +70,7 @@ See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and sear
 | `taint`, `taint-query`, `taint-cross` | Trace data flow, ask precise path questions, and stitch cross-binary state |
 | `taint --lang shell` | Trace source-to-sink flows through shell scripts with a tree-sitter-bash AST |
 | `audit shell` | Sweep a rootfs of shell scripts with sink profiles and attach source-to-sink provenance |
+| `audit c` | Build a Joern CPG from C sources (optionally cleaned decompiled C) and run command-injection proof queries |
 | `sdk-trace`, `bundle-reality`, `runtime-plane` | Inspect dependencies and compare runtime metadata with filesystem reality |
 
 See [LuaJIT bytecode](guides/binary-analysis.md#luajit-bytecode) for the reported fields, offsets and limits. `--file` is accepted in place of the positional path.

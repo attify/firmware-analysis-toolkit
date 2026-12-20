@@ -25,11 +25,14 @@
 //!
 //! # Known limitations
 //!
-//! - **One source per sink.** When several tainted variables reach the same
-//!   sink, the first in document order is the one reported.
-//! - **Flow-insensitive.** The taint map is global to the script: branches are
-//!   not modelled, `local` is not scoped to its function, and a variable stays
-//!   tainted until it is reassigned to something untainted.
+//! - **Every source per sink.** When several tainted variables reach the same
+//!   sink, each distinct named source is reported as its own flow. The map
+//!   still tracks one assignment path per source.
+//! - **Flow-insensitive.** Branches are not modelled, and a variable stays
+//!   tainted until it is reassigned to something untainted. Function calls are
+//!   analysed per call site with positional parameters bound to the actual
+//!   arguments; an uncalled function is analysed once with `$1..$N` as generic
+//!   positional sources.
 //! - **Intra-script only.** `source` / `.` is not followed, and a script that
 //!   hands data to a binary is out of scope. That handoff is cross-layer taint.
 //! - **No dynamic names.** Indirect expansion (`${!name}`), arrays, and
@@ -40,22 +43,17 @@ use std::fs;
 use std::path::Path;
 
 use fat_core::finding::FindingSeverity;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
 use crate::finding::{ChainStep, EdgeType, SourceClass, TaintFinding};
+use crate::shell_match::{
+    command_argument_nodes, compile_shell_rules, line_of, rule_matches_command_text,
+    sanitized_node_text, truncate, CompiledShellRule, REDACTED_KINDS,
+};
 use crate::shell_profile::{ShellSourceDef, ShellSourceKind, ShellTaintProfile};
 use crate::shell_scan::{is_shell_script, MAX_SCRIPT_BYTES};
 use crate::sink_discovery::{Severity, SinkProfile};
-
-/// Label rendering is truncated to keep chain steps readable.
-const MAX_LABEL_CHARS: usize = 120;
-
-/// Node kinds whose byte ranges are blanked before sink patterns are applied.
-/// These are the constructs a line-oriented regex scan cannot tell apart from
-/// real commands.
-const REDACTED_KINDS: [&str; 3] = ["raw_string", "heredoc_body", "comment"];
 
 // ── Report types ────────────────────────────────────────────────────────────
 
@@ -147,7 +145,8 @@ pub fn analyze_script(
     profile: &ShellTaintProfile,
     sinks: &[SinkProfile],
 ) -> Result<Vec<ShellFlow>, String> {
-    let rules = compile_rules(sinks)?;
+    let sink_refs: Vec<&SinkProfile> = sinks.iter().collect();
+    let rules = compile_shell_rules(&sink_refs)?;
     let defs = SourceDefs::new(profile);
 
     let mut parser = tree_sitter::Parser::new();
@@ -158,6 +157,15 @@ pub fn analyze_script(
         .parse(text, None)
         .ok_or_else(|| format!("tree-sitter failed to parse '{script}'"))?;
 
+    let mut functions = HashMap::new();
+    let mut function_order = Vec::new();
+    collect_function_definitions(
+        tree.root_node(),
+        text.as_bytes(),
+        &mut functions,
+        &mut function_order,
+    );
+
     let mut analyzer = Analyzer {
         src: text.as_bytes(),
         script,
@@ -166,8 +174,19 @@ pub fn analyze_script(
         tainted: HashMap::new(),
         flows: Vec::new(),
         seen: HashSet::new(),
+        functions,
+        function_order,
+        analyzed_functions: HashSet::new(),
+        active_functions: HashSet::new(),
+        positional_bindings: None,
     };
     analyzer.visit(tree.root_node(), "<toplevel>");
+    let uncalled = analyzer.function_order.clone();
+    for name in uncalled {
+        if analyzer.analyzed_functions.insert(name.clone()) {
+            analyzer.analyze_function(&name, None);
+        }
+    }
 
     let mut flows = analyzer.flows;
     flows.sort_by(|a, b| {
@@ -357,40 +376,7 @@ fn source_kind_word(kind: ShellSourceKind) -> &'static str {
     }
 }
 
-// ── Compiled profile views ──────────────────────────────────────────────────
-
-struct CompiledRule {
-    family: String,
-    severity: Severity,
-    pattern: Regex,
-}
-
-fn compile_rules(sinks: &[SinkProfile]) -> Result<Vec<CompiledRule>, String> {
-    let mut rules = Vec::new();
-    for profile in sinks {
-        for (family, definition) in &profile.families {
-            let Some(pattern) = &definition.pattern else {
-                continue;
-            };
-            let regex = Regex::new(pattern).map_err(|err| {
-                format!(
-                    "sink profile '{}': family '{family}': invalid pattern: {err}",
-                    profile.name
-                )
-            })?;
-            rules.push(CompiledRule {
-                family: family.clone(),
-                severity: definition.severity.unwrap_or(Severity::Medium),
-                pattern: regex,
-            });
-        }
-    }
-    if rules.is_empty() {
-        return Err("no shell sink families carry a pattern; nothing to match".to_string());
-    }
-    rules.sort_by(|a, b| a.family.cmp(&b.family));
-    Ok(rules)
-}
+// ── Source and sink profile views ───────────────────────────────────────────
 
 struct CommandSource<'a> {
     def: &'a ShellSourceDef,
@@ -467,13 +453,14 @@ fn class_of(primary: bool) -> SourceClass {
 
 // ── Analyzer ────────────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct TaintState {
     source: ShellSourceRef,
     hops: Vec<ShellHop>,
 }
 
 /// A resolved taint origin plus the rendering of the expression that carried it.
+#[derive(Clone, PartialEq, Eq)]
 struct Resolved {
     source: ShellSourceRef,
     hops: Vec<ShellHop>,
@@ -484,10 +471,15 @@ struct Analyzer<'a> {
     src: &'a [u8],
     script: &'a str,
     defs: &'a SourceDefs<'a>,
-    rules: &'a [CompiledRule],
-    tainted: HashMap<String, TaintState>,
+    rules: &'a [CompiledShellRule],
+    tainted: HashMap<String, Vec<TaintState>>,
     flows: Vec<ShellFlow>,
     seen: HashSet<(u32, String, String)>,
+    functions: HashMap<String, Node<'a>>,
+    function_order: Vec<String>,
+    analyzed_functions: HashSet<String>,
+    active_functions: HashSet<String>,
+    positional_bindings: Option<HashMap<String, Vec<TaintState>>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -500,33 +492,15 @@ impl<'a> Analyzer<'a> {
     /// This is what sink patterns are matched against; it is the difference
     /// between `echo 'eval $x'` and `eval "$x"`.
     fn sanitized_text(&self, node: Node<'_>) -> String {
-        let start = node.start_byte();
-        let mut bytes = self.src[start..node.end_byte()].to_vec();
-        let mut ranges = Vec::new();
-        collect_kind_ranges(node, &REDACTED_KINDS, &mut ranges);
-        for (from, to) in ranges {
-            for byte in bytes
-                .iter_mut()
-                .take(to.saturating_sub(start))
-                .skip(from.saturating_sub(start))
-            {
-                *byte = b' ';
-            }
-        }
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        sanitized_node_text(self.src, node)
     }
 
     fn visit(&mut self, node: Node<'a>, function: &str) {
         match node.kind() {
             kind if REDACTED_KINDS.contains(&kind) => return,
-            "function_definition" => {
-                let name = node
-                    .child_by_field_name("name")
-                    .map(|n| self.text(n))
-                    .unwrap_or_else(|| "<anonymous>".to_string());
-                self.visit_children(node, &name);
-                return;
-            }
+            // Function bodies are analysed at call sites (with their arguments
+            // bound) or once afterwards when no call was found.
+            "function_definition" => return,
             "variable_assignment" => {
                 self.handle_assignment(node);
                 if let Some(value) = node.child_by_field_name("value") {
@@ -542,6 +516,7 @@ impl<'a> Analyzer<'a> {
             "command" => {
                 self.handle_read(node);
                 self.handle_sinks(node, function);
+                self.handle_function_call(node);
             }
             _ => {}
         }
@@ -566,26 +541,40 @@ impl<'a> Analyzer<'a> {
             self.tainted.remove(&name);
             return;
         };
-        match self.resolve(value) {
-            Some(resolved) => {
-                let mut hops = resolved.hops;
-                hops.push(ShellHop {
-                    from: resolved.expr,
-                    variable: name.clone(),
-                    line,
-                });
-                self.tainted.insert(
-                    name,
-                    TaintState {
-                        source: resolved.source,
-                        hops,
-                    },
-                );
-            }
-            None => {
-                self.tainted.remove(&name);
+        let resolved = self.resolve_all(value);
+        let states = self.states_with_hop(resolved, &name, line);
+        if states.is_empty() {
+            self.tainted.remove(&name);
+        } else {
+            self.tainted.insert(name, states);
+        }
+    }
+
+    /// Append one assignment hop to every resolved origin, deduplicating
+    /// identical state paths.
+    fn states_with_hop(
+        &self,
+        resolved: Vec<Resolved>,
+        variable: &str,
+        line: u32,
+    ) -> Vec<TaintState> {
+        let mut states: Vec<TaintState> = Vec::new();
+        for item in resolved {
+            let mut hops = item.hops;
+            hops.push(ShellHop {
+                from: item.expr,
+                variable: variable.to_string(),
+                line,
+            });
+            let state = TaintState {
+                source: item.source,
+                hops,
+            };
+            if !states.contains(&state) {
+                states.push(state);
             }
         }
+        states
     }
 
     /// `for v in $tainted; do …` taints the loop variable.
@@ -605,25 +594,16 @@ impl<'a> Analyzer<'a> {
             })
             .collect();
 
+        let mut resolved = Vec::new();
         for candidate in candidates {
-            if let Some(resolved) = self.resolve(candidate) {
-                let mut hops = resolved.hops;
-                hops.push(ShellHop {
-                    from: resolved.expr,
-                    variable: name.clone(),
-                    line,
-                });
-                self.tainted.insert(
-                    name,
-                    TaintState {
-                        source: resolved.source,
-                        hops,
-                    },
-                );
-                return;
-            }
+            resolved.extend(self.resolve_all(candidate));
         }
-        self.tainted.remove(&name);
+        let states = self.states_with_hop(resolved, &name, line);
+        if states.is_empty() {
+            self.tainted.remove(&name);
+        } else {
+            self.tainted.insert(name, states);
+        }
     }
 
     /// `read VAR` binds stdin to VAR — a primary source in its own right.
@@ -653,7 +633,7 @@ impl<'a> Analyzer<'a> {
             }
             self.tainted.insert(
                 name.clone(),
-                TaintState {
+                vec![TaintState {
                     source: ShellSourceRef {
                         name: def.def.name.clone(),
                         kind: ShellSourceKind::Command,
@@ -667,7 +647,7 @@ impl<'a> Analyzer<'a> {
                         variable: name,
                         line,
                     }],
-                },
+                }],
             );
         }
     }
@@ -680,7 +660,7 @@ impl<'a> Analyzer<'a> {
         let matched: Vec<(String, Severity)> = self
             .rules
             .iter()
-            .filter(|rule| rule.pattern.is_match(&text))
+            .filter(|rule| rule_matches_command_text(rule, node, self.src, &text))
             .map(|rule| (rule.family.clone(), rule.severity))
             .collect();
         if matched.is_empty() {
@@ -688,55 +668,141 @@ impl<'a> Analyzer<'a> {
         }
         // No provenance means no taint finding. Pattern-only hits are what
         // `fat sink-discovery --rootfs` already reports.
-        let Some(resolved) = self.resolve(node) else {
+        let resolved = self.resolve_all(node);
+        if resolved.is_empty() {
             return;
-        };
+        }
         let line = line_of(node);
         let sink_text = truncate(&text);
         for (family, severity) in matched {
-            let key = (line, family.clone(), resolved.source.label.clone());
-            if !self.seen.insert(key) {
-                continue;
+            for item in &resolved {
+                let key = (line, family.clone(), item.source.label.clone());
+                if !self.seen.insert(key) {
+                    continue;
+                }
+                self.flows.push(ShellFlow {
+                    script: self.script.to_string(),
+                    function: function.to_string(),
+                    source: item.source.clone(),
+                    hops: item.hops.clone(),
+                    sink: ShellSinkRef {
+                        family: family.clone(),
+                        severity,
+                        line,
+                        text: sink_text.clone(),
+                    },
+                });
             }
-            self.flows.push(ShellFlow {
-                script: self.script.to_string(),
-                function: function.to_string(),
-                source: resolved.source.clone(),
-                hops: resolved.hops.clone(),
-                sink: ShellSinkRef {
-                    family,
-                    severity,
-                    line,
-                    text: sink_text.clone(),
-                },
-            });
         }
+    }
+
+    /// Analyse a call to a function defined in this script with positional
+    /// parameters bound to the resolved caller arguments.
+    fn handle_function_call(&mut self, node: Node<'a>) {
+        let Some(name) = self.command_name(node) else {
+            return;
+        };
+        if !self.functions.contains_key(&name) || self.active_functions.contains(&name) {
+            return;
+        }
+        let line = line_of(node);
+        let mut bindings: HashMap<String, Vec<TaintState>> = HashMap::new();
+        for (index, argument) in command_argument_nodes(node).into_iter().enumerate() {
+            let param = (index + 1).to_string();
+            let resolved = self.resolve_all(argument);
+            let states = self.states_with_hop(resolved, &param, line);
+            bindings.insert(param, states);
+        }
+        self.analyzed_functions.insert(name.clone());
+        self.analyze_function(&name, Some(bindings));
+    }
+
+    fn analyze_function(&mut self, name: &str, bindings: Option<HashMap<String, Vec<TaintState>>>) {
+        let Some(body) = self.functions.get(name).copied() else {
+            return;
+        };
+        if !self.active_functions.insert(name.to_string()) {
+            return;
+        }
+        let saved_tainted = self.tainted.clone();
+        let saved_bindings = std::mem::replace(&mut self.positional_bindings, bindings);
+        self.visit(body, name);
+        self.positional_bindings = saved_bindings;
+        self.tainted = saved_tainted;
+        self.active_functions.remove(name);
     }
 
     fn command_name(&self, node: Node<'_>) -> Option<String> {
         node.child_by_field_name("name").map(|n| self.text(n))
     }
 
-    /// Find the taint origin reachable from `node`, if any.
+    /// Every taint origin reachable from `node`.
     ///
-    /// Resolution order follows document order for variable expansions, then
-    /// falls back to source commands embedded in a substitution, then to
-    /// literal paths under a writable mount.
-    fn resolve(&self, node: Node<'a>) -> Option<Resolved> {
+    /// Expansions are resolved in document order (each distinct origin is
+    /// kept), then source commands embedded in substitutions, then literal
+    /// paths under a writable mount.
+    fn resolve_all(&self, node: Node<'a>) -> Vec<Resolved> {
+        let mut out = Vec::new();
         for (name, line) in self.collect_expansions(node) {
-            if let Some(state) = self.tainted.get(&name) {
-                return Some(Resolved {
-                    source: state.source.clone(),
-                    hops: state.hops.clone(),
-                    expr: format!("${name}"),
-                });
+            let numeric =
+                !name.is_empty() && name != "0" && name.chars().all(|c| c.is_ascii_digit());
+            if numeric {
+                if let Some(bindings) = &self.positional_bindings {
+                    if let Some(states) = bindings.get(&name) {
+                        for state in states {
+                            push_unique(
+                                &mut out,
+                                Resolved {
+                                    source: state.source.clone(),
+                                    hops: state.hops.clone(),
+                                    expr: format!("${name}"),
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
             }
-            if let Some(entry) = &self.defs.positional {
-                if !name.is_empty() && name != "0" && name.chars().all(|c| c.is_ascii_digit()) {
-                    return Some(Resolved {
+            if let Some(states) = self.tainted.get(&name) {
+                for state in states {
+                    push_unique(
+                        &mut out,
+                        Resolved {
+                            source: state.source.clone(),
+                            hops: state.hops.clone(),
+                            expr: format!("${name}"),
+                        },
+                    );
+                }
+                continue;
+            }
+            if numeric {
+                if let Some(entry) = &self.defs.positional {
+                    push_unique(
+                        &mut out,
+                        Resolved {
+                            source: ShellSourceRef {
+                                name: entry.def.name.clone(),
+                                kind: ShellSourceKind::Positional,
+                                label: format!("${name}"),
+                                line,
+                                class: class_of(entry.primary),
+                                writable_mount: None,
+                            },
+                            hops: Vec::new(),
+                            expr: format!("${name}"),
+                        },
+                    );
+                    continue;
+                }
+            }
+            if let Some(entry) = self.defs.environment.get(name.as_str()) {
+                push_unique(
+                    &mut out,
+                    Resolved {
                         source: ShellSourceRef {
                             name: entry.def.name.clone(),
-                            kind: ShellSourceKind::Positional,
+                            kind: ShellSourceKind::Environment,
                             label: format!("${name}"),
                             line,
                             class: class_of(entry.primary),
@@ -744,48 +810,45 @@ impl<'a> Analyzer<'a> {
                         },
                         hops: Vec::new(),
                         expr: format!("${name}"),
-                    });
-                }
-            }
-            if let Some(entry) = self.defs.environment.get(name.as_str()) {
-                return Some(Resolved {
-                    source: ShellSourceRef {
-                        name: entry.def.name.clone(),
-                        kind: ShellSourceKind::Environment,
-                        label: format!("${name}"),
-                        line,
-                        class: class_of(entry.primary),
-                        writable_mount: None,
                     },
+                );
+            }
+        }
+
+        for source in self.resolve_source_commands(node) {
+            push_unique(
+                &mut out,
+                Resolved {
+                    expr: source.label.clone(),
+                    source,
                     hops: Vec::new(),
-                    expr: format!("${name}"),
-                });
+                },
+            );
+        }
+        // A literal path is a fallback origin, used when no expansion or
+        // source command supplied one. Skipping it here avoids reporting the
+        // argument of `cat /configs/file` twice (once as the cat source with
+        // its writable-mount upgrade, once as a bare path literal).
+        if out.is_empty() {
+            for source in self.resolve_writable_literals(node) {
+                push_unique(
+                    &mut out,
+                    Resolved {
+                        expr: source.label.clone(),
+                        source,
+                        hops: Vec::new(),
+                    },
+                );
             }
         }
-
-        if let Some(source) = self.resolve_source_command(node) {
-            let expr = source.label.clone();
-            return Some(Resolved {
-                source,
-                hops: Vec::new(),
-                expr,
-            });
-        }
-
-        self.resolve_writable_literal(node).map(|source| {
-            let expr = source.label.clone();
-            Resolved {
-                source,
-                hops: Vec::new(),
-                expr,
-            }
-        })
+        out
     }
 
-    /// A command inside `node` whose stdout the profile marks as a source.
-    fn resolve_source_command(&self, node: Node<'a>) -> Option<ShellSourceRef> {
+    /// Commands inside `node` whose stdout the profile marks as a source.
+    fn resolve_source_commands(&self, node: Node<'a>) -> Vec<ShellSourceRef> {
         let mut commands = Vec::new();
         collect_kind_nodes(node, "command", &mut commands);
+        let mut out = Vec::new();
         for command in commands {
             if command.id() == node.id() {
                 // A sink command is not its own source.
@@ -810,7 +873,7 @@ impl<'a> Analyzer<'a> {
             let writable = words
                 .iter()
                 .find_map(|word| self.defs.writable_prefix_for(word));
-            return Some(ShellSourceRef {
+            let source = ShellSourceRef {
                 name: entry.def.name.clone(),
                 kind: ShellSourceKind::Command,
                 label,
@@ -823,30 +886,37 @@ impl<'a> Analyzer<'a> {
                     class_of(entry.primary)
                 },
                 writable_mount: writable.map(|entry| entry.prefix.to_string()),
-            });
+            };
+            if !out.contains(&source) {
+                out.push(source);
+            }
         }
-        None
+        out
     }
 
-    /// A literal path under a writable mount used directly by the sink, e.g.
+    /// Literal paths under a writable mount used directly by the sink, e.g.
     /// `sh /tmp/run.sh`.
-    fn resolve_writable_literal(&self, node: Node<'a>) -> Option<ShellSourceRef> {
+    fn resolve_writable_literals(&self, node: Node<'a>) -> Vec<ShellSourceRef> {
         let mut words = Vec::new();
         collect_kind_nodes(node, "word", &mut words);
+        let mut out = Vec::new();
         for word in words {
             let value = self.text(word);
             if let Some(entry) = self.defs.writable_prefix_for(&value) {
-                return Some(ShellSourceRef {
+                let source = ShellSourceRef {
                     name: entry.def.name.clone(),
                     kind: ShellSourceKind::PathPrefix,
                     label: truncate(&value),
                     line: line_of(word),
                     class: class_of(entry.primary),
                     writable_mount: Some(entry.prefix.to_string()),
-                });
+                };
+                if !out.contains(&source) {
+                    out.push(source);
+                }
             }
         }
-        None
+        out
     }
 
     fn argument_words(&self, command: Node<'a>) -> Vec<String> {
@@ -892,18 +962,39 @@ impl<'a> Analyzer<'a> {
 
 // ── AST helpers ─────────────────────────────────────────────────────────────
 
-fn line_of(node: Node<'_>) -> u32 {
-    node.start_position().row as u32 + 1
+fn push_unique(out: &mut Vec<Resolved>, item: Resolved) {
+    if !out.contains(&item) {
+        out.push(item);
+    }
 }
 
-fn collect_kind_ranges(node: Node<'_>, kinds: &[&str], out: &mut Vec<(usize, usize)>) {
-    if kinds.contains(&node.kind()) {
-        out.push((node.start_byte(), node.end_byte()));
+fn collect_function_definitions<'a>(
+    node: Node<'a>,
+    src: &[u8],
+    functions: &mut HashMap<String, Node<'a>>,
+    order: &mut Vec<String>,
+) {
+    if REDACTED_KINDS.contains(&node.kind()) {
+        return;
+    }
+    if node.kind() == "function_definition" {
+        if let (Some(name), Some(body)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("body"),
+        ) {
+            let name =
+                String::from_utf8_lossy(&src[name.start_byte()..name.end_byte()]).into_owned();
+            if !functions.contains_key(&name) {
+                order.push(name.clone());
+            }
+            functions.insert(name, body);
+        }
         return;
     }
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_kind_ranges(child, kinds, out);
+    let children: Vec<Node<'a>> = node.named_children(&mut cursor).collect();
+    for child in children {
+        collect_function_definitions(child, src, functions, order);
     }
 }
 
@@ -919,15 +1010,6 @@ fn collect_kind_nodes<'tree>(node: Node<'tree>, kind: &str, out: &mut Vec<Node<'
     for child in children {
         collect_kind_nodes(child, kind, out);
     }
-}
-
-fn truncate(value: &str) -> String {
-    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= MAX_LABEL_CHARS {
-        return collapsed;
-    }
-    let head: String = collapsed.chars().take(MAX_LABEL_CHARS).collect();
-    format!("{head}…")
 }
 
 #[cfg(test)]
@@ -1594,5 +1676,142 @@ sources:
         assert_eq!(report.summary.files_scanned, 1);
         assert_eq!(report.flows.len(), 1);
         assert_eq!(report.flows[0].script, "rcS");
+    }
+
+    // ── Interprocedural parameters and every-source reporting ──────────────
+
+    #[test]
+    fn function_parameters_bind_to_call_arguments() {
+        let script = concat!(
+            "#!/bin/sh\n",
+            "rewrite_config_value()\n",
+            "{\n",
+            "    file=$1\n",
+            "    key=$2\n",
+            "    newvalue=$3\n",
+            "    if [ -f $file ]; then\n",
+            "        sed -i \"s/$key=.*/$key=$newvalue/g\" $file\n",
+            "    fi\n",
+            "}\n",
+            "wpaconf_file=/tmp/wpa.conf\n",
+            "wifissid=$(cat /configs/.wifissid)\n",
+            "rewrite_config_value $wpaconf_file ssid \"\\\"$wifissid\\\"\"\n",
+        );
+        let flows = analyze(script);
+
+        // `$2` and `$3` are bound to `ssid` and `"$wifissid"` at the call
+        // site, so only the call-site argument that carries a source flows to
+        // the sed sink; the generic positional-parameter guess no longer fires.
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        let flow = &flows[0];
+        assert_eq!(flow.sink.family, "sed-var-injection");
+        assert_eq!(flow.sink.line, 8);
+        assert_eq!(flow.function, "rewrite_config_value");
+        assert_eq!(flow.source.label, "cat /configs/.wifissid");
+        let hops: Vec<(&str, &str, u32)> = flow
+            .hops
+            .iter()
+            .map(|hop| (hop.from.as_str(), hop.variable.as_str(), hop.line))
+            .collect();
+        assert_eq!(
+            hops,
+            vec![
+                ("cat /configs/.wifissid", "wifissid", 12),
+                ("$wifissid", "3", 13),
+                ("$3", "newvalue", 6),
+            ]
+        );
+    }
+
+    #[test]
+    fn function_argument_forwarding_from_a_script_positional_stays_primary() {
+        let script = concat!(
+            "#!/bin/sh\n",
+            "run() {\n",
+            "    local c=$1\n",
+            "    sh -c \"$c\"\n",
+            "}\n",
+            "run \"$2\"\n",
+        );
+        let flows = analyze(script);
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0].function, "run");
+        assert_eq!(flows[0].sink.family, "sh-c-var");
+        assert_eq!(flows[0].source.label, "$2");
+        assert_eq!(flows[0].source.class, SourceClass::Primary);
+    }
+
+    #[test]
+    fn an_uncalled_function_still_uses_generic_positional_sources() {
+        let flows = analyze("#!/bin/sh\nrun() {\n  local c=$1\n  sh -c \"$c\"\n}\n");
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0].function, "run");
+        assert_eq!(flows[0].source.label, "$1");
+    }
+
+    #[test]
+    fn every_tainted_variable_at_a_sink_is_reported() {
+        let script = concat!(
+            "#!/bin/sh\n",
+            "a=$1\n",
+            "b=$(cat /configs/.wifipasswd)\n",
+            "eval \"$a $b\"\n",
+        );
+        let flows = analyze(script);
+        assert_eq!(flows.len(), 2, "{flows:?}");
+        let labels: Vec<&str> = flows.iter().map(|f| f.source.label.as_str()).collect();
+        assert!(labels.contains(&"$1"), "{labels:?}");
+        assert!(labels.contains(&"cat /configs/.wifipasswd"), "{labels:?}");
+        assert!(flows.iter().all(|f| f.sink.family == "dynamic-eval"));
+    }
+
+    #[test]
+    fn a_variable_combining_two_sources_reports_both_at_the_sink() {
+        let script = concat!(
+            "#!/bin/sh\n",
+            "a=$1\n",
+            "b=$(cat /configs/.wifissid)\n",
+            "combined=\"$a:$b\"\n",
+            "sed -i \"s/x=$combined/g\" /etc/f.conf\n",
+        );
+        let flows = analyze(script);
+        assert_eq!(flows.len(), 2, "{flows:?}");
+        let labels: Vec<&str> = flows.iter().map(|f| f.source.label.as_str()).collect();
+        assert!(labels.contains(&"$1"), "{labels:?}");
+        assert!(labels.contains(&"cat /configs/.wifissid"), "{labels:?}");
+    }
+
+    #[test]
+    fn a_command_word_inside_another_commands_argument_is_not_a_sink() {
+        let flows = analyze(
+            "#!/bin/sh\nRESULT=$1\necho \"(T _ T) kback can not mount! result:[$RESULT] retry...\"\n",
+        );
+        assert!(flows.is_empty(), "{flows:?}");
+    }
+
+    #[test]
+    fn quoted_path_argument_does_not_satisfy_unquoted_path_sink() {
+        let flows = analyze("#!/bin/sh\nsrc=$1\ncp \"$src\" /tmp/out\n");
+        assert!(flows.is_empty(), "{flows:?}");
+    }
+
+    #[test]
+    fn writable_mount_upgrades_cat_without_a_duplicate_path_literal() {
+        let script = "#!/bin/sh\nv=$(cat /configs/.wifissid)\neval \"$v\"\n";
+        let overlay = overlay_file(
+            r#"
+name: shell-example
+sources:
+  primary:
+    - name: writable-mount-read
+      kind: path-prefix
+      paths: ["/configs/"]
+"#,
+        );
+        let flows = analyze_with_profile(script, Some(overlay.path()));
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0].source.label, "cat /configs/.wifissid");
+        assert_eq!(flows[0].source.class, SourceClass::Primary);
+        assert_eq!(flows[0].source.writable_mount.as_deref(), Some("/configs/"));
     }
 }

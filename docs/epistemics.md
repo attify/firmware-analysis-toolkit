@@ -25,7 +25,7 @@ Both `--json` and `--as-taint-json` preserve the binary models' identity in `mod
 
 ### Shell taint: `taint --lang shell`
 
-Shell is the firmware layer where source-to-sink reachability is cheapest to show. `--lang shell` parses scripts with `tree-sitter-bash` and walks assignments forward, so `$(cat /configs/...)` → `$var` → `sed -i "s/.../$var/g"` comes back as one chain instead of an isolated grep hit. Findings serialize to the same `TaintFinding` JSON as `fat taint --json`, so anything that already reads taint findings deserializes them unchanged.
+Shell is the firmware layer where source-to-sink reachability is cheapest to show. `--lang shell` parses scripts with `tree-sitter-bash` and walks assignments forward, so `$(cat /configs/...)` → `$var` → `sed -i "s/.../$var/g"` comes back as one chain instead of an isolated grep hit. Function calls bind `$1..$N` to the resolved caller arguments, and every distinct named source reaching a sink is kept as a separate flow. Findings serialize to the same `TaintFinding` JSON as `fat taint --json`, so anything that already reads taint findings deserializes them unchanged.
 
 ```bash
 fat taint --lang shell --file ./app/init/wifi.sh --summary

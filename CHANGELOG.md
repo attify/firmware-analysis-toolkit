@@ -4,6 +4,8 @@
 
 ### Added
 
+- `audit c --rootfs <dir>` builds a Joern CPG from C sources and runs command-injection proof queries. `--decompiled` first cleans r2ghidra/Ghidra pseudocode (`sym.*`, `_reloc.*`, undefined types) into a temporary tree. CPGs are published atomically only after c2cpg succeeds, preserving an existing `--cpg` file on failure. Without `--cpg`, JSON reports `"cpg": null` and `"cpg_retained": false`; text mode prints no deleted artifact path.
+- Shell taint binds function positional parameters to the resolved caller arguments at each call site, reports every distinct named source reaching a sink, and ignores command words inside other commands' arguments (for example `echo "cannot mount! [$RESULT]"`). The built-in `shell-command-exec` sink profile is now `version: 2` (`command_pattern`, `requires_unquoted_argument`); version 2 profiles require FAT 2.2.0+, while existing version 1 profiles remain valid.
 - `fat edge-ai scan` accepts a file or saved project alongside directory scans.
   It reads embedded TFLite graphs and three Novatek layouts, tracks companions
   and partial recovery, and distinguishes opaque wrappers and hints from models.
