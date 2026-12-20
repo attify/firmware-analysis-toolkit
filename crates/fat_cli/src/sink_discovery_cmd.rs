@@ -159,6 +159,7 @@ fn validate_profile(path: &Path) -> DynResult<()> {
         .map_err(|err| format!("invalid sink profile '{}': {err}", path.display()))?;
     let mut view = Report::new("Sink profile validation");
     view.kv("profile", &profile.name);
+    view.kv("version", profile.version.to_string());
     view.kv("file", path.display().to_string());
     view.kv("target", profile.target.as_deref().unwrap_or("binary"));
     view.kv(

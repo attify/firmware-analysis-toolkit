@@ -3000,7 +3000,8 @@ Examples:
 
 Tips:
   - Use --decompiled for r2ghidra/Ghidra pseudocode; normal C can be passed as-is.
-  - Pass --cpg when you want to keep and inspect the Joern CPG; otherwise it is temporary.
+  - Pass --cpg to keep a copyable CPG path; without it JSON reports `"cpg": null` and `"cpg_retained": false`.
+  - A failed c2cpg run preserves an existing --cpg file; a successful run publishes atomically.
   - The Joern query output is text proof evidence; it is not a TaintFinding array.
 "#;
 

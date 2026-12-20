@@ -98,12 +98,8 @@ fn run_c(args: CProofArgs) -> DynResult<()> {
         .map(|dir| dir.path())
         .unwrap_or(&args.rootfs);
 
+    let retained_cpg = args.cpg.is_some();
     let (_cpg_temp, cpg_path) = if let Some(path) = &args.cpg {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
         (None, path.clone())
     } else {
         let temp = tempfile::Builder::new().prefix("fat-audit-c-").tempdir()?;
@@ -119,18 +115,28 @@ fn run_c(args: CProofArgs) -> DynResult<()> {
     )?;
 
     if args.json {
+        let cpg_value = if retained_cpg {
+            serde_json::json!(cpg_path.display().to_string())
+        } else {
+            serde_json::Value::Null
+        };
         let report = serde_json::json!({
             "schema_version": "fat.c-cpg-audit.v1",
             "rootfs": args.rootfs.display().to_string(),
             "decompiled": args.decompiled,
             "primary_sources": args.primary_source,
             "secondary_sources": args.secondary_source,
-            "cpg": cpg_path.display().to_string(),
+            "cpg": cpg_value,
+            "cpg_retained": retained_cpg,
             "query_output": output,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        eprintln!("CPG: {}", cpg_path.display());
+        if retained_cpg {
+            eprintln!("CPG: {}", cpg_path.display());
+        } else {
+            eprintln!("CPG: temporary (not retained; pass --cpg <path> to keep it)");
+        }
         print!("{output}");
         if !output.ends_with('\n') {
             println!();

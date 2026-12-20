@@ -54,6 +54,7 @@ to 4 MiB and 4,096 entries. Other inputs retain byte-level measurements.
 | `experiment external ... --json` | `external-campaign-command/v1` |
 | External campaign manifest | `external-campaign/v1` |
 | `decompile --json` | `fat-decompile-raw/v1` |
+| `audit c --json` | `fat.c-cpg-audit.v1` |
 | `signature-fit --json` | `signature-fit/v2` |
 | Signature-fit artifact export | `signature-fit-artifacts/v2` |
 | `bootloader handoff --json` | `bootloader-handoff/v1` |

@@ -48,6 +48,15 @@ Use `--source-profile` to declare target-specific sources. A `path-prefix` sourc
 
 Shell taint is deliberately unsound: shell is too dynamic to prove reachability. Every finding is a `Candidate` at `WEAK` strength, and only flows with a named source are reported. For sink hits without provenance, use `fat sink-discovery --rootfs`.
 
+### Sink profile versions
+
+| Sink profile version | Fields | Reader compatibility |
+| --- | --- | --- |
+| Version 1 | ELF evidence fields and shell `pattern`, `severity`, `note` | Readable by FAT 2.1.x and 2.2.0+ |
+| Version 2 | Adds shell `command_pattern` and `requires_unquoted_argument` | Requires FAT 2.2.0+; rejected by older readers |
+
+The built-in `shell-command-exec` profile is version 2. Exported version 2 profiles are not read by FAT 2.1.x or earlier; keep a version 1 copy when sharing with older builds. A version 1 profile that declares `command_pattern` or `requires_unquoted_argument` is rejected.
+
 ## One-shot shell audit
 
 ```bash
@@ -79,7 +88,12 @@ or `--secondary-source` names you supply to `system`/`popen`/`exec*` sinks.
 (`sym.*` and `_reloc.*` identifiers, undefined types, GCC intrinsics) into a
 temporary tree before parsing. This requires `joern` and `c2cpg` on the host.
 The JSON report keeps the query text in `query_output`; it is proof evidence,
-not a `TaintFinding` array.
+not a `TaintFinding` array. A CPG is staged in a fresh directory and published
+atomically only after c2cpg succeeds and produces a non-empty file, so an
+existing `--cpg` artifact is preserved on failure. Without `--cpg`, the CPG is
+temporary: JSON reports `"cpg": null` with `"cpg_retained": false`, and text
+mode prints no copyable artifact path. Joern scratch files stay in a separate
+temporary directory.
 
 ## Interpret findings
 

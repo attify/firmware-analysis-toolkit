@@ -302,6 +302,15 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
     }
 
     for (family_name, family) in &profile.families {
+        if profile.version < 2
+            && (family.command_pattern.is_some() || family.requires_unquoted_argument)
+        {
+            return Err(format!(
+                "family '{family_name}' uses command_pattern/requires_unquoted_argument, introduced in sink profile version 2, but profile '{}' declares version {}",
+                profile.name, profile.version
+            ));
+        }
+
         for seed in &family.string_seeds {
             if seed.value.trim().is_empty() {
                 return Err(format!(
@@ -692,6 +701,7 @@ mod tests {
     fn parses_shell_command_exec_profile() {
         let profile = parse_sink_profile(SHELL_COMMAND_EXEC_PROFILE_YAML).unwrap();
         assert_eq!(profile.name, "shell-command-exec");
+        assert_eq!(profile.version, 2);
         assert_eq!(profile.target.as_deref(), Some("shell"));
         let expected = [
             ("dynamic-eval", Severity::High),
@@ -923,7 +933,7 @@ families:
     fn rejects_invalid_or_empty_command_pattern() {
         for command_pattern in ["", "   ", "(unclosed"] {
             let yaml = format!(
-                "name: bad\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    command_pattern: '{command_pattern}'\n"
+                "name: bad\nversion: 2\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    command_pattern: '{command_pattern}'\n"
             );
             assert!(
                 parse_sink_profile(&yaml).is_err(),
@@ -934,8 +944,67 @@ families:
 
     #[test]
     fn rejects_unquoted_argument_requirement_without_a_pattern() {
-        let yaml = "name: bad\nversion: 1\nfamilies:\n  dynamic-eval:\n    requires_unquoted_argument: true\n";
+        let yaml = "name: bad\nversion: 2\nfamilies:\n  dynamic-eval:\n    requires_unquoted_argument: true\n";
         assert!(parse_sink_profile(yaml).is_err());
+    }
+
+    #[test]
+    fn version_1_profiles_reject_version_2_shell_fields() {
+        for field in ["command_pattern: eval", "requires_unquoted_argument: true"] {
+            let yaml = format!(
+                "name: old\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    {field}\n"
+            );
+            let error = parse_sink_profile(&yaml).unwrap_err();
+            assert!(error.contains("version 2"), "{error}");
+        }
+    }
+
+    /// Compatibility matrix for sink profile versions:
+    ///
+    /// | Profile | Pre-PR reader (v1) | Current reader |
+    /// | ------- | ------------------ | -------------- |
+    /// | v1      | pass               | pass           |
+    /// | v2      | reject unknown field | pass         |
+    #[test]
+    fn sink_profile_version_compatibility_matrix() {
+        #[derive(serde::Deserialize)]
+        struct LegacyProfile {
+            #[allow(dead_code)]
+            name: String,
+            #[allow(dead_code)]
+            version: u32,
+            #[allow(dead_code)]
+            description: Option<String>,
+            #[allow(dead_code)]
+            target: Option<String>,
+            families: BTreeMap<String, LegacyFamily>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyFamily {
+            #[allow(dead_code)]
+            pattern: Option<String>,
+            #[allow(dead_code)]
+            severity: Option<Severity>,
+            #[allow(dead_code)]
+            note: Option<String>,
+        }
+        impl LegacyProfile {
+            fn families_are_readable(&self) -> bool {
+                !self.families.is_empty()
+            }
+        }
+
+        let v1 = "name: legacy\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    severity: high\n";
+        let legacy_v1: LegacyProfile = serde_yaml::from_str(v1).unwrap();
+        assert!(legacy_v1.families_are_readable());
+        assert!(parse_sink_profile(v1).is_ok());
+
+        // Version 2 differs from version 1 specifically by adding fields the
+        // pre-PR reader rejects, so the version number is now meaningful.
+        assert!(serde_yaml::from_str::<LegacyProfile>(SHELL_COMMAND_EXEC_PROFILE_YAML).is_err());
+        let current = parse_sink_profile(SHELL_COMMAND_EXEC_PROFILE_YAML).unwrap();
+        assert_eq!(current.version, 2);
     }
 
     #[test]

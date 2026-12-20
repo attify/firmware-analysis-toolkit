@@ -4,8 +4,8 @@
 
 ### Added
 
-- `audit c --rootfs <dir>` builds a Joern CPG from C sources and runs command-injection proof queries; `--decompiled` cleans r2ghidra/Ghidra pseudocode (`sym.*`, `_reloc.*`, undefined types) into a temporary tree first. The normalizer applies the same cleanup to its decompiled source trees, and `proof::cpg` fixes inline query execution and exposes `analyze_command_injection`.
-- Shell taint binds function `$1..$N` to the resolved caller arguments at each call site (uncalled functions still analyze once with generic positional sources), reports every distinct named source reaching a sink, and matches sink families against command names and unquoted argument expansions through `command_pattern`/`requires_unquoted_argument`. `shell_scan` runs on the tree-sitter-bash AST so a command word inside another command's argument (`echo "cannot mount! [$RESULT]"`) is no longer a sink.
+- `audit c --rootfs <dir>` builds a Joern CPG from C sources and runs command-injection proof queries. `--decompiled` first cleans r2ghidra/Ghidra pseudocode (`sym.*`, `_reloc.*`, undefined types) into a temporary tree. CPGs are published atomically only after c2cpg succeeds, preserving an existing `--cpg` file on failure. Without `--cpg`, JSON reports `"cpg": null` and `"cpg_retained": false`; text mode prints no deleted artifact path.
+- Shell taint binds function positional parameters to the resolved caller arguments at each call site, reports every distinct named source reaching a sink, and ignores command words inside other commands' arguments (for example `echo "cannot mount! [$RESULT]"`). The built-in `shell-command-exec` sink profile is now `version: 2` (`command_pattern`, `requires_unquoted_argument`); version 2 profiles require FAT 2.2.0+, while existing version 1 profiles remain valid.
 - `fat edge-ai scan` accepts a file or saved project alongside directory scans.
   It reads embedded TFLite graphs and three Novatek layouts, tracks companions
   and partial recovery, and distinguishes opaque wrappers and hints from models.

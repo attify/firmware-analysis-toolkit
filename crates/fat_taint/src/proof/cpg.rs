@@ -20,22 +20,41 @@ pub enum CpgError {
 }
 
 /// Build a CPG from a directory of C source files.
+///
+/// c2cpg writes into a fresh staging directory next to the destination; the
+/// finished artifact is verified and then renamed over `output_cpg` so a
+/// failed or no-op producer never reuses an older file or replaces a previous
+/// artifact with partial output.
 pub fn build_cpg(source_dir: &Path, output_cpg: &Path) -> Result<(), CpgError> {
-    check_c2cpg()?;
-
     info!(source = %source_dir.display(), cpg = %output_cpg.display(), "Building CPG");
 
+    let staging = staging_dir(output_cpg)?;
+    let staged_cpg = staging.path().join("output.cpg.bin");
+    build_cpg_into(source_dir, &staged_cpg)?;
+    std::fs::rename(&staged_cpg, output_cpg)?;
+    info!(cpg = %output_cpg.display(), "CPG built successfully");
+    Ok(())
+}
+
+fn staging_dir(output_cpg: &Path) -> Result<tempfile::TempDir, CpgError> {
+    let parent = output_cpg
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    Ok(tempfile::Builder::new()
+        .prefix("fat-cpg-stage-")
+        .tempdir_in(parent)?)
+}
+
+fn build_cpg_into(source_dir: &Path, staged_cpg: &Path) -> Result<(), CpgError> {
+    check_c2cpg()?;
     let c2cpg = find_c2cpg()?;
-    if let Some(parent) = output_cpg.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
 
     let output = Command::new(&c2cpg)
         .arg(source_dir)
         .arg("--output")
-        .arg(output_cpg)
+        .arg(staged_cpg)
         .output()
         .map_err(|e| CpgError::C2cpgFailed(e.to_string()))?;
 
@@ -44,7 +63,17 @@ pub fn build_cpg(source_dir: &Path, output_cpg: &Path) -> Result<(), CpgError> {
         return Err(CpgError::C2cpgFailed(stderr.into_owned()));
     }
 
-    info!(cpg = %output_cpg.display(), "CPG built successfully");
+    let metadata = std::fs::metadata(staged_cpg).map_err(|_| {
+        CpgError::C2cpgFailed(
+            "c2cpg reported success but produced no CPG artifact in the staging directory"
+                .to_string(),
+        )
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(CpgError::C2cpgFailed(
+            "c2cpg produced an empty CPG artifact".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -55,17 +84,14 @@ pub fn run_query(cpg_path: &Path, query_script: &Path) -> Result<String, CpgErro
     info!(cpg = %cpg_path.display(), query = %query_script.display(), "Running query");
 
     // Joern creates its scratch `workspace/` directory in the current working
-    // directory, so run beside the selected CPG instead of polluting the
-    // caller's checkout. Absolute paths keep relative inputs working after
-    // the directory change.
+    // directory. Keep that scratch directory separate from the retained CPG
+    // and pass absolute paths so relative inputs still resolve after the
+    // directory change.
     let cpg_abs = std::fs::canonicalize(cpg_path)?;
     let script_abs = std::fs::canonicalize(query_script)?;
-    let working_dir = cpg_abs
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let scratch = tempfile::Builder::new().prefix("fat-joern-").tempdir()?;
     let output = Command::new("joern")
-        .current_dir(working_dir)
+        .current_dir(scratch.path())
         .arg("--script")
         .arg(&script_abs)
         .arg(&cpg_abs)
@@ -102,14 +128,22 @@ pub fn analyze_command_injection(
     primary_sources: &[String],
     secondary_sources: &[String],
 ) -> Result<String, CpgError> {
-    build_cpg(source_dir, output_cpg)?;
+    let staging = staging_dir(output_cpg)?;
+    let staged_cpg = staging.path().join("result.cpg.bin");
+    build_cpg_into(source_dir, &staged_cpg)?;
+
     let query = crate::proof::queries::command_injection::combined_query(
         primary_sources,
         secondary_sources,
     );
     let tmp = tempfile::NamedTempFile::new()?;
     std::fs::write(tmp.path(), query)?;
-    run_query(output_cpg, tmp.path())
+    let report = run_query(&staged_cpg, tmp.path())?;
+
+    // Publish only after both the producer and the query succeed, so an
+    // existing output is preserved on any failure in this invocation.
+    std::fs::rename(&staged_cpg, output_cpg)?;
+    Ok(report)
 }
 
 /// Load a semantics file into a Joern session.

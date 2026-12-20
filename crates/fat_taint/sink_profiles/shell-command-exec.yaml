@@ -10,6 +10,10 @@
 # in a command argument. Together they keep a command word named inside
 # another command's argument (`echo "cannot mount! [$RESULT]"`) from becoming
 # a sink.
+#
+# Profile version 2 adds those two shell-only fields. Version 2 profiles
+# require FAT 2.2.0 or newer; older readers reject them. Version 1 profiles
+# remain readable by 2.2.0+.
 
 # Every command-name anchor below carries a leading `\b`: without it the bare
 # name also matches as a suffix of a longer word (`parsed`, `xinsmod`, `flush`,
@@ -33,7 +37,7 @@
 # alternative because the preceding space is a non-word character.
 
 name: shell-command-exec
-version: 1
+version: 2
 description: Dangerous shell constructs that execute attacker-influenced data
 target: shell
 
