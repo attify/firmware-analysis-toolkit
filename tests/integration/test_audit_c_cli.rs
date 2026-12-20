@@ -49,3 +49,23 @@ fn audit_c_decompiled_requires_at_least_one_c_file() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("no .c files found"), "{stderr}");
 }
+
+#[test]
+fn audit_c_rejects_a_hidden_source_root_without_decompiled_cleaning() {
+    let dir = tempfile::Builder::new()
+        .prefix(".hidden-c-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(
+        dir.path().join("sample.c"),
+        "int main(void) { return 0; }\n",
+    )
+    .unwrap();
+    let output = fat(&["audit", "c", "--rootfs", dir.path().to_str().unwrap()]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("starts with '.', which c2cpg skips"),
+        "{stderr}"
+    );
+}

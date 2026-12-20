@@ -75,6 +75,18 @@ fn run_c(args: CProofArgs) -> DynResult<()> {
     if !args.rootfs.is_dir() {
         return Err(format!("C source directory not found: {}", args.rootfs.display()).into());
     }
+    let canonical_root = std::fs::canonicalize(&args.rootfs)?;
+    let root_is_hidden = canonical_root
+        .file_name()
+        .map(|name| name.to_string_lossy().starts_with('.'))
+        .unwrap_or(false);
+    if root_is_hidden && !args.decompiled {
+        return Err(format!(
+            "C source directory {} starts with '.', which c2cpg skips; pass --decompiled or move the sources to a visible directory",
+            args.rootfs.display()
+        )
+        .into());
+    }
 
     let _cleaned_dir = if args.decompiled {
         Some(prepare_cleaned_c_sources(&args.rootfs)?)
