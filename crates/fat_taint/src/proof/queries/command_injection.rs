@@ -55,9 +55,10 @@ val httpSources = cpg.call.name({sources})
 val cmdSinks = cpg.call.name({sinks})
 
 val flows = cmdSinks.reachableByFlows(httpSources)
-flows.p.foreach(println)
+val flowList = flows.l
+flowList.p.foreach(println)
 
-println(s"\nTotal primary flows: ${{flows.l.size}}")
+println(s"\nTotal primary flows: ${{flowList.size}}")
 "#
     )
 }
@@ -87,9 +88,10 @@ val persistedSources = cpg.call.name({sources})
 val cmdSinks = cpg.call.name({sinks})
 
 val flows = cmdSinks.reachableByFlows(persistedSources)
-flows.p.foreach(println)
+val flowList = flows.l
+flowList.p.foreach(println)
 
-println(s"\nTotal secondary flows: ${{flows.l.size}}")
+println(s"\nTotal secondary flows: ${{flowList.size}}")
 "#
     )
 }
@@ -110,8 +112,9 @@ val cmdSinks = cpg.call.name({sinks})
 
 println("\n--- Primary (direct request ingress) ---")
 val primaryFlows = cmdSinks.reachableByFlows(httpSources)
-primaryFlows.p.foreach(println)
-println(s"Primary flows: ${{primaryFlows.l.size}}")
+val primaryFlowList = primaryFlows.l
+primaryFlowList.p.foreach(println)
+println(s"Primary flows: ${{primaryFlowList.size}}")
 "#
     );
 
@@ -128,8 +131,9 @@ val persistedSources = cpg.call.name({persisted})
 
 println("\n--- Secondary (persisted state) ---")
 val secondaryFlows = cmdSinks.reachableByFlows(persistedSources)
-secondaryFlows.p.foreach(println)
-println(s"Secondary flows: ${{secondaryFlows.l.size}}")
+val secondaryFlowList = secondaryFlows.l
+secondaryFlowList.p.foreach(println)
+println(s"Secondary flows: ${{secondaryFlowList.size}}")
 "#
         ));
     }

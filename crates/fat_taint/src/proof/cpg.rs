@@ -26,6 +26,11 @@ pub fn build_cpg(source_dir: &Path, output_cpg: &Path) -> Result<(), CpgError> {
     info!(source = %source_dir.display(), cpg = %output_cpg.display(), "Building CPG");
 
     let c2cpg = find_c2cpg()?;
+    if let Some(parent) = output_cpg.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
 
     let output = Command::new(&c2cpg)
         .arg(source_dir)
@@ -49,10 +54,21 @@ pub fn run_query(cpg_path: &Path, query_script: &Path) -> Result<String, CpgErro
 
     info!(cpg = %cpg_path.display(), query = %query_script.display(), "Running query");
 
+    // Joern creates its scratch `workspace/` directory in the current working
+    // directory, so run beside the selected CPG instead of polluting the
+    // caller's checkout. Absolute paths keep relative inputs working after
+    // the directory change.
+    let cpg_abs = std::fs::canonicalize(cpg_path)?;
+    let script_abs = std::fs::canonicalize(query_script)?;
+    let working_dir = cpg_abs
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let output = Command::new("joern")
+        .current_dir(working_dir)
         .arg("--script")
-        .arg(query_script)
-        .arg(cpg_path)
+        .arg(&script_abs)
+        .arg(&cpg_abs)
         .output()
         .map_err(|e| CpgError::QueryFailed(e.to_string()))?;
 
@@ -71,13 +87,29 @@ pub fn run_query(cpg_path: &Path, query_script: &Path) -> Result<String, CpgErro
 /// Run an inline Joern query string against a CPG.
 pub fn run_inline_query(cpg_path: &Path, query: &str) -> Result<String, CpgError> {
     let tmp = tempfile::NamedTempFile::new()?;
-    let script_path = tmp.path().to_path_buf();
+    std::fs::write(tmp.path(), format!("{query}\n"))?;
 
-    // Write the query with CPG import
-    let full_query = format!("importCpg(\"{}\")\n{}\n", cpg_path.display(), query);
-    std::fs::write(&script_path, &full_query)?;
+    // `run_query` loads the CPG positionally; prepending `importCpg` here
+    // would try to open the temporary script as a CPG.
+    run_query(cpg_path, tmp.path())
+}
 
-    run_query(&script_path, &script_path)
+/// Build a CPG from a normalized C source tree and run the command-injection
+/// query (specified sources/sinks plus operator-supplied source names).
+pub fn analyze_command_injection(
+    source_dir: &Path,
+    output_cpg: &Path,
+    primary_sources: &[String],
+    secondary_sources: &[String],
+) -> Result<String, CpgError> {
+    build_cpg(source_dir, output_cpg)?;
+    let query = crate::proof::queries::command_injection::combined_query(
+        primary_sources,
+        secondary_sources,
+    );
+    let tmp = tempfile::NamedTempFile::new()?;
+    std::fs::write(tmp.path(), query)?;
+    run_query(output_cpg, tmp.path())
 }
 
 /// Load a semantics file into a Joern session.
@@ -134,4 +166,51 @@ fn check_joern() -> Result<(), CpgError> {
         .output()
         .map_err(|_| CpgError::JoernNotFound)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Integration check against a local Joern. Skipped on hosts without Joern
+    /// so the workspace test suite stays hermetic.
+    #[test]
+    fn cleaned_decompiled_c_builds_a_cpg_with_named_calls() {
+        if find_c2cpg().is_err() || check_joern().is_err() {
+            return;
+        }
+        // c2cpg skips dot-prefixed directories; use a visible temp directory.
+        let dir = tempfile::Builder::new()
+            .prefix("fat-cpg-")
+            .tempdir()
+            .unwrap();
+        let raw = concat!(
+            "int sym.vuln(int32_t arg1)\n",
+            "{\n",
+            "    char *pcVar1;\n",
+            "    pcVar1 = (*_reloc.getenv)(arg1);\n",
+            "    (*_reloc.system)(pcVar1);\n",
+            "    return 0;\n",
+            "}\n",
+        );
+        std::fs::write(
+            dir.path().join("sample.c"),
+            crate::normalizer::clean::clean_source(raw),
+        )
+        .unwrap();
+        let cpg = dir.path().join("sample.cpg.bin");
+        build_cpg(dir.path(), &cpg).unwrap();
+        let output = run_inline_query(
+            &cpg,
+            "println(\"system_calls=\" + cpg.call.name(\"system\").l.size); \
+             println(\"getenv_calls=\" + cpg.call.name(\"getenv\").l.size)",
+        )
+        .unwrap();
+        assert!(output.contains("system_calls=1"), "{output}");
+        assert!(output.contains("getenv_calls=1"), "{output}");
+
+        let report =
+            analyze_command_injection(dir.path(), &dir.path().join("q.cpg.bin"), &[], &[]).unwrap();
+        assert!(report.contains("Command Injection Analysis"), "{report}");
+    }
 }

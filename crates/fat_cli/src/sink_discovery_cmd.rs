@@ -916,6 +916,8 @@ mod tests {
         let family = fat_taint::sink_discovery::FamilyProfile {
             dangerous_arg: 0,
             pattern: None,
+            command_pattern: None,
+            requires_unquoted_argument: false,
             severity: None,
             note: None,
             string_seeds: vec![fat_taint::sink_discovery::StringSeed {

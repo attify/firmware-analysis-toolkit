@@ -1382,6 +1382,34 @@ pub fn apply(root: &mut Command) {
                 ],
             );
         }
+        if let Some(sub) = cmd.find_subcommand_mut("c") {
+            configure(
+                sub,
+                Some("Build a Joern CPG from C sources and run command-injection proof queries"),
+                Some(AUDIT_C_AFTER),
+                false,
+            );
+            annotate_args(
+                sub,
+                &[
+                    ("rootfs", "Directory containing C source files"),
+                    (
+                        "decompiled",
+                        "Clean r2ghidra/Ghidra decompiled C copies before building the CPG",
+                    ),
+                    (
+                        "primary_source",
+                        "Primary source function name to query (repeatable)",
+                    ),
+                    (
+                        "secondary_source",
+                        "Secondary persisted-state source function name to query (repeatable)",
+                    ),
+                    ("cpg", "Keep the generated CPG at this path"),
+                    ("json", "Emit machine-readable JSON instead of text"),
+                ],
+            );
+        }
     }
     if let Some(cmd) = root.find_subcommand_mut("taint") {
         configure(
@@ -2954,6 +2982,28 @@ Tips:
     source are reported. For sink hits with no provenance, use fat sink-discovery --rootfs.
 "#;
 
+const AUDIT_C_AFTER: &str = r#"Syntax:
+  fat audit c --rootfs <dir> [--decompiled] [--primary-source <name> ...] [--secondary-source <name> ...] [--cpg <file>] [--json]
+
+What it does:
+  Builds a Joern CPG with c2cpg from a directory of C source files and runs the
+  command-injection query (getenv/FCGX_GetParam plus operator-supplied sources
+  to system/popen/exec*). --decompiled first copies each .c file through the
+  r2ghidra/Ghidra cleanup (sym.* and _reloc.* identifiers) into a temporary
+  tree so c2cpg can parse the function bodies. Joern runs only when joern and
+  c2cpg are installed.
+
+Examples:
+  fat audit c --rootfs ./decompiled-c --decompiled --json
+  fat audit c --rootfs ./normalized-c --primary-source config_get --cpg ./target.cpg.bin
+  fat audit c --rootfs ./decompiled-c --decompiled --secondary-source read_cfg --json
+
+Tips:
+  - Use --decompiled for r2ghidra/Ghidra pseudocode; normal C can be passed as-is.
+  - Pass --cpg when you want to keep and inspect the Joern CPG; otherwise it is temporary.
+  - The Joern query output is text proof evidence; it is not a TaintFinding array.
+"#;
+
 const AUDIT_SHELL_AFTER: &str = r#"Syntax:
   fat audit shell --rootfs <dir> [--profile <yaml|builtin-name> ...] [--family <name>] [--summary] [--json]
 
@@ -2981,8 +3031,9 @@ const SINK_DISCOVERY_AFTER: &str = r#"Syntax:
 
 What it does:
   Emits candidate sink evidence. With --file it scans an ELF binary's strings,
-  pointer xrefs, and code patterns; with --rootfs it line-scans shell scripts
-  (*.sh or shebang) under a rootfs against a shell-target profile. The JSON
+  pointer xrefs, and code patterns; with --rootfs it scans shell scripts
+  (*.sh or shebang) on the tree-sitter-bash AST against a shell-target profile.
+  The JSON
   report shows which rules fired, which profile produced them, and how the
   result was scored. It does not claim exploitability or reachability by itself.
 
@@ -2992,7 +3043,9 @@ Profiles:
   - Built-in profiles can also be referenced by name, e.g. --profile shell-command-exec.
   - Pass one or more local YAML profile paths with --profile to extend or replace the default bundle.
   - Shell-target profiles declare `target: shell` and carry a per-family regex
-    `pattern`; --rootfs mode requires one and rejects ELF-only profile bundles.
+    `pattern` (optionally constrained by `command_pattern` and
+    `requires_unquoted_argument`); --rootfs mode requires one and rejects
+    ELF-only profile bundles.
   - Use fat sink-discovery profiles list/show to inspect built-in profiles.
   - Use fat sink-discovery profiles validate to vet community-contributed YAML before sharing it.
 

@@ -4,6 +4,8 @@
 
 ### Added
 
+- `audit c --rootfs <dir>` builds a Joern CPG from C sources and runs command-injection proof queries; `--decompiled` cleans r2ghidra/Ghidra pseudocode (`sym.*`, `_reloc.*`, undefined types) into a temporary tree first. The normalizer applies the same cleanup to its decompiled source trees, and `proof::cpg` fixes inline query execution and exposes `analyze_command_injection`.
+- Shell taint binds function `$1..$N` to the resolved caller arguments at each call site (uncalled functions still analyze once with generic positional sources), reports every distinct named source reaching a sink, and matches sink families against command names and unquoted argument expansions through `command_pattern`/`requires_unquoted_argument`. `shell_scan` runs on the tree-sitter-bash AST so a command word inside another command's argument (`echo "cannot mount! [$RESULT]"`) is no longer a sink.
 - `fat edge-ai scan` accepts a file or saved project alongside directory scans.
   It reads embedded TFLite graphs and three Novatek layouts, tracks companions
   and partial recovery, and distinguishes opaque wrappers and hints from models.

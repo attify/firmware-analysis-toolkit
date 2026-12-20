@@ -90,8 +90,11 @@ Never execute LuaJIT bytecode in `inspect luajit`. Keep text and `--json` on one
 `fat_cli::audit_cmd` owns `audit shell`; `fat_taint::shell_audit` joins `shell_scan` hits to `shell_taint` flows on `(file, line, family)` and keeps sink-only hits.
 It uses only the embedded `shell-base` sources; target-specific sources remain a `--source-profile` overlay on `fat taint --lang shell`.
 Unknown `--family` names fail with the loaded profile's available family list instead of emitting an empty report.
+`audit c` builds a Joern CPG from a C tree through `fat_taint::proof::cpg`; `--decompiled` cleans copies with `normalizer::clean` first so `sym.*`/`_reloc.*` and r2ghidra intrinsics parse.
 
 `fat_taint::shell_scan` classifies scripts by `.sh` extension or a first-line shell shebang. Search uses `read_script_evidence` to read a bounded first line and shares `script_evidence` with audit and taint. Keep the matched line with its evidence. Never infer scripts from body content or classify a truncated interpreter. `search scripts` walks the supplied directory or explicit `--path` without narrowing the inventory to nested rootfs candidates. Escape controls in text only.
+
+Shell sink matching is shared by `shell_scan` and `shell_taint` in `shell_match`: a profile family's `command_pattern` restricts its regex to the invoked command (basename or BusyBox/ToyBox applet) and `requires_unquoted_argument` requires an unquoted expansion in a command argument. Shell taint tracks every distinct named source per sink and binds function `$1..$N` at each call site; uncalled functions are analysed once with generic positional sources.
 
 ## ESP-IDF partition inspection
 

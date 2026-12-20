@@ -102,12 +102,46 @@ pub fn clean_source(source: &str) -> String {
         })
         .into_owned();
 
-    // 6. Add standard headers if not present
+    // 6. Rewrite radare2/rizin symbol prefixes (`sym.foo`, `fcn.0000a2cc`)
+    //    into valid C identifiers so c2cpg parses the function bodies.
+    let symbol_re = Regex::new(r"\b(sym|fcn|loc)\.([A-Za-z0-9_][A-Za-z0-9_.$@-]*)").unwrap();
+    out = symbol_re
+        .replace_all(&out, |caps: &regex::Captures| {
+            format!("{}_{}", &caps[1], sanitize_identifier(&caps[2]))
+        })
+        .into_owned();
+
+    // 7. Resolve rizin's relocation indirection (`(*_reloc.system)(x)`,
+    //    `pc = _reloc.wyze_encrypt_string`) to the imported function name so
+    //    c2cpg records a real call instead of an opaque pointer field access.
+    let reloc_call = Regex::new(r"\(\*\s*_reloc\.([A-Za-z_][A-Za-z0-9_.$@-]*)\s*\)").unwrap();
+    out = reloc_call
+        .replace_all(&out, |caps: &regex::Captures| sanitize_identifier(&caps[1]))
+        .into_owned();
+    let reloc_ref = Regex::new(r"\b_reloc\.([A-Za-z_][A-Za-z0-9_.$@-]*)").unwrap();
+    out = reloc_ref
+        .replace_all(&out, |caps: &regex::Captures| sanitize_identifier(&caps[1]))
+        .into_owned();
+
+    // 8. Add standard headers if not present
     if !out.contains("#include <stdint.h>") {
         out = format!("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\n{out}");
     }
 
     out
+}
+
+fn sanitize_identifier(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Clean all .c files in a directory.
@@ -172,5 +206,49 @@ mod tests {
         let input = "#include <stdint.h>\nuint32_t x = 0;";
         let output = clean_source(input);
         assert_eq!(output.matches("#include <stdint.h>").count(), 1);
+    }
+
+    #[test]
+    fn test_rewrites_radare2_symbol_prefixes() {
+        let input = "bool sym.paracfg_set_ssid(int32_t arg1)\n{\n    fcn.0002c8b4();\n}\n";
+        let output = clean_source(input);
+        assert!(output.contains("sym_paracfg_set_ssid"), "{output}");
+        assert!(output.contains("fcn_0002c8b4();"), "{output}");
+        assert!(!output.contains("sym."), "{output}");
+        assert!(!output.contains("fcn."), "{output}");
+    }
+
+    #[test]
+    fn test_resolves_relocation_calls_and_references() {
+        let input = concat!(
+            "iVar = (*_reloc.net_config_get_config_info)();\n",
+            "(*_reloc.print_module_log_print)\n",
+            "    (arg1, arg2);\n",
+            "pc = _reloc.wyze_encrypt_string;\n",
+            "iVar = (*pc)(arg1, 0x40);\n",
+        );
+        let output = clean_source(input);
+        assert!(
+            output.contains("iVar = net_config_get_config_info();"),
+            "{output}"
+        );
+        assert!(output.contains("print_module_log_print"), "{output}");
+        assert!(output.contains("pc = wyze_encrypt_string;"), "{output}");
+        assert!(!output.contains("_reloc"), "{output}");
+    }
+
+    #[test]
+    fn test_relocation_names_with_invalid_identifier_characters_are_sanitized() {
+        let input = "x = (*_reloc.imp.system)(); y = _reloc.sym.foo;\n";
+        let output = clean_source(input);
+        assert!(output.contains("x = imp_system();"), "{output}");
+        assert!(output.contains("y = sym_foo;"), "{output}");
+    }
+
+    #[test]
+    fn test_does_not_rewrite_ordinary_struct_fields() {
+        let input = "x = obj.field;\n";
+        let output = clean_source(input);
+        assert!(output.contains("obj.field"), "{output}");
     }
 }

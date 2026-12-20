@@ -268,6 +268,10 @@ name = "test_shell_audit_cli"
 path = "../../tests/integration/test_shell_audit_cli.rs"
 
 [[test]]
+name = "test_audit_c_cli"
+path = "../../tests/integration/test_audit_c_cli.rs"
+
+[[test]]
 name = "test_rehost_profiles_cli"
 path = "../../tests/integration/test_rehost_profiles_cli.rs"
 

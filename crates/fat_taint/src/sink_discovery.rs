@@ -150,7 +150,7 @@ pub struct SinkProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect: Option<ProfileDetect>,
     /// Target class the profile consumes: `binary` (ELF evidence, the default)
-    /// or `shell` (line-scan over rootfs scripts).
+    /// or `shell` (AST scan of rootfs scripts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default)]
@@ -196,6 +196,15 @@ pub struct FamilyProfile {
     /// (`target: shell` profiles only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Optional regex anchored to the shell command name. When present, the
+    /// shell scanners only apply `pattern` to a command whose basename (or
+    /// BusyBox/ToyBox applet) matches this expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_pattern: Option<String>,
+    /// Require at least one unquoted variable expansion in a command argument.
+    /// Used by path-argument families so a quoted variable does not qualify.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_unquoted_argument: bool,
     /// Default severity reported for findings in this family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
@@ -321,6 +330,25 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
             }
         }
 
+        if let Some(command_pattern) = &family.command_pattern {
+            if command_pattern.trim().is_empty() {
+                return Err(format!(
+                    "family '{family_name}' has an empty command_pattern"
+                ));
+            }
+            if let Err(err) = regex::Regex::new(command_pattern) {
+                return Err(format!(
+                    "family '{family_name}' has an invalid command_pattern '{command_pattern}': {err}"
+                ));
+            }
+        }
+
+        if family.requires_unquoted_argument && family.pattern.is_none() {
+            return Err(format!(
+                "family '{family_name}' sets requires_unquoted_argument without a pattern"
+            ));
+        }
+
         for pattern in &family.code_patterns {
             validate_weight(pattern.weight, "code pattern weight")?;
             if pattern.id.trim().is_empty() {
@@ -364,6 +392,10 @@ fn validate_sink_profile(profile: &SinkProfile) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_weight(value: f64, label: &str) -> Result<(), String> {
@@ -884,6 +916,25 @@ families:
     pattern: "(unclosed"
     severity: high
 "#;
+        assert!(parse_sink_profile(yaml).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_command_pattern() {
+        for command_pattern in ["", "   ", "(unclosed"] {
+            let yaml = format!(
+                "name: bad\nversion: 1\nfamilies:\n  dynamic-eval:\n    pattern: 'eval'\n    command_pattern: '{command_pattern}'\n"
+            );
+            assert!(
+                parse_sink_profile(&yaml).is_err(),
+                "accepted command_pattern {command_pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unquoted_argument_requirement_without_a_pattern() {
+        let yaml = "name: bad\nversion: 1\nfamilies:\n  dynamic-eval:\n    requires_unquoted_argument: true\n";
         assert!(parse_sink_profile(yaml).is_err());
     }
 

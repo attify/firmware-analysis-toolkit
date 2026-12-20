@@ -1,8 +1,15 @@
 # FAT Sink Profile: shell-command-exec
 # Shell-target companion to linux-command-exec. The ELF
 # string-seed path does not apply to shell scripts; each family here carries
-# a `pattern` regex that `fat sink-discovery --rootfs` applies per line to
-# *.sh / shebang scripts found under a rootfs.
+# a `pattern` regex that the shell scanners apply to tree-sitter-bash command
+# nodes from *.sh / shebang scripts under a rootfs.
+#
+# A family may also carry `command_pattern`, which restricts `pattern` to
+# commands whose basename (or BusyBox/ToyBox applet) matches, and
+# `requires_unquoted_argument`, which requires an unquoted variable expansion
+# in a command argument. Together they keep a command word named inside
+# another command's argument (`echo "cannot mount! [$RESULT]"`) from becoming
+# a sink.
 
 # Every command-name anchor below carries a leading `\b`: without it the bare
 # name also matches as a suffix of a longer word (`parsed`, `xinsmod`, `flush`,
@@ -33,16 +40,19 @@ target: shell
 families:
   dynamic-eval:
     pattern: '\beval\b'
+    command_pattern: eval
     severity: high
     note: arbitrary command execution from any tainted variable
 
   sed-var-injection:
     pattern: '\bsed\s+-[^|]*"[^"]*\$'
+    command_pattern: sed
     severity: high
     note: sed expression with variable interpolation; replacement string can break out of s/// via the GNU e flag or metacharacters
 
   insmod-var-path:
     pattern: '\binsmod\s+[^\s]*\$'
+    command_pattern: insmod
     severity: medium
     note: kernel module path/argument from variable
 
@@ -61,11 +71,14 @@ families:
     # trailing digit of `mkfs.ext4` / `mkfs.jffs2`, and the following `\b`
     # then sits between two word characters and can never hold.
     pattern: '\b(mkfs\.[a-z0-9]+|mount|cp|mv|rm)\b[^"]*\$[0-9A-Za-z_]'
+    command_pattern: 'mkfs\.[a-z0-9]+|mount|cp|mv|rm'
+    requires_unquoted_argument: true
     severity: medium
     note: unquoted variable used as a filesystem path argument
 
   sh-c-var:
     pattern: '\b(sh|ash|bash|dash|hush|mksh|ksh)\s+-c\s+"\$'
+    command_pattern: 'sh|ash|bash|dash|hush|mksh|ksh'
     severity: high
     note: shell invocation with a variable-bearing command string
 
@@ -73,5 +86,6 @@ families:
     # Same alternation as sh-c-var: `ash /tmp/x` and `bash /tmp/x` are the same
     # primitive as `sh /tmp/x` and must not be left behind.
     pattern: '\b(sh|ash|bash|dash|hush|mksh|ksh)\s+/tmp/'
+    command_pattern: 'sh|ash|bash|dash|hush|mksh|ksh'
     severity: high
     note: persistence-free RCE primitive — script staged in tmpfs and executed
