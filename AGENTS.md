@@ -80,7 +80,9 @@ Use readable times and omit the session and run ID line from the text summaries 
 
 ## Decompilation
 
-`fat_cli::decompile_cmd` owns the one-shot r2/r2ghidra run.
+`fat_taint::recon::r2::R2Session` owns the shared r2pipe session lifecycle, `Drop` cleanup, and optional MIPS `anal.gp` via `fat_analyze::mips_gp`.
+`fat_cli::decompile_cmd` owns the one-shot assembly and decompilation views. `fat_cli::resolve_cmd` owns expression evaluation and bounded reads from ELF mappings.
+`fat_cli::walk_cmd` pools sessions by canonical binary path and effective GP. Keep walk targets separate from executable r2 commands. Walk scripts require explicit `--allow-scripts`. Empty or malformed pin checks must fail.
 `--script` files are applied after analysis and before `pdg`; they are user-authored r2 commands (`afn`, `afvn`, `CC`) and remain the reviewable source of truth for names.
 Report script failures with the script path and line, and do not treat r2ghidra's install hint as pseudocode.
 Never execute LuaJIT bytecode in `inspect luajit`. Keep text and `--json` on one model.

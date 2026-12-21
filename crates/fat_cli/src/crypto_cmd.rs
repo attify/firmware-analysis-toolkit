@@ -10,8 +10,9 @@ use crate::style::Palette;
 use crate::trust_boundary_cmd::{
     build_trust_map_json_report, linked_from_governing_path, TrustTierCounts,
 };
+use fat_analyze::mips_gp;
 use fat_package::keys::{find_ascii_hex_aes_keys, find_ms_publickeyblob_base64_blobs};
-use fat_taint::recon::r2;
+use fat_taint::recon::r2::{self, R2OpenOptions, R2Session};
 use fat_taint::recon::trust_boundary::{
     analyze_rootfs_with_progress, TrustBoundaryReport, ROOTFS_ELF_DIRS,
 };
@@ -20,11 +21,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
@@ -139,7 +137,7 @@ pub struct CryptoTrustContext {
 #[derive(Debug, Clone)]
 struct DecompileTarget {
     name: String,
-    addr: String,
+    addr: u64,
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -404,51 +402,9 @@ fn detect_weaknesses(
     weaknesses
 }
 
-fn build_decompile_script(targets: &[DecompileTarget]) -> String {
-    let mut script = String::from("aaa\n");
-    for target in targets {
-        writeln!(script, "echo ===FAT_FUNC:{}===", target.name).unwrap();
-        writeln!(script, "s {}", target.addr).unwrap();
-        script.push_str("pdg\n");
-    }
-    script
-}
-
 fn strip_ansi(s: &str) -> String {
     let re = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     re.replace_all(s, "").to_string()
-}
-
-fn parse_decompile_output(output: &str) -> std::collections::HashMap<String, String> {
-    let cleaned = strip_ansi(output);
-    let marker_re = regex::Regex::new(r"===FAT_FUNC:([^=]+)===").unwrap();
-    let mut map = std::collections::HashMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_lines = Vec::new();
-
-    for line in cleaned.lines() {
-        if let Some(caps) = marker_re.captures(line) {
-            if let Some(name) = current_name.take() {
-                let body = current_lines.join("\n").trim().to_string();
-                if !body.is_empty() {
-                    map.insert(name, body);
-                }
-            }
-            current_name = Some(caps[1].to_string());
-            current_lines.clear();
-        } else if current_name.is_some() {
-            current_lines.push(line);
-        }
-    }
-
-    if let Some(name) = current_name {
-        let body = current_lines.join("\n").trim().to_string();
-        if !body.is_empty() {
-            map.insert(name, body);
-        }
-    }
-
-    map
 }
 
 fn function_matches_export_name(function_name: &str, export_name: &str) -> bool {
@@ -521,7 +477,7 @@ fn select_decompile_targets(
             }
             targets.push(DecompileTarget {
                 name: export.name.clone(),
-                addr: format!("{:#x}", function.address),
+                addr: function.address,
             });
         }
     }
@@ -535,7 +491,7 @@ fn select_decompile_targets(
             if seen.insert(function.name.clone()) {
                 targets.push(DecompileTarget {
                     name: normalized.to_string(),
-                    addr: format!("{:#x}", function.address),
+                    addr: function.address,
                 });
             }
         }
@@ -552,32 +508,35 @@ fn decompile_functions(
         return std::collections::HashMap::new();
     }
 
-    if Command::new("r2").arg("-v").output().is_err() {
+    let gp = mips_gp::resolve_mips_gp_file(binary)
+        .ok()
+        .flatten()
+        .map(|info| info.gp);
+    let Ok(mut session) = R2Session::open(
+        binary,
+        Some(&R2OpenOptions {
+            gp,
+            ..Default::default()
+        }),
+    ) else {
         eprintln!("warning: r2 not found in PATH; skipping crypto decompilation heuristics");
         return std::collections::HashMap::new();
-    }
-
-    let script = build_decompile_script(targets);
-    let mut tmp = match tempfile::NamedTempFile::new() {
-        Ok(file) => file,
-        Err(_) => return std::collections::HashMap::new(),
     };
-    if tmp.write_all(script.as_bytes()).is_err() {
+    if session.analyze().is_err() {
         return std::collections::HashMap::new();
     }
 
-    let output = Command::new("r2")
-        .args(["-q", "-e", "scr.color=0", "-e", "log.level=0", "-i"])
-        .arg(tmp.path())
-        .arg(binary)
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            parse_decompile_output(&String::from_utf8_lossy(&out.stdout))
+    let mut decomp_map = std::collections::HashMap::new();
+    for target in targets {
+        let Ok(source) = session.decompile(target.addr) else {
+            continue;
+        };
+        let body = strip_ansi(&source).trim().to_string();
+        if crate::decompile_cmd::ensure_pseudocode(&body).is_ok() {
+            decomp_map.insert(target.name.clone(), body);
         }
-        _ => std::collections::HashMap::new(),
     }
+    decomp_map
 }
 
 fn detect_decompiled_ecb_weakness(function_name: &str, decomp: &str) -> Option<CryptoWeakness> {
@@ -2602,7 +2561,7 @@ return var_ah;
         let targets = select_decompile_targets(&imports, &exports, &functions);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "gen_short_random_id");
-        assert_eq!(targets[0].addr, "0x2200");
+        assert_eq!(targets[0].addr, 0x2200);
     }
 
     #[test]

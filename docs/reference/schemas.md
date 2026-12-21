@@ -54,11 +54,25 @@ to 4 MiB and 4,096 entries. Other inputs retain byte-level measurements.
 | `experiment external ... --json` | `external-campaign-command/v1` |
 | External campaign manifest | `external-campaign/v1` |
 | `decompile --json` | `fat-decompile-raw/v1` |
+| `resolve --json` | `resolve-report/v1` |
+| `walk --json` | `walk-report/v1` |
 | `audit c --json` | `fat.c-cpg-audit.v1` |
 | `signature-fit --json` | `signature-fit/v2` |
 | Signature-fit artifact export | `signature-fit-artifacts/v2` |
 | `bootloader handoff --json` | `bootloader-handoff/v1` |
 | `kernel ... --json` | `kernel-command/v1` |
+
+`fat-decompile-raw/v1` keeps its existing fields and adds optional
+`symbol_name`, `slice_address` for `--at`, and `asm_output` for `--asm` or `--both`, plus
+optional `loader_hints.gp` and `loader_hints.gp_source` (and
+`loader_hints.gp_verified_by_prologue` when the MIPS prologue agrees).
+For assembly alone, `decompiler` is `radare2` and `raw_output` is empty.
+`resolve-report/v1` reports `expr`, `value`/`value_hex`, optional
+`gp`/`gp_source`, section, region, file offset, and symbol provenance, and an
+optional `read` object carrying the mode, read value, and one-hop `deref`
+provenance. `walk-report/v1` reports `spec`, `sessions_opened`, per-step `id`,
+`op`, `file`, `summary`, `output`, `data`, optional `asm`/`pseudocode`, and an
+optional `check` summary with `passed`, `checked_steps`, and `failures`.
 
 ## Reading the version field
 

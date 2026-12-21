@@ -1,6 +1,9 @@
 //! Mechanical function decompilation through radare2 and r2ghidra.
 
-use fat_analyze::loader::{resolve_loader_hints, LoaderHints};
+use fat_analyze::loader::{resolve_loader_hints, resolve_loader_hints_with_gp, LoaderHints};
+use fat_analyze::mips_gp;
+use fat_analyze::symbol_elf::{self, ElfImage};
+use fat_taint::recon::r2::{R2OpenOptions, R2Session};
 use serde::Serialize;
 use std::error::Error;
 use std::fs;
@@ -10,15 +13,24 @@ use crate::style::Palette;
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
 
+/// ELF symbol type `STT_FUNC`.
+const ELF_STT_FUNC: u8 = 2;
+
 #[derive(Debug, Serialize)]
 struct RawDecompileReport {
     schema_version: &'static str,
     binary: String,
     function_address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slice_address: Option<String>,
     decompiler: &'static str,
     scripts: Vec<String>,
     loader_hints: LoaderHintReport,
     raw_output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asm_output: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,10 +41,16 @@ struct LoaderHintReport {
     family: Option<String>,
     cpu: Option<String>,
     raw_blob: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gp_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gp_verified_by_prologue: Option<String>,
 }
 
-impl From<&LoaderHints> for LoaderHintReport {
-    fn from(hints: &LoaderHints) -> Self {
+impl LoaderHintReport {
+    fn new(hints: &LoaderHints, gp_verified_by_prologue: Option<u64>) -> Self {
         Self {
             arch: hints.arch.clone(),
             bits: hints.bits,
@@ -40,71 +58,303 @@ impl From<&LoaderHints> for LoaderHintReport {
             family: hints.family.clone(),
             cpu: hints.cpu.clone(),
             raw_blob: hints.is_raw_blob,
+            gp: hints.gp.map(|value| format!("0x{value:x}")),
+            gp_source: hints.gp_source.clone(),
+            gp_verified_by_prologue: gp_verified_by_prologue.map(|addr| format!("0x{addr:x}")),
         }
     }
 }
 
-pub fn run(
-    file: &Path,
-    function_addr: &str,
-    arch: Option<&str>,
-    base: Option<&str>,
-    family: Option<&str>,
-    scripts: &[PathBuf],
-    output_dir: Option<&Path>,
-    json: bool,
-    context_depth: usize,
-) -> DynResult<()> {
-    if !file.is_file() {
-        return Err(format!("file not found: {}", file.display()).into());
-    }
-    validate_scripts(scripts)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpMode {
+    Auto,
+    Off,
+    Explicit(u64),
+}
 
-    let address = parse_hex_address(function_addr)?;
-    let user_base = parse_base_address(base)?;
-    let loader_hints = resolve_loader_hints(file, arch, user_base, family)
+pub(crate) fn parse_gp_mode(raw: Option<&str>) -> DynResult<GpMode> {
+    let Some(raw) = raw else {
+        return Ok(GpMode::Auto);
+    };
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "auto" => Ok(GpMode::Auto),
+        "off" | "none" => Ok(GpMode::Off),
+        _ => {
+            let parsed = if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16)
+            } else {
+                trimmed.parse::<u64>()
+            };
+            parsed
+                .map(GpMode::Explicit)
+                .map_err(|_| invalid_gp_error(raw))
+        }
+    }
+}
+
+fn invalid_gp_error(raw: &str) -> Box<dyn Error> {
+    format!("invalid --gp value '{raw}' (expected auto, off, or 0x-prefixed hex)").into()
+}
+
+#[derive(Debug)]
+pub struct DecompileRequest<'a> {
+    pub file: &'a Path,
+    pub function: Option<&'a str>,
+    pub at: Option<&'a str>,
+    pub before: Option<usize>,
+    pub after: Option<usize>,
+    pub asm: bool,
+    pub both: bool,
+    pub gp: Option<&'a str>,
+    pub arch: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub family: Option<&'a str>,
+    pub scripts: &'a [PathBuf],
+    pub output_dir: Option<&'a Path>,
+    pub no_save: bool,
+    pub json: bool,
+    pub context_depth: usize,
+}
+
+pub fn run_request(req: &DecompileRequest<'_>) -> DynResult<()> {
+    if !req.file.is_file() {
+        return Err(format!("file not found: {}", req.file.display()).into());
+    }
+    validate_scripts(req.scripts)?;
+    if req.function.is_none() && req.at.is_none() {
+        return Err("either --function or --at is required".into());
+    }
+    // Multi-level callee context expansion is not implemented; keep the CLI field read.
+    let _ = req.context_depth;
+    let image = symbol_elf::read(req.file).ok();
+
+    let gp_mode = parse_gp_mode(req.gp)?;
+    let user_base = parse_base_address(req.base)?;
+    let (auto_gp, explicit_gp) = match gp_mode {
+        GpMode::Auto => (true, None),
+        GpMode::Off => (false, None),
+        GpMode::Explicit(value) => (false, Some(value)),
+    };
+    let loader_hints = resolve_loader_hints_with_gp(
+        req.file,
+        req.arch,
+        user_base,
+        req.family,
+        auto_gp,
+        explicit_gp,
+    )
+    .map_err(|error| -> Box<dyn Error> { error.into() })?;
+
+    let mut session = R2Session::open(req.file, Some(&r2_open_options(&loader_hints)))
         .map_err(|error| -> Box<dyn Error> { error.into() })?;
-    let raw_output = decompile_function(file, address, context_depth, &loader_hints, scripts)?;
-    let address_text = format!("0x{address:08x}");
-    let binary = file
+    session.analyze()?;
+    apply_scripts(&mut session, req.scripts)?;
+
+    let (function_addr, function_symbol) = match req.function {
+        Some(raw) => {
+            let (addr, symbol) =
+                resolve_target_address_in(image.as_ref(), raw, Some(&mut session))?;
+            (Some(addr), symbol)
+        }
+        None => (None, None),
+    };
+    let (at_addr, at_symbol) = match req.at {
+        Some(raw) => {
+            let (addr, symbol) =
+                resolve_target_address_in(image.as_ref(), raw, Some(&mut session))?;
+            (Some(addr), symbol)
+        }
+        None => (None, None),
+    };
+
+    let target_addr = function_addr
+        .or(at_addr)
+        .ok_or("either --function or --at is required")?;
+    let slice_addr = at_addr.unwrap_or(target_addr);
+    let symbol_name = function_symbol.or(at_symbol);
+
+    let window = disasm_window(at_addr.is_some(), req.before, req.after);
+    let need_asm = req.asm || req.both;
+    let need_pdg = !req.asm || req.both;
+
+    let decompile_entry = if function_addr.is_some() {
+        function_addr
+    } else if need_pdg {
+        Some(enclosing_function_entry(
+            &mut session,
+            image.as_ref(),
+            slice_addr,
+            None,
+        )?)
+    } else {
+        None
+    };
+
+    let asm_text = if need_asm {
+        Some(session.disasm_window_text(slice_addr, window)?)
+    } else {
+        None
+    };
+
+    let raw_output = if need_pdg {
+        let pdg_target = decompile_entry.unwrap_or(slice_addr);
+        let output = session.decompile(pdg_target)?;
+        ensure_pseudocode_at(pdg_target, &output)?;
+        output
+    } else {
+        String::new()
+    };
+    session.close();
+
+    let verification_entry = decompile_entry.or_else(|| {
+        image
+            .as_ref()
+            .and_then(|image| find_enclosing_mips_prologue_or_symbol_in(image, target_addr))
+    });
+    let gp_verified_by_prologue = loader_hints.gp.and_then(|gp| {
+        let image = image.as_ref()?;
+        if !image.is_mips() {
+            return None;
+        }
+        let entry = verification_entry?;
+        let verified = mips_gp::verify_gp_from_prologue(image, entry)?;
+        (verified == gp).then_some(entry)
+    });
+
+    // Keep the decompiled entry distinct from the instruction selected by --at.
+    let entry = verification_entry.unwrap_or(target_addr);
+    let address_text = format!("0x{entry:08x}");
+    let symbol_name = symbol_name.or_else(|| {
+        image
+            .as_ref()
+            .and_then(|image| elf_symbol_name_at(image, entry))
+    });
+    let binary = req
+        .file
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    let raw_path = if !req.no_save && !raw_output.is_empty() {
+        let out_dir = req
+            .output_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("fat-decompile-output"));
+        fs::create_dir_all(&out_dir)?;
+        let raw_path = out_dir.join(format!("{binary}_{address_text}.raw.c"));
+        fs::write(&raw_path, &raw_output)?;
+        Some(raw_path)
+    } else {
+        None
+    };
 
-    let out_dir = output_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("fat-decompile-output"));
-    fs::create_dir_all(&out_dir)?;
-    let raw_path = out_dir.join(format!("{binary}_{address_text}.raw.c"));
-    fs::write(&raw_path, &raw_output)?;
-
-    if json {
+    if req.json {
         let report = RawDecompileReport {
             schema_version: "fat-decompile-raw/v1",
             binary,
             function_address: address_text,
-            decompiler: "r2ghidra",
-            scripts: scripts
+            symbol_name,
+            slice_address: at_addr.map(|addr| format!("0x{addr:08x}")),
+            decompiler: if need_pdg { "r2ghidra" } else { "radare2" },
+            scripts: req
+                .scripts
                 .iter()
                 .map(|script| script.display().to_string())
                 .collect(),
-            loader_hints: (&loader_hints).into(),
+            loader_hints: LoaderHintReport::new(&loader_hints, gp_verified_by_prologue),
             raw_output,
+            asm_output: asm_text,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        let pal = Palette::stderr();
+        let stderr_pal = Palette::stderr();
+        let mut heading_target = format!("{}:{address_text}", req.file.display());
+        if let Some(symbol) = symbol_name.as_deref() {
+            heading_target.push_str(&format!(" ({symbol})"));
+        }
+        if let Some(gp) = loader_hints.gp {
+            let source = loader_hints.gp_source.as_deref().unwrap_or("unknown");
+            heading_target.push_str(&format!(" [gp=0x{gp:x} ({source})]"));
+        }
         eprintln!(
             "{} {}",
-            pal.heading("fat decompile"),
-            pal.info(format!("{}:{}", file.display(), address_text))
+            stderr_pal.heading("fat decompile"),
+            stderr_pal.info(heading_target)
         );
-        eprintln!("raw output: {}", raw_path.display());
-        let code_pal = Palette::stdout();
-        println!("{}", highlight_c_pseudocode(&raw_output, &code_pal));
+        if let Some(path) = raw_path.as_ref() {
+            eprintln!("raw output: {}", path.display());
+        }
+
+        let stdout_pal = Palette::stdout();
+        if req.both {
+            let asm = asm_text.as_deref().unwrap_or_default();
+            print_section_header("Disassembly", &stdout_pal);
+            print_verbatim(asm);
+            println!();
+            print_section_header("Pseudocode", &stdout_pal);
+            println!("{}", highlight_c_pseudocode(&raw_output, &stdout_pal));
+        } else if req.asm {
+            print_verbatim(asm_text.as_deref().unwrap_or_default());
+        } else {
+            println!("{}", highlight_c_pseudocode(&raw_output, &stdout_pal));
+        }
     }
     Ok(())
+}
+
+pub(crate) fn disasm_window(
+    anchored: bool,
+    before: Option<usize>,
+    after: Option<usize>,
+) -> Option<(usize, usize)> {
+    if anchored {
+        Some((before.unwrap_or(8), after.unwrap_or(8)))
+    } else if before.is_some() || after.is_some() {
+        Some((before.unwrap_or(0), after.unwrap_or(16)))
+    } else {
+        None
+    }
+}
+
+fn print_verbatim(text: &str) {
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+}
+
+fn print_section_header(title: &str, palette: &Palette) {
+    let width = crate::report::terminal_width();
+    let title_width = crate::terminal_text::display_width(title);
+    if title_width + 3 <= width {
+        println!(
+            "{} {}",
+            palette.heading(title),
+            palette.muted("─".repeat(width - title_width - 1))
+        );
+    } else {
+        println!("{}", palette.heading(title));
+    }
+}
+
+pub(crate) fn enclosing_function_entry(
+    session: &mut R2Session,
+    image: Option<&ElfImage>,
+    addr: u64,
+    fallback: Option<u64>,
+) -> DynResult<u64> {
+    let fallback = fallback
+        .or_else(|| image.and_then(|image| find_enclosing_mips_prologue_or_symbol_in(image, addr)));
+    let entry = session
+        .ensure_function(addr, fallback)?
+        .map(|info| info.address)
+        .or(fallback)
+        .unwrap_or(addr);
+    Ok(entry)
 }
 
 pub(crate) fn raw_decompile_to_string(
@@ -132,41 +382,51 @@ fn decompile_function(
     loader_hints: &LoaderHints,
     scripts: &[PathBuf],
 ) -> DynResult<String> {
-    let file_text = file.to_str().ok_or("file path is not valid UTF-8")?;
-    let spawn_args = leak_spawn_args(&build_spawn_args(loader_hints));
-    let spawn_options = r2pipe::R2PipeSpawnOptions {
-        args: spawn_args,
-        ..Default::default()
-    };
-    let mut session = r2pipe::R2Pipe::spawn(file_text, Some(spawn_options))
-        .map_err(|error| format!("failed to open r2 session: {error}"))?;
-    session
-        .cmd("aaa")
-        .map_err(|error| format!("r2 analysis failed: {error}"))?;
+    let mut session = R2Session::open(file, Some(&r2_open_options(loader_hints)))
+        .map_err(|error| -> Box<dyn Error> { error.into() })?;
+    session.analyze()?;
     apply_scripts(&mut session, scripts)?;
-    let output = session
-        .cmd(&format!("s {address:#x}; af; pdg"))
-        .map_err(|error| format!("r2ghidra decompilation failed: {error}"))?;
+    let output = session.decompile(address)?;
     session.close();
 
-    ensure_pseudocode(address, &output)?;
+    ensure_pseudocode_at(address, &output)?;
     Ok(output)
 }
 
-fn ensure_pseudocode(address: u64, output: &str) -> DynResult<()> {
+fn r2_open_options(hints: &LoaderHints) -> R2OpenOptions {
+    R2OpenOptions {
+        arch: hints.arch.clone(),
+        bits: hints.bits,
+        base: hints.base,
+        cpu: hints.cpu.clone(),
+        gp: hints.gp,
+    }
+}
+
+pub(crate) fn ensure_pseudocode(output: &str) -> DynResult<()> {
     let output = output.trim();
     if output.is_empty() {
-        return Err(format!(
-            "r2ghidra produced no output for function at {address:#x}; ensure r2ghidra is installed and provide explicit loader hints for raw firmware"
-        )
-        .into());
-    }
-    if output.starts_with("ERROR:") || output.contains("r2pm -ci r2ghidra") {
         return Err(
-            format!("r2ghidra could not decompile function at {address:#x}: {output}").into(),
+            "r2ghidra produced no output; ensure r2ghidra is installed and provide explicit loader hints for raw firmware"
+                .into(),
         );
     }
+    if output.starts_with("ERROR:")
+        || output
+            .lines()
+            .any(|line| line.trim_start().starts_with("ERROR:"))
+        || output.contains("r2pm -ci r2ghidra")
+    {
+        return Err(format!("r2ghidra could not decompile function: {output}").into());
+    }
     Ok(())
+}
+
+fn ensure_pseudocode_at(address: u64, output: &str) -> DynResult<()> {
+    match ensure_pseudocode(output) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("{error} (function at {address:#x})").into()),
+    }
 }
 
 fn validate_scripts(scripts: &[PathBuf]) -> DynResult<()> {
@@ -182,7 +442,7 @@ fn validate_scripts(scripts: &[PathBuf]) -> DynResult<()> {
 /// `afvn`) and comments (`CC`) reach the decompiler. r2 executes scripts
 /// line by line; doing the same here keeps line numbers in failures and
 /// supports paths containing spaces without quoting them into `.`.
-fn apply_scripts(session: &mut r2pipe::R2Pipe, scripts: &[PathBuf]) -> DynResult<()> {
+pub(crate) fn apply_scripts(session: &mut R2Session, scripts: &[PathBuf]) -> DynResult<()> {
     for script in scripts {
         let source = fs::read_to_string(script)
             .map_err(|error| format!("failed to read script {}: {error}", script.display()))?;
@@ -204,36 +464,139 @@ fn apply_scripts(session: &mut r2pipe::R2Pipe, scripts: &[PathBuf]) -> DynResult
     Ok(())
 }
 
-fn build_spawn_args(loader_hints: &LoaderHints) -> Vec<String> {
-    let mut args = vec![
-        "-2".to_string(),
-        "-e".to_string(),
-        "bin.relocs.apply=true".to_string(),
-        "-e".to_string(),
-        "scr.color=0".to_string(),
-        "-e".to_string(),
-        "scr.interactive=false".to_string(),
-    ];
-    if let Some(arch) = loader_hints.arch.as_deref() {
-        args.extend(["-a".to_string(), arch.to_string()]);
+/// Resolve a `--function`/`--at` target from a hex address or symbol name.
+///
+/// Explicit `0x`-prefixed values are parsed as hex; otherwise ELF symbol tables
+/// are consulted first (so symbol names such as `paracfg_get_ssid` resolve),
+/// then bare hex (`440b3c`), and finally a single r2 flag name when a
+/// session is available. A resolved address may carry a symbol name.
+pub(crate) fn resolve_target_address_in(
+    image: Option<&ElfImage>,
+    raw: &str,
+    session: Option<&mut R2Session>,
+) -> DynResult<(u64, Option<String>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("unknown function or invalid address: ".into());
     }
-    if let Some(bits) = loader_hints.bits {
-        args.extend(["-b".to_string(), bits.to_string()]);
+
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        let addr = parse_hex_address(raw)?;
+        let symbol = image.and_then(|image| elf_symbol_name_at(image, addr));
+        return Ok((addr, symbol));
     }
-    if let Some(base) = loader_hints.base {
-        args.extend(["-m".to_string(), format!("0x{base:08x}")]);
+
+    if let Some(image) = image
+        && let Some(entry) = symbol_elf::find_symbol_address(image, raw)
+        && entry.shndx != symbol_elf::SHN_UNDEF as u32
+    {
+        return Ok((entry.value, Some(entry.name)));
     }
-    if let Some(cpu) = loader_hints.cpu.as_deref() {
-        args.extend(["-e".to_string(), format!("asm.cpu={cpu}")]);
+
+    if let Ok(addr) = parse_hex_address(raw) {
+        let symbol = image.and_then(|image| elf_symbol_name_at(image, addr));
+        return Ok((addr, symbol));
     }
-    args
+
+    if let Some(session) = session {
+        let candidates = [
+            raw.to_string(),
+            format!("sym.{raw}"),
+            format!("sym.imp.{raw}"),
+        ];
+        for candidate in candidates {
+            if let Ok(addr) = session.eval_u64(&candidate)
+                && addr != 0
+            {
+                let symbol = image.and_then(|image| elf_symbol_name_at(image, addr));
+                return Ok((addr, symbol));
+            }
+        }
+    }
+
+    Err(format!("unknown function or invalid address: {raw}").into())
 }
 
-fn leak_spawn_args(args: &[String]) -> Vec<&'static str> {
-    args.iter()
-        .cloned()
-        .map(|arg| Box::leak(arg.into_boxed_str()) as &'static str)
-        .collect()
+fn elf_symbol_name_at(image: &ElfImage, addr: u64) -> Option<String> {
+    let mut best: Option<((bool, bool, bool), String)> = None;
+    for entry in symbol_elf::read_symbols(image) {
+        if entry.shndx == symbol_elf::SHN_UNDEF as u32 || entry.value != addr {
+            continue;
+        }
+        let is_func = entry.sym_type == ELF_STT_FUNC;
+        let is_global = entry.bind != 0;
+        let rank = (is_func && is_global, is_func, !entry.is_dynsym);
+        let replace = match &best {
+            None => true,
+            Some((best_rank, _)) => rank > *best_rank,
+        };
+        if replace {
+            best = Some((rank, entry.name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn find_enclosing_mips_prologue_or_symbol_in(image: &ElfImage, addr: u64) -> Option<u64> {
+    let mut covering: Option<u64> = None;
+    for entry in symbol_elf::read_symbols(image) {
+        if entry.shndx == symbol_elf::SHN_UNDEF as u32 || entry.value == 0 {
+            continue;
+        }
+        let in_executable_section = image
+            .section(entry.shndx)
+            .is_some_and(|section| section.flags & symbol_elf::SHF_EXECINSTR != 0);
+        if !in_executable_section {
+            continue;
+        }
+        if entry.value == addr && entry.sym_type == ELF_STT_FUNC {
+            return Some(entry.value);
+        }
+        if entry.size > 0
+            && addr >= entry.value
+            && addr < entry.value.saturating_add(entry.size)
+            && covering.is_none_or(|best| entry.value > best)
+        {
+            covering = Some(entry.value);
+        }
+    }
+    if let Some(value) = covering {
+        return Some(value);
+    }
+
+    if !image.is_mips() || image.is_64 {
+        return None;
+    }
+    let section = symbol_elf::section_for_vaddr(image, addr)?;
+    if section.flags & symbol_elf::SHF_EXECINSTR == 0
+        || section.section_type == symbol_elf::SHT_NOBITS
+    {
+        return None;
+    }
+    let section_start = section.addr;
+    let section_end = section.addr.saturating_add(section.size);
+    if addr < section_start || addr >= section_end {
+        return None;
+    }
+    let section_offset = usize::try_from(section.offset).ok()?;
+    let expected_gp = mips_gp::resolve_mips_gp(image).map(|info| info.gp);
+    let mut candidate = section_start + ((addr - section_start) / 4) * 4;
+    loop {
+        let relative = usize::try_from(candidate - section_start).ok()?;
+        if let Some(offset) = section_offset.checked_add(relative)
+            && let Ok(word) = symbol_elf::read_u32(&image.bytes, offset, image.little)
+            && (word >> 16) == 0x3c1c
+            && let Some(gp) = mips_gp::verify_gp_from_prologue(image, candidate)
+            && expected_gp.is_none_or(|expected| expected == gp)
+        {
+            return Some(candidate);
+        }
+        if candidate < section_start + 4 {
+            break;
+        }
+        candidate -= 4;
+    }
+    None
 }
 
 fn parse_hex_address(raw: &str) -> DynResult<u64> {
@@ -513,6 +876,8 @@ fn is_c_type(ident: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use fat_taint::recon::r2::build_spawn_args;
+
     use super::*;
 
     #[test]
@@ -544,12 +909,120 @@ mod tests {
             family: Some("example-mcu".to_string()),
             cpu: Some("cortex".to_string()),
             is_raw_blob: true,
+            gp: None,
+            gp_source: None,
         };
-        let args = build_spawn_args(&hints);
+        let args = build_spawn_args(Some(&r2_open_options(&hints)));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         assert!(args.windows(2).any(|pair| pair == ["-a", "arm"]));
         assert!(args.windows(2).any(|pair| pair == ["-b", "16"]));
         assert!(args.windows(2).any(|pair| pair == ["-m", "0x08000000"]));
+        assert!(!args.iter().any(|arg| arg.starts_with("anal.gp=")));
+    }
+
+    #[test]
+    fn spawn_args_pass_gp_when_resolved() {
+        let hints = LoaderHints {
+            arch: Some("mips".to_string()),
+            bits: Some(32),
+            gp: Some(0x1f380),
+            gp_source: Some("symbol_gp_disp".to_string()),
+            ..Default::default()
+        };
+        let args = build_spawn_args(Some(&r2_open_options(&hints)));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-e", "anal.gp=0x1f380"]));
+    }
+
+    #[test]
+    fn parses_gp_modes() {
+        assert_eq!(parse_gp_mode(None).unwrap(), GpMode::Auto);
+        assert_eq!(parse_gp_mode(Some("auto")).unwrap(), GpMode::Auto);
+        assert_eq!(parse_gp_mode(Some("off")).unwrap(), GpMode::Off);
+        assert_eq!(parse_gp_mode(Some("none")).unwrap(), GpMode::Off);
+        assert_eq!(
+            parse_gp_mode(Some("0x1f380")).unwrap(),
+            GpMode::Explicit(0x1f380)
+        );
+        assert_eq!(
+            parse_gp_mode(Some("127872")).unwrap(),
+            GpMode::Explicit(127872)
+        );
+        let error = parse_gp_mode(Some("bogus")).unwrap_err().to_string();
+        assert!(error.contains("invalid --gp value 'bogus'"), "{error}");
+        assert!(
+            error.contains("expected auto, off, or 0x-prefixed hex"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn loader_hint_report_omits_absent_gp_fields() {
+        let hints = LoaderHints {
+            arch: Some("mips".to_string()),
+            bits: Some(32),
+            ..Default::default()
+        };
+        let report = LoaderHintReport::new(&hints, None);
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value.get("gp").is_none());
+        assert!(value.get("gp_source").is_none());
+        assert!(value.get("gp_verified_by_prologue").is_none());
+    }
+
+    #[test]
+    fn loader_hint_report_serializes_gp_provenance() {
+        let hints = LoaderHints {
+            arch: Some("mips".to_string()),
+            bits: Some(32),
+            gp: Some(0x1f380),
+            gp_source: Some("symbol_gp_disp".to_string()),
+            ..Default::default()
+        };
+        let report = LoaderHintReport::new(&hints, None);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["gp"], "0x1f380");
+        assert_eq!(value["gp_source"], "symbol_gp_disp");
+        assert!(value.get("gp_verified_by_prologue").is_none());
+
+        let verified_report = LoaderHintReport::new(&hints, Some(0x4160));
+        let verified_report_value = serde_json::to_value(&verified_report).unwrap();
+        assert_eq!(verified_report_value["gp_verified_by_prologue"], "0x4160");
+
+        let verified = LoaderHintReport {
+            arch: Some("mips".to_string()),
+            bits: Some(32),
+            base: None,
+            family: None,
+            cpu: None,
+            raw_blob: false,
+            gp: Some("0x1f380".to_string()),
+            gp_source: Some("symbol_gp_disp".to_string()),
+            gp_verified_by_prologue: Some("0x4160".to_string()),
+        };
+        let verified_value = serde_json::to_value(&verified).unwrap();
+        assert_eq!(verified_value["gp_verified_by_prologue"], "0x4160");
+    }
+
+    #[test]
+    fn resolves_bare_hex_and_reports_unknown_targets() {
+        assert_eq!(
+            resolve_target_address_in(None, "440b3c", None).unwrap(),
+            (0x440b3c, None)
+        );
+        assert_eq!(
+            resolve_target_address_in(None, "0x41a8", None).unwrap(),
+            (0x41a8, None)
+        );
+        let error = resolve_target_address_in(None, "not-a-target", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown function or invalid address: not-a-target"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -564,14 +1037,16 @@ mod tests {
 
     #[test]
     fn rejects_r2ghidra_install_hint_as_pseudocode() {
-        let error = ensure_pseudocode(
-            0x4200_abd0,
-            "You need to install the plugin with r2pm -ci r2ghidra\n",
-        )
-        .unwrap_err()
-        .to_string();
+        let error = ensure_pseudocode("You need to install the plugin with r2pm -ci r2ghidra\n")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("could not decompile"), "{error}");
-        assert!(ensure_pseudocode(0x4200_abd0, "undefined4 alarm_update(void) {}").is_ok());
+        assert!(ensure_pseudocode("undefined4 alarm_update(void) {}").is_ok());
+        let empty = ensure_pseudocode("  \n").unwrap_err().to_string();
+        assert!(empty.contains("no output"), "{empty}");
+        let line_error =
+            ensure_pseudocode("undefined4 f(void) {\nERROR: r2ghidra failed\n}").unwrap_err();
+        assert!(line_error.to_string().contains("could not decompile"));
     }
 
     #[test]
@@ -645,5 +1120,13 @@ code_r0x00001e2c:
         .unwrap();
         validate_scripts(std::slice::from_ref(&path)).unwrap();
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_zero_length_window_still_selects_the_anchor() {
+        assert_eq!(disasm_window(true, Some(0), Some(0)), Some((0, 0)));
+        assert_eq!(disasm_window(true, Some(2), Some(0)), Some((2, 0)));
+        assert_eq!(disasm_window(false, None, None), None);
+        assert_eq!(disasm_window(true, None, None), Some((8, 8)));
     }
 }

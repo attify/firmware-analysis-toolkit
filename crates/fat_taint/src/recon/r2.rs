@@ -1,8 +1,8 @@
 //! Binary reconnaissance via rabin2 and r2pipe.
 //!
 //! One-shot queries (profile, exports, imports, strings, libraries) use `rabin2`
-//! directly via `std::process::Command`. The `function_list` query opens an r2pipe
-//! session to run `aaa; aflj`.
+//! directly via `std::process::Command`. Multi-query workflows use [`R2Session`],
+//! the shared RAII wrapper around an r2pipe session.
 
 use serde::Deserialize;
 use std::path::Path;
@@ -56,12 +56,13 @@ pub struct ConstantCallsiteArg {
     pub constant_addr: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct R2OpenOptions {
     pub arch: Option<String>,
     pub bits: Option<u32>,
     pub base: Option<u32>,
     pub cpu: Option<String>,
+    pub gp: Option<u64>,
 }
 
 // ── Internal deserialization helpers ─────────────────────────────────────────
@@ -342,6 +343,37 @@ pub(crate) fn strip_rabin2_json_prefix(text: &str) -> &str {
     }
 }
 
+/// Parse the output of r2 `?v` as an unsigned integer.
+///
+/// Accepts `0x`-prefixed hex or decimal and skips leading/following `WARN:`
+/// noise lines.
+fn parse_eval_u64(text: &str) -> Result<u64, String> {
+    fn parse_token(token: &str) -> Option<u64> {
+        let token = token.trim();
+        if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16).ok()
+        } else {
+            token.parse::<u64>().ok()
+        }
+    }
+
+    let trimmed = text.trim();
+    if let Some(value) = parse_token(trimmed) {
+        return Ok(value);
+    }
+    for line in trimmed.lines().rev() {
+        if let Some(value) = parse_token(line) {
+            return Ok(value);
+        }
+    }
+    Err(format!(
+        "failed to parse r2 eval result as u64: {trimmed:?}"
+    ))
+}
+
 // ── Live I/O functions (call rabin2 / r2pipe) ───────────────────────────────
 
 /// Run a rabin2 command and return its stdout as a string.
@@ -404,7 +436,8 @@ fn run_r2(script: &str, path: &Path) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|e| format!("r2 output is not valid UTF-8: {e}"))
 }
 
-fn build_spawn_args(options: Option<&R2OpenOptions>) -> Vec<String> {
+/// Build the argument list passed to `r2` when spawning a session.
+pub fn build_spawn_args(options: Option<&R2OpenOptions>) -> Vec<String> {
     let mut args = vec![
         "-2".to_string(),
         "-e".to_string(),
@@ -413,6 +446,10 @@ fn build_spawn_args(options: Option<&R2OpenOptions>) -> Vec<String> {
         "scr.color=0".to_string(),
         "-e".to_string(),
         "scr.interactive=false".to_string(),
+        "-e".to_string(),
+        "cfg.fortunes=false".to_string(),
+        "-e".to_string(),
+        "scr.utf8=false".to_string(),
     ];
 
     if let Some(options) = options {
@@ -432,6 +469,10 @@ fn build_spawn_args(options: Option<&R2OpenOptions>) -> Vec<String> {
             args.push("-e".to_string());
             args.push(format!("asm.cpu={cpu}"));
         }
+        if let Some(gp) = options.gp {
+            args.push("-e".to_string());
+            args.push(format!("anal.gp=0x{gp:x}"));
+        }
     }
 
     args
@@ -442,6 +483,173 @@ fn leak_spawn_args(args: &[String]) -> Vec<&'static str> {
         .cloned()
         .map(|arg| Box::leak(arg.into_boxed_str()) as &'static str)
         .collect()
+}
+
+/// Concatenate `pd`/`pdf` output parts, dropping trailing blank lines.
+fn join_disasm_parts(parts: &[String]) -> String {
+    let mut joined = String::new();
+    for part in parts {
+        let trimmed = part.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(trimmed);
+    }
+    if !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// RAII wrapper around an `r2pipe` session.
+///
+/// The child `r2` process is always closed on [`Drop`], including on error
+/// paths, and analysis (`aaa`) runs at most once per session.
+pub struct R2Session {
+    pipe: Option<r2pipe::R2Pipe>,
+    analyzed: bool,
+}
+
+impl Drop for R2Session {
+    fn drop(&mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            pipe.close();
+        }
+    }
+}
+
+impl R2Session {
+    /// Spawn a new `r2` session for `path`.
+    pub fn open(path: &Path, options: Option<&R2OpenOptions>) -> Result<Self, String> {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| "path is not valid UTF-8".to_string())?;
+        let spawn_opts = r2pipe::R2PipeSpawnOptions {
+            args: leak_spawn_args(&build_spawn_args(options)),
+            ..Default::default()
+        };
+        let pipe = r2pipe::R2Pipe::spawn(path_str, Some(spawn_opts))
+            .map_err(|e| format!("failed to open r2 session — is radare2 installed? error: {e}"))?;
+        Ok(Self {
+            pipe: Some(pipe),
+            analyzed: false,
+        })
+    }
+
+    /// Run a single r2 command over the pipe and return its output.
+    pub fn cmd(&mut self, command: &str) -> Result<String, String> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| "r2 session is closed".to_string())?;
+        pipe.cmd(command)
+            .map_err(|e| format!("r2 command failed ({command}): {e}"))
+    }
+
+    /// Run `aaa` once for this session.
+    pub fn analyze(&mut self) -> Result<(), String> {
+        if !self.analyzed {
+            self.cmd("aaa")?;
+            self.analyzed = true;
+        }
+        Ok(())
+    }
+
+    /// Return the analyzed function list (`aflj`).
+    pub fn function_list(&mut self) -> Result<Vec<FunctionInfo>, String> {
+        self.analyze()?;
+        let json_str = self.cmd("aflj")?;
+        let trimmed = strip_rabin2_json_prefix(&json_str).trim();
+        if trimmed.is_empty() || trimmed == "[]" {
+            return Ok(Vec::new());
+        }
+        parse_function_list(&json_str)
+    }
+
+    fn query_function_at(&mut self, addr: u64) -> Result<Option<FunctionInfo>, String> {
+        let json_str = self.cmd(&format!("afij @ {addr:#x}"))?;
+        let trimmed = strip_rabin2_json_prefix(&json_str).trim();
+        if trimmed.is_empty() || trimmed == "[]" || !trimmed.starts_with('[') {
+            return Ok(None);
+        }
+        Ok(parse_function_list(&json_str)?.into_iter().next())
+    }
+
+    /// Ensure a function exists at `addr` (or `fallback_entry`) and return it.
+    ///
+    /// If `afij @ addr` already reports a function, it is returned without
+    /// redefining anything. Otherwise `af` is run at `fallback_entry` when
+    /// provided, or at `addr`, and the function info is queried again.
+    pub fn ensure_function(
+        &mut self,
+        addr: u64,
+        fallback_entry: Option<u64>,
+    ) -> Result<Option<FunctionInfo>, String> {
+        if let Some(function) = self.query_function_at(addr)? {
+            return Ok(Some(function));
+        }
+        let target = fallback_entry.unwrap_or(addr);
+        self.cmd(&format!("s {target:#x}; af"))?;
+        self.query_function_at(target)
+    }
+
+    /// A window counts instructions on either side of the anchor, excluding
+    /// the anchor itself. None requests the whole function.
+    pub fn disasm_window_text(
+        &mut self,
+        addr: u64,
+        window: Option<(usize, usize)>,
+    ) -> Result<String, String> {
+        let mut parts = Vec::with_capacity(2);
+        if let Some((before, after)) = window {
+            // Positive pd counts include the current instruction. Negative
+            // counts end immediately before it.
+            let count = after.checked_add(1).ok_or("disassembly count too large")?;
+            if before > 0 {
+                parts.push(self.cmd(&format!("pd -{before} @ {addr:#x}"))?);
+            }
+            parts.push(self.cmd(&format!("pd {count} @ {addr:#x}"))?);
+        } else {
+            self.ensure_function(addr, None)?;
+            parts.push(self.cmd(&format!("pdf @ {addr:#x}"))?);
+        }
+        if parts
+            .last()
+            .is_none_or(|part| part.trim().is_empty() || part.trim_start().starts_with("ERROR:"))
+        {
+            return Err(format!("r2 produced no disassembly for 0x{addr:08x}"));
+        }
+        Ok(join_disasm_parts(&parts))
+    }
+
+    /// Decompile the function containing `addr` via r2ghidra (`pdg`).
+    pub fn decompile(&mut self, addr: u64) -> Result<String, String> {
+        self.cmd(&format!("s {addr:#x}; af; pdg"))
+    }
+
+    /// Resolve one r2 flag. Target names can come from a walk file and must
+    /// never be interpreted as r2 commands or arbitrary expressions.
+    pub fn eval_u64(&mut self, expr: &str) -> Result<u64, String> {
+        if expr.is_empty()
+            || !expr
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        {
+            return Err("expected a single r2 flag name".to_string());
+        }
+        let output = self.cmd(&format!("?v {expr}"))?;
+        parse_eval_u64(&output)
+    }
+
+    /// Explicitly close the underlying r2 process.
+    pub fn close(mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            pipe.close();
+        }
+    }
 }
 
 /// Extract binary profile via `rabin2 -Ij`.
@@ -485,28 +693,8 @@ pub fn function_list_with_options(
     path: &Path,
     options: Option<&R2OpenOptions>,
 ) -> Result<Vec<FunctionInfo>, String> {
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| "path is not valid UTF-8".to_string())?;
-    let spawn_opts = r2pipe::R2PipeSpawnOptions {
-        args: leak_spawn_args(&build_spawn_args(options)),
-        ..Default::default()
-    };
-
-    let mut r2 = r2pipe::R2Pipe::spawn(path_str, Some(spawn_opts))
-        .map_err(|e| format!("failed to open r2 session — is radare2 installed? error: {e}"))?;
-
-    let json_str = r2
-        .cmd("aaa; aflj")
-        .map_err(|e| format!("r2 aflj failed: {e}"))?;
-    r2.close();
-
-    // r2 may return empty string if no functions found.
-    if json_str.trim().is_empty() || json_str.trim() == "[]" {
-        return Ok(Vec::new());
-    }
-
-    parse_function_list(&json_str)
+    let mut session = R2Session::open(path, options)?;
+    session.function_list()
 }
 
 /// Extract a small entrypoint disassembly snippet via r2.
@@ -921,6 +1109,7 @@ mod tests {
             bits: Some(16),
             base: Some(0x0800_0000),
             cpu: Some("cortex".into()),
+            ..Default::default()
         }));
         assert!(args.iter().any(|arg| arg == "-a"));
         assert!(args.iter().any(|arg| arg == "arm"));
@@ -929,5 +1118,46 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "-m"));
         assert!(args.iter().any(|arg| arg == "0x08000000"));
         assert!(args.iter().any(|arg| arg == "asm.cpu=cortex"));
+    }
+
+    #[test]
+    fn build_spawn_args_includes_base_flags_and_gp() {
+        let args = build_spawn_args(Some(&R2OpenOptions {
+            gp: Some(0x1f380),
+            ..Default::default()
+        }));
+        assert!(args.iter().any(|arg| arg == "-2"));
+        assert!(args.iter().any(|arg| arg == "cfg.fortunes=false"));
+        assert!(args.iter().any(|arg| arg == "scr.utf8=false"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-e" && pair[1] == "anal.gp=0x1f380"));
+    }
+
+    #[test]
+    fn build_spawn_args_omits_gp_when_none() {
+        let args = build_spawn_args(None);
+        assert!(args.iter().any(|arg| arg == "-2"));
+        assert!(args.iter().any(|arg| arg == "cfg.fortunes=false"));
+        assert!(args.iter().any(|arg| arg == "scr.utf8=false"));
+        assert!(!args.iter().any(|arg| arg.starts_with("anal.gp=")));
+    }
+
+    #[test]
+    fn parse_eval_u64_parses_hex_and_decimal() {
+        assert_eq!(parse_eval_u64("0x1f380\n").unwrap(), 0x1f380);
+        assert_eq!(parse_eval_u64("127872\n").unwrap(), 0x1f380);
+    }
+
+    #[test]
+    fn parse_eval_u64_skips_warn_noise() {
+        let output = "WARN: cannot resolve symbol\n0x1f380\n";
+        assert_eq!(parse_eval_u64(output).unwrap(), 0x1f380);
+    }
+
+    #[test]
+    fn parse_eval_u64_rejects_invalid_input() {
+        assert!(parse_eval_u64("").is_err());
+        assert!(parse_eval_u64("not-a-number").is_err());
     }
 }
