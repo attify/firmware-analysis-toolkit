@@ -78,11 +78,19 @@ Offsets are byte offsets into the inspected file. Non-UTF8 string bytes render a
 
 ```bash
 fat decompile --file ./usr/sbin/httpd --function 0x440b3c
+fat decompile --file ./demo.so --function total --both --no-save
+fat decompile --file ./demo.so --at 0x10278 --before 8 --after 4 --asm
 fat decompile --file ./usr/sbin/httpd --function 0x440b3c \
   --script names.r2 --output ./decompiled/ --json
 ```
 
-`decompile` runs r2/r2ghidra on one function. `--script` files are applied after analysis and before `pdg`, so `afn`, `afvn`, and `CC` commands change the emitted pseudocode. Scripts are repeatable and remain the reviewable source of truth for names. Keep them next to the binary.
+`--function` accepts a hex address or an ELF symbol name. Use `--asm` for annotated disassembly or `--both` to include pseudocode from the same r2 session. By default FAT writes the C output to `fat-decompile-output/`. Set `--output` to choose another directory or `--no-save` to skip the write.
+
+Use `--at` for an address inside a function. An assembly window includes the selected instruction plus eight instructions on each side by default. Set `--before 0 --after 0` to show only that instruction. With `--both`, the pseudocode covers the enclosing function. JSON keeps the function entry in `function_address` and the selected instruction in `slice_address`.
+
+On MIPS32 ELF files, `--gp auto` tries nonzero definitions of `_gp_disp` and `_gp`, then `DT_PLTGOT + 0x7ff0` and `.got + 0x7ff0`, then a recognized PIC prologue. The header and JSON `loader_hints` identify the value and source. Use `--gp off` to omit the r2 setting or supply a hex value to override it.
+
+Only use trusted `--script` files. FAT runs their r2 commands after analysis and before `pdg`, so `afn`, `afvn` and `CC` can change names and comments in the output. Repeat `--script` to apply multiple files in order.
 
 For raw firmware, add `--arch`, `--base`, and optionally `--family`:
 
@@ -90,6 +98,86 @@ For raw firmware, add `--arch`, `--base`, and optionally `--family`:
 fat decompile --file STM32.bin --function 0x080002ac \
   --arch cortex-m --base 0x08000000
 ```
+
+## MIPS PIC cross-references
+
+The next examples use a MIPS32 shared library named `demo.so` with a `total` function and a `banner` string. Use the symbol names and addresses from your own file.
+
+```bash
+fat xref-search --file demo.so --vaddr 0x10260 --json
+fat xref-search --file demo.so --string 'synthetic banner'
+fat xref-search --file demo.so --symbol total --context 4
+```
+
+`xref-search` looks for pointer values and candidate code references. On MIPS32, the global pointer (`gp`) can address slots in the global offset table (GOT).
+
+- `gp-got-load` marks a load of a slot whose value matches the address or whose dynamic symbol matches the requested name. This can identify an import that has no local definition.
+- `gp-got+addiu` and `gp-got+ori` mark an instruction that combines a loaded GOT value with an immediate. The instruction can be in a call's delay slot.
+
+The PIC scan recognizes loads that use `gp` directly. A compiler can compute the same base in another register, so a call may have a pointer hit without a code hit.
+
+The report includes the instruction address, register and GOT slot. A name like `fcn.00004280` can come from a candidate function boundary inferred from a PIC prologue. `--context N` adds N preceding instructions, the hit and five following instructions using r2. ELF string lookup uses `rabin2` even when context is disabled.
+
+## Expression resolution
+
+```bash
+fat resolve --file demo.so --expr 'total+0x18' --read none
+fat resolve --file demo.so --expr 'gp-0x7ff0' --read u32
+fat resolve --file demo.so --expr banner --read cstring --len 16 --json
+```
+
+`resolve` supports decimal and hex literals, ELF symbols, `gp`, `got`, parentheses, arithmetic, shifts and bitwise operators. Arithmetic wraps at 64 bits. Use `--gp off` or `--gp 0x...` to change automatic GP selection.
+
+The report includes the value and any matching section, region, file offset and enclosing symbol. Reads stop at the end of the file-backed mapping. On raw files the expression gives a file offset and integers use little-endian byte order.
+
+`--read` accepts `auto`, `none`, `cstring`, `bytes`, `u32` or `u64`. The default `auto` mode looks for GOT words or printable strings and otherwise previews bytes. `--len` bounds byte and string previews (default 32, maximum 4096). Integer reads also show where the value points if the address maps into the ELF.
+
+## Multi-step investigation walks
+
+Save the following as `walk.yaml` next to `demo.so`. File and script paths resolve relative to the spec directory unless you set `base_dir`.
+
+```yaml
+version: 1
+steps:
+  - id: global_pointer
+    file: demo.so
+    op: gp
+  - id: greeting
+    file: demo.so
+    op: resolve
+    expr: banner
+    read: cstring
+  - id: calls
+    file: demo.so
+    op: xref
+    symbol: total
+  - id: function
+    file: demo.so
+    op: both
+    symbol: total
+```
+
+```bash
+fat walk --spec walk.yaml
+fat walk --spec walk.yaml --json > walk.json
+fat walk --spec walk.yaml --check walk.json
+```
+
+Each step needs a unique `id`. Supported operations are `gp`, `symbol`, `resolve`, `xref`, `asm`, `decompile` and `both`. For `xref`, choose one of `vaddr`, `string` or `symbol`. For assembly and pseudocode, use `symbol` or `at`. You can set `gp` on `resolve`, `asm`, `decompile` and `both` steps.
+
+FAT opens r2 only for assembly, pseudocode and `xref` with positive `context`. Steps that use the same binary and GP value share a session. JSON reports the count in `sessions_opened`. A `scripts` list on an assembly or decompilation step executes r2 commands that can affect subsequent steps in that session. Review all referenced files before passing `--allow-scripts`.
+
+To check selected results, save a compact assertion file as `pins.json` and run `fat walk --spec walk.yaml --check pins.json`.
+
+```json
+{
+  "steps": {
+    "greeting": { "contains": ["read_cstring=synthetic banner"] }
+  }
+}
+```
+
+`equals` compares the trimmed summary or the entire trimmed output. `contains` and `not_contains` test substrings in the summary, output and JSON data. A saved snapshot checks each pinned step by ID, ignoring host paths. Empty checks, invalid assertions and mismatches exit nonzero.
 
 ## Stripped-binary workflow
 

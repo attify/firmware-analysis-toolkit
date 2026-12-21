@@ -9,3 +9,5 @@ pub const MCU_PERIPHERAL_SURFACE_REPORT_V1: &str = "mcu-peripheral-surface/v1";
 pub const MCU_ISR_STATE_REPORT_V1: &str = "mcu-isr-state/v1";
 pub const SEARCH_REPORT_V2: &str = "search-report/v2";
 pub const SCRIPT_SEARCH_REPORT_V1: &str = "script-search-report/v1";
+pub const RESOLVE_REPORT_V1: &str = "resolve-report/v1";
+pub const WALK_REPORT_V1: &str = "walk-report/v1";

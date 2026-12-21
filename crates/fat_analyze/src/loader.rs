@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::mcu::detect_cortex_m_ivt;
 use crate::mcu_inspect::{inspect_file, McuInspectRequest};
+use crate::mips_gp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoaderHints {
@@ -12,6 +13,8 @@ pub struct LoaderHints {
     pub family: Option<String>,
     pub cpu: Option<String>,
     pub is_raw_blob: bool,
+    pub gp: Option<u64>,
+    pub gp_source: Option<String>,
 }
 
 pub fn resolve_loader_hints(
@@ -31,6 +34,8 @@ pub fn resolve_loader_hints(
             family: user_family.map(|value| value.to_string()),
             cpu: None,
             is_raw_blob: false,
+            gp: None,
+            gp_source: None,
         });
     }
 
@@ -43,6 +48,8 @@ pub fn resolve_loader_hints(
                 family: user_family.map(|value| value.to_string()),
                 cpu: Some("cortex".to_string()),
                 is_raw_blob: true,
+                gp: None,
+                gp_source: None,
             });
         }
 
@@ -53,6 +60,8 @@ pub fn resolve_loader_hints(
             family: user_family.map(|value| value.to_string()),
             cpu: None,
             is_raw_blob: true,
+            gp: None,
+            gp_source: None,
         });
     }
 
@@ -91,6 +100,8 @@ pub fn resolve_loader_hints(
             family,
             cpu: Some("cortex".to_string()),
             is_raw_blob: true,
+            gp: None,
+            gp_source: None,
         });
     }
 
@@ -101,7 +112,31 @@ pub fn resolve_loader_hints(
         family: user_family.map(|value| value.to_string()),
         cpu: None,
         is_raw_blob: true,
+        gp: None,
+        gp_source: None,
     })
+}
+
+pub fn resolve_loader_hints_with_gp(
+    file: &Path,
+    user_arch: Option<&str>,
+    user_base: Option<u32>,
+    user_family: Option<&str>,
+    auto_gp: bool,
+    explicit_gp: Option<u64>,
+) -> Result<LoaderHints, String> {
+    let mut hints = resolve_loader_hints(file, user_arch, user_base, user_family)?;
+    if let Some(gp) = explicit_gp {
+        hints.gp = Some(gp);
+        hints.gp_source = Some("explicit".to_string());
+    } else if auto_gp
+        && !hints.is_raw_blob
+        && let Some(info) = mips_gp::resolve_mips_gp_file(file)?
+    {
+        hints.gp = Some(info.gp);
+        hints.gp_source = Some(info.source.as_str().to_string());
+    }
+    Ok(hints)
 }
 
 fn is_elf_binary(bytes: &[u8]) -> bool {

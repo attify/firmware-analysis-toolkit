@@ -99,6 +99,7 @@ mod raw_mips_pic;
 mod rehost_cmd;
 mod rehosting_trace_cmd;
 mod report;
+mod resolve_cmd;
 mod rootfs_inventory;
 mod run_cmd;
 mod runtime_augment;
@@ -129,6 +130,7 @@ mod terminal_text;
 mod trace_ingest_cmd;
 mod trust_boundary_cmd;
 mod verify_cmd;
+mod walk_cmd;
 mod xref_search_cmd;
 
 const DEFAULT_PROJECTS_DIR: &str = ".fat-projects";
@@ -1006,11 +1008,14 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
         /// Virtual address to search for, e.g. 0x0046a5b0.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "symbol")]
         vaddr: Option<String>,
         /// Search for pointers to all strings containing this pattern.
-        #[arg(long, alias = "string", conflicts_with = "vaddr")]
+        #[arg(long, alias = "string", conflicts_with_all = ["vaddr", "symbol"])]
         string_pattern: Option<String>,
+        /// Symbol name whose address to search references for.
+        #[arg(long, conflicts_with_all = ["vaddr", "string_pattern", "raw"])]
+        symbol: Option<String>,
         /// Treat input as a raw firmware blob instead of an ELF.
         #[arg(long)]
         raw: bool,
@@ -1023,6 +1028,9 @@ enum Command {
         /// Scan filter: non-executable, writable-only, or all.
         #[arg(long, default_value = "non-executable")]
         scan: String,
+        /// Attach N preceding (and 5 following) disassembly instructions around each code hit via r2.
+        #[arg(long, default_value_t = 0, conflicts_with = "raw")]
+        context: usize,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -1438,25 +1446,33 @@ enum Command {
         json: bool,
     },
 
-    /// Decompile one function mechanically with r2ghidra.
-    ///
-    /// Examples:
-    ///   fat decompile --file iCamera --function 0x440b3c
-    ///   fat decompile --file STM32.bin --function 0x080002ac --arch cortex-m --base 0x08000000
-    ///   fat decompile --file iCamera --function 0x440b3c --script names.r2 --output ./decompiled/ --json
-    ///
-    /// `--script` applies r2 commands after analysis and before decompilation,
-    /// so `afn` (rename function), `afvn` (rename a tracked argument/local),
-    /// and `CC` (comment) change what r2ghidra prints. Pass the flag more than
-    /// once to layer scripts.
+    /// Decompile one function or show annotated disassembly.
     #[command(name = "decompile")]
     Decompile {
         /// Path to an ELF binary or raw firmware blob
         #[arg(long)]
         file: PathBuf,
-        /// Function address in hex (e.g., 0x440b3c)
+        /// Function address in hex (e.g., 0x440b3c) or symbol name
+        #[arg(long, required_unless_present = "at", conflicts_with = "at")]
+        function: Option<String>,
+        /// Address inside a function to decompile instead of --function
         #[arg(long)]
-        function: String,
+        at: Option<String>,
+        /// Include N instructions before --at
+        #[arg(long)]
+        before: Option<usize>,
+        /// Include N instructions after --at
+        #[arg(long)]
+        after: Option<usize>,
+        /// Emit disassembly instead of C pseudocode
+        #[arg(long)]
+        asm: bool,
+        /// Emit both disassembly and C pseudocode
+        #[arg(long, conflicts_with = "asm")]
+        both: bool,
+        /// MIPS gp base: auto (default), off, or 0x-prefixed hex
+        #[arg(long)]
+        gp: Option<String>,
         /// Architecture hint for raw blobs. Use `cortex-m` for STM32/NXP/Nordic style ARM microcontroller images.
         #[arg(long)]
         arch: Option<String>,
@@ -1475,12 +1491,55 @@ enum Command {
         /// Output directory for the raw C pseudocode
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Do not write raw C pseudocode to disk
+        #[arg(long)]
+        no_save: bool,
         /// Machine-readable JSON output
         #[arg(long)]
         json: bool,
         /// Number of callee levels to decompile for context (default: 1)
         #[arg(long, default_value_t = 1)]
         context: usize,
+    },
+
+    /// Evaluate an expression over ELF symbols and optionally read memory.
+    #[command(name = "resolve")]
+    Resolve {
+        /// Path to an ELF binary
+        #[arg(long)]
+        file: PathBuf,
+        /// Expression to resolve, for example `gp + 0x1a2b` or a symbol name
+        #[arg(long)]
+        expr: String,
+        /// Memory read mode at the resolved address: auto, none, cstring, bytes, u32, u64
+        #[arg(long, value_enum, default_value = "auto")]
+        read: resolve_cmd::ReadMode,
+        /// Maximum number of bytes to read
+        #[arg(long, default_value_t = 32)]
+        len: usize,
+        /// MIPS gp base: auto (default), off, or 0x-prefixed hex
+        #[arg(long)]
+        gp: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run a YAML or JSON walk and optionally check its results.
+    #[command(name = "walk")]
+    Walk {
+        /// Path to the YAML or JSON walk spec
+        #[arg(long)]
+        spec: PathBuf,
+        /// Optional pins file to verify step outputs against
+        #[arg(long)]
+        check: Option<PathBuf>,
+        /// Permit trusted walk steps to execute r2 command files
+        #[arg(long)]
+        allow_scripts: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Determine whether a binary is likely a thin launcher/bootstrapper.
@@ -3045,19 +3104,23 @@ fn run() -> DynResult<()> {
             file,
             vaddr,
             string_pattern,
+            symbol,
             raw,
             arch,
             base,
             scan,
+            context,
             json,
-        }) => xref_search_cmd::run(
+        }) => xref_search_cmd::run_with_options(
             &file,
             vaddr.as_deref(),
             string_pattern.as_deref(),
+            symbol.as_deref(),
             raw,
             arch.as_deref(),
             base.as_deref(),
             &scan,
+            context,
             json,
         ),
         Some(Command::HandlerTable {
@@ -3515,24 +3578,52 @@ fn run() -> DynResult<()> {
         Some(Command::Decompile {
             file,
             function,
+            at,
+            before,
+            after,
+            asm,
+            both,
+            gp,
             arch,
             base,
             family,
             script,
             output,
+            no_save,
             json,
             context,
-        }) => decompile_cmd::run(
-            &file,
-            &function,
-            arch.as_deref(),
-            base.as_deref(),
-            family.as_deref(),
-            &script,
-            output.as_deref(),
+        }) => decompile_cmd::run_request(&decompile_cmd::DecompileRequest {
+            file: &file,
+            function: function.as_deref(),
+            at: at.as_deref(),
+            before,
+            after,
+            asm,
+            both,
+            gp: gp.as_deref(),
+            arch: arch.as_deref(),
+            base: base.as_deref(),
+            family: family.as_deref(),
+            scripts: script.as_slice(),
+            output_dir: output.as_deref(),
+            no_save,
             json,
-            context,
-        ),
+            context_depth: context,
+        }),
+        Some(Command::Resolve {
+            file,
+            expr,
+            read,
+            len,
+            gp,
+            json,
+        }) => resolve_cmd::run(&file, &expr, read, len, gp.as_deref(), json),
+        Some(Command::Walk {
+            spec,
+            check,
+            allow_scripts,
+            json,
+        }) => walk_cmd::run(&spec, check.as_deref(), allow_scripts, json),
         Some(Command::SdkTrace { dir, json }) => sdk_trace_cmd::run(&dir, json),
         Some(Command::IdentifyLauncher { file, json }) => identify_launcher_cmd::run(&file, json),
         Some(Command::TrustMap { rootfs, json }) => {

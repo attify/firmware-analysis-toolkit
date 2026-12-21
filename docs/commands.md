@@ -50,7 +50,7 @@ workflow and limits.
 | `ls`, `tree` | Inventory-oriented filesystem views with optional evidence-backed labels |
 | `search` | Search printable strings. `--all-files` searches text files line by line and raw binary files as printable strings with byte offsets |
 | `search scripts` | List shell scripts throughout a directory by `.sh` extension or shell shebang |
-| `xref-search` | Resolve pointer and code references |
+| `xref-search` | Find pointers and code references to an address, string or symbol, including MIPS PIC GOT loads. Add `--context N` for disassembly |
 | `source-map`, `startup-map` | Map inputs to consumers and startup metadata to binaries |
 | `trust-map`, `trust-boundary` | Identify governing update paths and trust boundaries |
 | `crypto-census`, `crypto`, `crypto-extract` | Locate reused crypto material and embedded keys, certificates, or blobs |
@@ -66,7 +66,9 @@ See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and sear
 | `r2-triage` | Profile a binary with radare2 and rank audit targets |
 | `sink-discovery`, `handler-table` | Find sink candidates and URL or command dispatch tables |
 | `identify-launcher`, `inspect-handoff` | Detect thin launchers and inspect downstream implementation artifacts |
-| `decompile` | Decompile one function with r2ghidra, applying r2 rename/comment scripts |
+| `decompile` | Decompile a function by address or symbol. Use `--asm` for disassembly, `--both` for both views and `--no-save` to skip writing C files |
+| `resolve` | Evaluate address expressions and inspect mapped bytes, strings or integers with section and symbol information |
+| `walk` | Run a sequence of YAML or JSON steps and check results against a snapshot or assertions |
 | `taint`, `taint-query`, `taint-cross` | Trace data flow, ask precise path questions, and stitch cross-binary state |
 | `taint --lang shell` | Trace source-to-sink flows through shell scripts with a tree-sitter-bash AST |
 | `audit shell` | Sweep a rootfs of shell scripts with sink profiles and attach source-to-sink provenance |
@@ -74,6 +76,8 @@ See [Filesystem analysis](guides/filesystem.md) for `--all-files` scope and sear
 | `sdk-trace`, `bundle-reality`, `runtime-plane` | Inspect dependencies and compare runtime metadata with filesystem reality |
 
 See [LuaJIT bytecode](guides/binary-analysis.md#luajit-bytecode) for the reported fields, offsets and limits. `--file` is accepted in place of the positional path.
+
+`resolve`, `gp` and symbol lookups run in Rust. ELF string searches use `rabin2`. Disassembly and context windows require `r2`, and pseudocode requires the r2ghidra plugin. See [Binary triage and decompilation](guides/binary-analysis.md) for a complete walk.
 
 ## Invariants, chains, and verification
 

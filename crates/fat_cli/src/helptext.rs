@@ -1224,6 +1224,53 @@ pub fn apply(root: &mut Command) {
             ],
         );
     }
+    if let Some(cmd) = root.find_subcommand_mut("decompile") {
+        configure(
+            cmd,
+            Some("Decompile a function with r2ghidra or show an annotated disassembly window"),
+            Some(DECOMPILE_AFTER),
+            false,
+        );
+        annotate_args(
+            cmd,
+            &[
+                ("file", "Path to an ELF binary or raw firmware blob"),
+                (
+                    "function",
+                    "Function address in hex or symbol name (required unless --at is given)",
+                ),
+                (
+                    "at",
+                    "Address inside a function to decompile instead of --function",
+                ),
+                ("before", "Include N instructions before --at"),
+                ("after", "Include N instructions after --at"),
+                ("asm", "Emit disassembly instead of C pseudocode"),
+                ("both", "Emit both disassembly and C pseudocode"),
+                (
+                    "gp",
+                    "MIPS gp base: auto (default), off, or 0x-prefixed hex",
+                ),
+                (
+                    "arch",
+                    "Architecture hint for raw blobs such as cortex-m or mips-pic",
+                ),
+                ("base", "Base address for raw firmware blobs"),
+                ("family", "Family hint for raw blobs such as STM32H7"),
+                (
+                    "script",
+                    "r2 script of renames and comments to apply before decompiling (repeatable)",
+                ),
+                ("output", "Output directory for the raw C pseudocode"),
+                ("no_save", "Do not write raw C pseudocode to disk"),
+                ("json", "Emit machine-readable JSON instead of text"),
+                (
+                    "context",
+                    "Reserved for compatibility. Currently decompiles one function",
+                ),
+            ],
+        );
+    }
     if let Some(cmd) = root.find_subcommand_mut("xref-search") {
         configure(
             cmd,
@@ -1240,6 +1287,10 @@ pub fn apply(root: &mut Command) {
                     "string_pattern",
                     "String text to locate before searching for references",
                 ),
+                (
+                    "symbol",
+                    "Symbol name whose address to search references for",
+                ),
                 ("raw", "Treat the input as a raw firmware blob"),
                 (
                     "arch",
@@ -1250,6 +1301,54 @@ pub fn apply(root: &mut Command) {
                     "scan",
                     "ELF pointer scan filter; raw mode currently uses code-hit recovery",
                 ),
+                (
+                    "context",
+                    "Attach N preceding (and 5 following) disassembly instructions around each code hit via r2",
+                ),
+                ("json", "Emit machine-readable JSON instead of text"),
+            ],
+        );
+    }
+    if let Some(cmd) = root.find_subcommand_mut("resolve") {
+        configure(
+            cmd,
+            Some("Resolve an expression over symbols, gp/got values, and memory reads"),
+            Some(RESOLVE_AFTER),
+            false,
+        );
+        annotate_args(
+            cmd,
+            &[
+                ("file", "Path to an ELF binary"),
+                (
+                    "expr",
+                    "Expression to resolve over literals, symbols, and gp/got values",
+                ),
+                (
+                    "read",
+                    "Memory read mode at the resolved address: auto, none, cstring, bytes, u32, or u64",
+                ),
+                ("len", "Byte and string preview limit (default 32, maximum 4096)"),
+                (
+                    "gp",
+                    "MIPS gp base: auto (default), off, or 0x-prefixed hex",
+                ),
+                ("json", "Emit machine-readable JSON instead of text"),
+            ],
+        );
+    }
+    if let Some(cmd) = root.find_subcommand_mut("walk") {
+        configure(
+            cmd,
+            Some("Execute a declarative multi-step investigation spec"),
+            Some(WALK_AFTER),
+            false,
+        );
+        annotate_args(
+            cmd,
+            &[
+                ("spec", "Path to the YAML or JSON walk spec"),
+                ("check", "Optional pins file to verify step outputs against"),
                 ("json", "Emit machine-readable JSON instead of text"),
             ],
         );
@@ -1795,6 +1894,8 @@ const ROOT_COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "source-map",
             "r2-triage",
             "decompile",
+            "resolve",
+            "walk",
             "handler-table",
             "sink-discovery",
             "identify-launcher",
@@ -2897,26 +2998,90 @@ Tips:
   - For raw blobs, give `--arch` and `--base`; `cortex-m` is the most common MCU shorthand.
 "#;
 
-const XREF_SEARCH_AFTER: &str = r#"Syntax:
-  fat xref-search --file <elf> (--vaddr <addr> | --string <text>) [--scan <mode>] [--json]
-  fat xref-search --file <raw.bin> --raw --arch mips-pic --base <addr> --string <text> [--json]
-  fat xref-search --file <raw.bin> --raw --arch cortex-m --base <addr> --string <text> [--json]
+const DECOMPILE_AFTER: &str = r#"Syntax:
+  fat decompile --file <binary-or-blob> (--function <addr|symbol> | --at <addr>) [--before <n>] [--after <n>] [--asm | --both] [--gp <auto|off|0xhex>] [--arch <arch>] [--base <addr>] [--family <family>] [--script <file> ...] [--output <dir>] [--no-save] [--context <n>] [--json]
 
 What it does:
-  Finds where an address or matching string is referenced. For ELF binaries, FAT
-  reports pointer hits and architecture-aware MIPS code hits. For raw MIPS-PIC
-  bootloader blobs, FAT can recover low-16 string-reference hits and attribute
-  them to the nearest preceding PIC prologue candidate. For raw Cortex-M blobs,
-  FAT recovers 16-bit Thumb ADR references and the nearest PUSH prologue candidate.
+  Decompiles one function with r2ghidra (pdg), or prints an
+  annotated disassembly window with --asm or --both. --function accepts an
+  address or an ELF symbol name; --at names an address inside a function and
+  --before/--after widen the disassembly slice around it.
 
 Examples:
-  fat xref-search --file ./usr/sbin/httpd --string /goform/ --json
-  fat xref-search --file ./boot.bin --raw --arch mips-pic --base 0x0 --string "Starting kernel" --json
-  fat xref-search --file ./firmware.bin --raw --arch cortex-m --base 0x08000000 --string ethernetif.c --json
+  fat decompile --file iCamera --function 0x440b3c
+  fat decompile --file STM32.bin --function 0x080002ac --arch cortex-m --base 0x08000000
+  fat decompile --file iCamera --function main --json
+  fat decompile --file iCamera --at 0x440b3c --before 8 --after 8 --asm
+  fat decompile --file iCamera --function 0x440b3c --gp 0x1234 --no-save --json
+
+Tips:
+  - Use --gp to override MIPS $gp resolution (auto, off, or 0x-prefixed hex).
+  - Use --no-save to skip writing raw C pseudocode to disk.
+  - Use --script to layer r2 renames/comments before decompiling.
+"#;
+
+const XREF_SEARCH_AFTER: &str = r#"Syntax:
+  fat xref-search --file <elf> (--vaddr <addr> | --string-pattern <text> | --symbol <name>) [--scan <mode>] [--context <n>] [--json]
+  fat xref-search --file <raw.bin> --raw --arch mips-pic --base <addr> --string-pattern <text> [--json]
+  fat xref-search --file <raw.bin> --raw --arch cortex-m --base <addr> --string-pattern <text> [--json]
+
+What it does:
+  Finds where an address, symbol, or matching string is referenced. For ELF
+  binaries, FAT reports pointer hits and architecture-aware MIPS code hits.
+  With --context N, each code hit is accompanied by N preceding and 5
+  following disassembly instructions via r2 (ELF inputs only; --context
+  conflicts with --raw). For raw MIPS-PIC bootloader blobs, FAT can recover
+  low-16 string-reference hits and attribute them to the nearest preceding PIC
+  prologue candidate. For raw Cortex-M blobs, FAT recovers 16-bit Thumb ADR
+  references and the nearest PUSH prologue candidate.
+
+Examples:
+  fat xref-search --file ./usr/sbin/httpd --string-pattern /goform/ --json
+  fat xref-search --file ./usr/sbin/httpd --symbol main --context 4 --json
+  fat xref-search --file ./boot.bin --raw --arch mips-pic --base 0x0 --string-pattern "Starting kernel" --json
+  fat xref-search --file ./firmware.bin --raw --arch cortex-m --base 0x08000000 --string-pattern ethernetif.c --json
 
 Tips:
   - Raw MIPS-PIC and Cortex-M hits are candidate function evidence, not final proof of function boundaries.
-  - Use the recovered candidate address with `fat decompile --raw --arch <arch> --base ... --function ...`.
+  - Use --context when you want disassembly framing around each code hit without leaving xref-search.
+  - Use the recovered candidate address with `fat decompile --file <raw.bin> --arch <arch> --base ... --function ...`.
+"#;
+
+const RESOLVE_AFTER: &str = r#"Syntax:
+  fat resolve --file <elf> --expr <expr> [--read <mode>] [--len <bytes>] [--gp <auto|off|0xhex>] [--json]
+
+What it does:
+  Resolves an arithmetic expression over literals, ELF symbols, and the
+  binary's gp/got values without spawning radare2, then reports section,
+  region, file-offset, and symbol provenance plus an optional bounded memory
+  read with one-hop dereference.
+
+Examples:
+  fat resolve --file ./usr/sbin/httpd --expr 'gp + 0x1a2b'
+  fat resolve --file ./usr/sbin/httpd --expr sym.main --read cstring --len 64 --json
+
+Tips:
+  - Use --gp to override MIPS gp resolution (auto, off, or 0x-prefixed hex).
+  - Use `fat walk` to batch many resolves, symbols, and xrefs from one spec.
+"#;
+
+const WALK_AFTER: &str = r#"Syntax:
+  fat walk --spec <spec.yaml|spec.json> [--check <pins.json>] [--allow-scripts] [--json]
+
+What it does:
+  Executes an ordered YAML or JSON investigation spec over one or more binaries.
+  Steps share one r2 session for each binary and effective gp value.
+  Address and symbol lookups work offline. String searches use rabin2.
+  With --check, FAT verifies pinned outputs and exits non-zero on drift.
+  Only use --allow-scripts after reviewing every referenced r2 command file.
+
+Examples:
+  fat walk --spec walk.yaml
+  fat walk --spec walk.yaml --check walk.pins.json --json
+
+Tips:
+  - Keep the spec next to the binaries so steps stay reviewable and reproducible.
+  - Failing pin checks are reported as errors, which makes the command usable in CI.
 "#;
 
 const TAINT_AFTER: &str = r#"Syntax:

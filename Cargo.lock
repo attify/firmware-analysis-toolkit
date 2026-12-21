@@ -648,7 +648,6 @@ dependencies = [
  "libc",
  "lzma-rs",
  "owo-colors",
- "r2pipe",
  "regex",
  "serde",
  "serde_json",

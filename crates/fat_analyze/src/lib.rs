@@ -26,6 +26,7 @@ pub mod mcu_registers;
 pub mod mcu_sram;
 pub mod mcu_system_init;
 pub mod mcu_thumb;
+pub mod mips_gp;
 pub mod nvram_diff;
 pub mod request;
 pub mod string_diff;

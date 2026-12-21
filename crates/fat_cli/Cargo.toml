@@ -54,10 +54,10 @@ fat_taint = { version = "=2.1.0", path = "../fat_taint", package = "fat-toolkit-
 fat_plugin_api = { version = "=2.1.0", path = "../fat_plugin_api", package = "fat-toolkit-plugin-api" }
 fat_plugin_host = { version = "=2.1.0", path = "../fat_plugin_host", package = "fat-toolkit-plugin-host" }
 fat_query = { version = "=2.1.0", path = "../fat_query", package = "fat-toolkit-query" }
-r2pipe = "0.8.0"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 toml = "0.8"
 time = { version = "0.3", default-features = false }
 sha2 = "0.10"
@@ -74,7 +74,6 @@ libc = "0.2"
 
 [dev-dependencies]
 crc32fast = "1"
-serde_yaml = "0.9"
 # Integration tests under tests/integration/ are registered as fat_cli test
 # targets, so the fixture loaders they use are enabled here rather than in
 # fat_query's default features.

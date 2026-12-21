@@ -7,9 +7,12 @@ use std::fs;
 use std::path::Path;
 
 pub const SHT_SYMTAB: u32 = 2;
+pub const SHT_DYNAMIC: u32 = 6;
 pub const SHT_DYNSYM: u32 = 11;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_SYMTAB_SHNDX: u32 = 18;
+pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
 pub const SHF_EXECINSTR: u64 = 0x4;
@@ -18,6 +21,7 @@ pub const SHN_LORESERVE: u16 = 0xff00;
 pub const SHN_ABS: u16 = 0xfff1;
 pub const SHN_COMMON: u16 = 0xfff2;
 pub const SHN_XINDEX: u16 = 0xffff;
+pub const EM_MIPS: u16 = 8;
 pub const EM_ARM: u16 = 40;
 pub const MAX_PREVIEW_BYTES: usize = 64;
 
@@ -32,6 +36,17 @@ pub struct Section {
     pub link: u32,
     pub entry_size: u64,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfSymbolEntry {
+    pub name: String,
+    pub value: u64,
+    pub size: u64,
+    pub shndx: u32,
+    pub sym_type: u8,
+    pub bind: u8,
+    pub is_dynsym: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +65,10 @@ impl ElfImage {
 
     pub fn is_arm(&self) -> bool {
         self.machine == EM_ARM
+    }
+
+    pub fn is_mips(&self) -> bool {
+        self.machine == EM_MIPS
     }
 }
 
@@ -205,6 +224,297 @@ pub fn has_dynsym(path: &Path) -> bool {
             .sections
             .iter()
             .any(|section| section.section_type == SHT_DYNSYM)
+    })
+}
+
+/// Reads both `.symtab` and `.dynsym`, preserving `SHN_ABS` and `SHN_UNDEF`
+/// entries (`_gp_disp` and imports) while skipping `STT_FILE` entries and
+/// empty names; named `STT_SECTION` symbols such as `_gp_disp` are preserved.
+pub fn read_symbols(image: &ElfImage) -> Vec<ElfSymbolEntry> {
+    let mut symbols = Vec::new();
+    for (index, section) in image.sections.iter().enumerate() {
+        if !matches!(section.section_type, SHT_SYMTAB | SHT_DYNSYM) {
+            continue;
+        }
+        read_symbol_table(
+            image,
+            index,
+            section.section_type == SHT_DYNSYM,
+            false,
+            &mut symbols,
+        );
+    }
+    symbols
+}
+
+/// Reads `.dynsym` keeping one entry per dynamic symbol index (index 0 is the
+/// null symbol, index N is `dynsym[N]`) so `DT_MIPS_GOTSYM` arithmetic stays
+/// exact.
+pub fn read_dynsym_indexed(image: &ElfImage) -> Vec<ElfSymbolEntry> {
+    let Some(index) = image
+        .sections
+        .iter()
+        .position(|section| section.section_type == SHT_DYNSYM)
+    else {
+        return Vec::new();
+    };
+    let mut symbols = Vec::new();
+    read_symbol_table(image, index, true, true, &mut symbols);
+    symbols
+}
+
+fn read_symbol_table(
+    image: &ElfImage,
+    table_index: usize,
+    is_dynsym: bool,
+    preserve_positions: bool,
+    out: &mut Vec<ElfSymbolEntry>,
+) {
+    let Some(table) = image.section(table_index as u32) else {
+        return;
+    };
+    let Some(strtab) = image.section(table.link) else {
+        return;
+    };
+    let Ok(strtab_size) = usize::try_from(strtab.size) else {
+        return;
+    };
+    let Ok(strtab_bytes) = slice(&image.bytes, strtab.offset, strtab_size) else {
+        return;
+    };
+    let native_entry_size = if image.is_64 { 24 } else { 16 };
+    let declared_entry_size = if table.entry_size == 0 {
+        native_entry_size
+    } else {
+        match usize::try_from(table.entry_size) {
+            Ok(size) if size >= native_entry_size => size,
+            _ => return,
+        }
+    };
+    let Ok(table_size) = usize::try_from(table.size) else {
+        return;
+    };
+    let max_entries = image.bytes.len() / declared_entry_size;
+    let count = (table_size / declared_entry_size).min(max_entries);
+
+    let extended_indexes = image
+        .sections
+        .iter()
+        .find(|section| {
+            section.section_type == SHT_SYMTAB_SHNDX && section.link as usize == table_index
+        })
+        .and_then(|section| {
+            let size = usize::try_from(section.size).ok()?;
+            slice(&image.bytes, section.offset, size).ok()
+        });
+
+    for index in 0..count {
+        let Some(entry_offset) = table
+            .offset
+            .checked_add((index * declared_entry_size) as u64)
+        else {
+            break;
+        };
+        let Ok(entry) = slice(&image.bytes, entry_offset, native_entry_size) else {
+            break;
+        };
+        let Some((name_offset, value, size, info, raw_shndx)) = parse_symbol_entry(image, entry)
+        else {
+            if preserve_positions {
+                out.push(ElfSymbolEntry {
+                    name: String::new(),
+                    value: 0,
+                    size: 0,
+                    shndx: SHN_UNDEF as u32,
+                    sym_type: 0,
+                    bind: 0,
+                    is_dynsym,
+                });
+                continue;
+            }
+            break;
+        };
+        let sym_type = info & 0x0f;
+        let bind = info >> 4;
+        let shndx = if raw_shndx == SHN_XINDEX {
+            index
+                .checked_mul(4)
+                .and_then(|offset| {
+                    extended_indexes.and_then(|bytes| read_u32(bytes, offset, image.little).ok())
+                })
+                .unwrap_or(SHN_XINDEX as u32)
+        } else {
+            raw_shndx as u32
+        };
+        let name = cstr(strtab_bytes, name_offset as u64).unwrap_or_default();
+        if preserve_positions {
+            out.push(ElfSymbolEntry {
+                name,
+                value,
+                size,
+                shndx,
+                sym_type,
+                bind,
+                is_dynsym,
+            });
+            continue;
+        }
+        if sym_type == 4 || name.is_empty() {
+            continue;
+        }
+        out.push(ElfSymbolEntry {
+            name,
+            value,
+            size,
+            shndx,
+            sym_type,
+            bind,
+            is_dynsym,
+        });
+    }
+}
+
+fn parse_symbol_entry(image: &ElfImage, entry: &[u8]) -> Option<(u32, u64, u64, u8, u16)> {
+    if image.is_64 {
+        Some((
+            read_u32(entry, 0, image.little).ok()?,
+            read_u64(entry, 8, image.little).ok()?,
+            read_u64(entry, 16, image.little).ok()?,
+            entry[4],
+            read_u16(entry, 6, image.little).ok()?,
+        ))
+    } else {
+        Some((
+            read_u32(entry, 0, image.little).ok()?,
+            read_u32(entry, 4, image.little).ok()? as u64,
+            read_u32(entry, 8, image.little).ok()? as u64,
+            entry[12],
+            read_u16(entry, 14, image.little).ok()?,
+        ))
+    }
+}
+
+fn strip_symbol_prefix(name: &str) -> &str {
+    name.strip_prefix("sym.imp.")
+        .or_else(|| name.strip_prefix("sym."))
+        .unwrap_or(name)
+}
+
+/// Exact symbol lookup accepting `sym.imp.` / `sym.` decorated queries. Prefers
+/// defined symbols and `.symtab` entries over undefined / `.dynsym` ones.
+pub fn find_symbol_address(image: &ElfImage, name: &str) -> Option<ElfSymbolEntry> {
+    let bare = strip_symbol_prefix(name);
+    let mut best: Option<(bool, bool, ElfSymbolEntry)> = None;
+    for entry in read_symbols(image) {
+        if entry.name != name && entry.name != bare {
+            continue;
+        }
+        let defined = entry.shndx != SHN_UNDEF as u32;
+        let symtab = !entry.is_dynsym;
+        let better = match &best {
+            None => true,
+            Some((best_defined, best_symtab, _)) => {
+                (defined, symtab) > (*best_defined, *best_symtab)
+            }
+        };
+        if better {
+            best = Some((defined, symtab, entry));
+        }
+    }
+    best.map(|(_, _, entry)| entry)
+}
+
+/// Maps a virtual address to a file offset via `PT_LOAD` program headers,
+/// falling back to section headers when program headers are absent.
+pub fn vaddr_to_file_offset(image: &ElfImage, vaddr: u64) -> Option<u64> {
+    mapped_file_range(image, vaddr).map(|range| range.start as u64)
+}
+
+/// Contiguous file bytes from this address to the end of its load mapping.
+/// Adjacent file contents can belong to entirely different virtual addresses.
+pub fn mapped_file_range(image: &ElfImage, vaddr: u64) -> Option<std::ops::Range<usize>> {
+    let range = |offset: u64, delta: u64, size: u64| {
+        let start = usize::try_from(offset.checked_add(delta)?).ok()?;
+        let end = usize::try_from(offset.checked_add(size)?)
+            .ok()?
+            .min(image.bytes.len());
+        (start < end).then_some(start..end)
+    };
+    let bytes = &image.bytes;
+    let (phoff, phentsize, phnum) = if image.is_64 {
+        (
+            read_u64(bytes, 32, image.little).ok()?,
+            read_u16(bytes, 54, image.little).ok()? as u64,
+            read_u16(bytes, 56, image.little).ok()? as u64,
+        )
+    } else {
+        (
+            read_u32(bytes, 28, image.little).ok()? as u64,
+            read_u16(bytes, 42, image.little).ok()? as u64,
+            read_u16(bytes, 44, image.little).ok()? as u64,
+        )
+    };
+    let minimum_ph = if image.is_64 { 56 } else { 32 };
+    if phoff != 0 && phnum != 0 && phentsize >= minimum_ph {
+        let mut saw_load = false;
+        for index in 0..phnum {
+            let Some(offset) = index
+                .checked_mul(phentsize)
+                .and_then(|delta| phoff.checked_add(delta))
+            else {
+                break;
+            };
+            let Ok(entry) = slice(bytes, offset, phentsize as usize) else {
+                break;
+            };
+            let Ok(p_type) = read_u32(entry, 0, image.little) else {
+                break;
+            };
+            let (p_offset, p_vaddr, p_filesz) = if image.is_64 {
+                (
+                    read_u64(entry, 8, image.little).ok()?,
+                    read_u64(entry, 16, image.little).ok()?,
+                    read_u64(entry, 32, image.little).ok()?,
+                )
+            } else {
+                (
+                    read_u32(entry, 4, image.little).ok()? as u64,
+                    read_u32(entry, 8, image.little).ok()? as u64,
+                    read_u32(entry, 16, image.little).ok()? as u64,
+                )
+            };
+            if p_type != PT_LOAD {
+                continue;
+            }
+            saw_load = true;
+            if let Some(delta) = vaddr.checked_sub(p_vaddr)
+                && delta < p_filesz
+            {
+                return range(p_offset, delta, p_filesz);
+            }
+        }
+        if saw_load {
+            return None;
+        }
+    }
+    image.sections.iter().find_map(|section| {
+        if section.section_type == SHT_NOBITS || section.flags & SHF_ALLOC == 0 {
+            return None;
+        }
+        let delta = vaddr.checked_sub(section.addr)?;
+        if delta >= section.size {
+            return None;
+        }
+        range(section.offset, delta, section.size)
+    })
+}
+
+/// Section containing `vaddr`, skipping sections without a loaded address.
+pub fn section_for_vaddr(image: &ElfImage, vaddr: u64) -> Option<&Section> {
+    image.sections.iter().find(|section| {
+        section.flags & SHF_ALLOC != 0
+            && vaddr >= section.addr
+            && vaddr - section.addr < section.size
     })
 }
 

@@ -446,6 +446,7 @@ pub fn run(
                 bits: loader_hints.bits,
                 base: loader_hints.base,
                 cpu: loader_hints.cpu.clone(),
+                gp: loader_hints.gp,
             }),
         )
         .map_err(|e| -> Box<dyn Error> { format!("function_list: {e}").into() })?;
