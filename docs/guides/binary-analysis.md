@@ -114,7 +114,7 @@ fat xref-search --file demo.so --symbol total --context 4
 - `gp-got-load` marks a load of a slot whose value matches the address or whose dynamic symbol matches the requested name. This can identify an import that has no local definition.
 - `gp-got+addiu` and `gp-got+ori` mark an instruction that combines a loaded GOT value with an immediate. The instruction can be in a call's delay slot.
 
-The PIC scan recognizes loads that use `gp` directly. A compiler can compute the same base in another register, so a call may have a pointer hit without a code hit.
+The MIPS32 PIC scan recognizes direct `gp` loads and alternate bases computed by an O32 function prologue. For an alternate base, `lui`, `addiu` and the add of `t9` must produce the ELF's global pointer within the first 12 instructions. FAT checks the next 32 instructions for loads, including register copies, saved `s0`–`s7` registers across calls and one local stack spill. It stops tracking at branches or unsupported instructions. A load beyond those limits can still have a pointer hit without a code hit.
 
 The report includes the instruction address, register and GOT slot. A name like `fcn.00004280` can come from a candidate function boundary inferred from a PIC prologue. `--context N` adds N preceding instructions, the hit and five following instructions using r2. ELF string lookup uses `rabin2` even when context is disabled.
 

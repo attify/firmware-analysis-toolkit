@@ -1,6 +1,7 @@
 use fat_analyze::loader::resolve_loader_hints_with_gp;
 use fat_analyze::mips_gp::{
-    build_got_table, resolve_mips_gp, resolve_mips_gp_file, verify_gp_from_prologue, GpSource,
+    build_got_table, is_gp_alias, matched_pic_prologue, pic_prologue_gp, resolve_mips_gp,
+    resolve_mips_gp_file, verify_gp_from_prologue, GpSource,
 };
 use fat_analyze::symbol_elf::{
     find_symbol_address, parse, read_dynsym_indexed, read_symbols, section_for_vaddr,
@@ -625,4 +626,122 @@ fn loader_hints_resolve_gp_with_auto_and_explicit_override() {
     assert!(blob_explicit.is_raw_blob);
     assert_eq!(blob_explicit.gp, Some(0x55));
     assert_eq!(blob_explicit.gp_source.as_deref(), Some("explicit"));
+}
+
+fn pic_bytes(words: &[u32], little: bool) -> Vec<u8> {
+    let mut bytes = vec![0; words.len() * 4];
+    for (i, word) in words.iter().enumerate() {
+        put_u32(&mut bytes, i * 4, *word, little);
+    }
+    bytes
+}
+
+#[test]
+fn scheduled_pic_setup_requires_live_inputs_and_the_expected_base() {
+    for little in [false, true] {
+        let mut words = [
+            0x3c02_0002, // lui v0, 2
+            0x2442_b220, // addiu v0, v0, -0x4de0
+            0x27bd_ffe0, // addiu sp, sp, -32
+            0xafbf_001c, // sw ra, 28(sp)
+            0x0059_0821, // addu at, v0, t9
+        ];
+        for add in [0x0059_0821, 0x0322_0821] {
+            words[4] = add;
+            let bytes = pic_bytes(&words, little);
+            assert_eq!(pic_prologue_gp(&bytes, little, 0x4160), Some(0x1f380));
+            assert_eq!(matched_pic_prologue(&bytes, little, 0x4160, None), None);
+            assert_eq!(
+                matched_pic_prologue(&bytes, little, 0x4160, Some(0x1f384)),
+                None
+            );
+            assert_eq!(
+                matched_pic_prologue(&bytes, little, 0x4160, Some(0x1f380)),
+                Some(0x1f380)
+            );
+            assert!(is_gp_alias(&bytes, little, 0x4160, 0x1f380, 1));
+            assert!(!is_gp_alias(&bytes, little, 0x4160, 0x1f384, 1));
+            assert!(!is_gp_alias(&bytes, little, 0x4160, 0x1f380, 2));
+            for n in 0..bytes.len() {
+                assert_eq!(pic_prologue_gp(&bytes[..n], little, 0x4160), None);
+            }
+        }
+        for barrier in [
+            0x2402_0001,
+            0x2419_0001,
+            0x1000_0001,
+            0x0320_f809,
+            0xffff_ffff,
+        ] {
+            words[3] = barrier;
+            assert_eq!(
+                pic_prologue_gp(&pic_bytes(&words, little), little, 0x4160),
+                None
+            );
+        }
+    }
+}
+
+fn uses_alias(tail: &[u32], reg: u32) -> bool {
+    let mut words = vec![
+        0x3c02_0002,
+        0x2442_b220,
+        0x27bd_ffe0, // addiu sp, sp, -32
+        0x03a0_f025, // move fp, sp
+        0x0059_0821, // addu at, v0, t9
+    ];
+    words.extend_from_slice(tail);
+    is_gp_alias(&pic_bytes(&words, true), true, 0x4160, 0x1f380, reg)
+}
+
+#[test]
+fn pic_aliases_expire_on_writes_branches_and_budget() {
+    assert!(uses_alias(&[0x0020_8025, 0x2401_0000], 16)); // move s0, at
+    assert!(uses_alias(&[0x2424_0000], 4)); // addiu a0, at, 0
+    assert!(!uses_alias(&[0x2424_0004], 4));
+    for barrier in [
+        0x2401_0000,
+        0x8c21_803c,
+        0x1000_0002,
+        0x03e0_0008,
+        0xffff_ffff,
+    ] {
+        assert!(!uses_alias(&[barrier], 1));
+    }
+    assert!(uses_alias(&[0; 31], 1));
+    assert!(!uses_alias(&[0; 32], 1));
+}
+
+#[test]
+fn pic_call_preserves_saved_registers_only_after_its_delay_slot() {
+    let call = 0x0320_f809;
+    let save = 0x0020_8025;
+    assert!(uses_alias(&[call], 1));
+    assert!(!uses_alias(&[call, 0], 1));
+    assert!(uses_alias(&[call, save], 16));
+    assert!(uses_alias(&[save, call, 0], 16));
+    assert!(!uses_alias(&[save, call, 0x2410_0000], 16));
+}
+
+#[test]
+fn pic_spill_needs_an_intact_local_word_in_the_same_frame() {
+    let save = 0xafc1_0010; // sw at, 16(fp)
+    let restore = 0x8fc1_0010; // lw at, 16(fp)
+    let call = 0x0320_f809;
+    assert!(uses_alias(&[save, 0xafc0_0014, call, 0, restore], 1));
+    for barrier in [
+        0xafa0_0010, // sw zero, 16(sp) aliases 16(fp)
+        0xa3c0_0011, // sb zero, 17(fp)
+        0xac80_0000, // store to unknown address
+        0x27bd_ffe0, // new stack frame
+        0x241e_0000, // clobber fp
+    ] {
+        assert!(!uses_alias(&[save, call, 0, barrier, restore], 1));
+    }
+    for offset in [8, 17, 32] {
+        assert!(!uses_alias(
+            &[0xafc1_0000 | offset, call, 0, 0x8fc1_0000 | offset],
+            1
+        ));
+    }
 }

@@ -545,6 +545,64 @@ fn resolve_evaluates_gp_math_rodata_cstring_and_got_deref_json_and_text() {
 }
 
 #[test]
+fn xref_search_checks_the_computed_got_base_before_accepting_an_alternate_register() {
+    let dir = tempdir().unwrap();
+    let mut elf = unified_mips_elf();
+    // Use a scheduled LLVM-style setup outside the named function.
+    for (i, word) in [
+        0x3c02_0002,
+        0x2442_b120, // displacement from 0x4260
+        0x27bd_ffe0,
+        0xafbf_001c, // allocate frame, save ra
+        0x0059_8021, // addu s0, v0, t9
+        0x8e19_803c, // lw t9, -0x7fc4(s0)
+        0x0320_f809,
+        0,           // jalr t9, nop
+        0x8e10_803c, // lw s0, -0x7fc4(s0) overwrites the base
+        0x8e19_803c, // no longer a GOT load
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put_u32(&mut elf, 0x1100 + 4 * i, word);
+    }
+    for displacement in [0xb120, 0xb124] {
+        put_u32(&mut elf, 0x1104, 0x2442_0000 | displacement);
+        std::fs::write(dir.path().join("sample.so"), &elf).unwrap();
+        let output = run_fat(
+            dir.path(),
+            &[
+                "xref-search",
+                "--file",
+                "sample.so",
+                "--symbol",
+                "paracfg_get_ssid",
+                "--json",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let target = &report["targets"][0];
+        let direct = find_code_hit(target, 0x4474).unwrap();
+        if displacement != 0xb120 {
+            assert_ne!(direct["function_vaddr"], json!(0x4260));
+        }
+        assert!(find_code_hit(target, 0x4284).is_none());
+        for addr in [0x4274, 0x4280] {
+            let hit = find_code_hit(target, addr);
+            if displacement == 0xb120 {
+                let hit = hit.unwrap();
+                assert_eq!(hit["function_vaddr"], json!(0x4260));
+                assert_eq!(hit["got_slot_vaddr"], json!(0x173bc));
+                assert_eq!(hit["pattern"], "gp-got-load");
+            } else {
+                assert!(hit.is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn xref_search_mips_pic_finds_delay_slot_and_imported_symbol() {
     let dir = tempdir().unwrap();
     let elf = write_unified_elf(dir.path());

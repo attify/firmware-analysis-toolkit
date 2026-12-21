@@ -579,15 +579,14 @@ fn find_enclosing_mips_prologue_or_symbol_in(image: &ElfImage, addr: u64) -> Opt
         return None;
     }
     let section_offset = usize::try_from(section.offset).ok()?;
-    let expected_gp = mips_gp::resolve_mips_gp(image).map(|info| info.gp);
+    let expected_gp = mips_gp::resolve_mips_gp(image)?.gp;
     let mut candidate = section_start + ((addr - section_start) / 4) * 4;
     loop {
         let relative = usize::try_from(candidate - section_start).ok()?;
         if let Some(offset) = section_offset.checked_add(relative)
             && let Ok(word) = symbol_elf::read_u32(&image.bytes, offset, image.little)
-            && (word >> 16) == 0x3c1c
-            && let Some(gp) = mips_gp::verify_gp_from_prologue(image, candidate)
-            && expected_gp.is_none_or(|expected| expected == gp)
+            && word & 0xffe0_0000 == 0x3c00_0000
+            && mips_gp::verify_gp_from_prologue(image, candidate) == Some(expected_gp)
         {
             return Some(candidate);
         }

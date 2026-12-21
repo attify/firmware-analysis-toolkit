@@ -10,6 +10,9 @@ use serde::Serialize;
 
 use crate::symbol_elf::{self, ElfImage, ElfSymbolEntry};
 
+mod pic;
+pub use pic::{is_gp_alias, matched_pic_prologue, pic_prologue_gp};
+
 const GOT_GP_BIAS: u64 = 0x7ff0;
 const DT_NULL: u64 = 0;
 const DT_PLTGOT: u64 = 3;
@@ -129,27 +132,13 @@ pub fn resolve_mips_gp_file(path: &Path) -> Result<Option<MipsGpInfo>, String> {
     Ok(resolve_mips_gp(&image))
 }
 
-/// Decodes the canonical MIPS PIC prologue at `func_vaddr`:
-/// `lui gp, hi; addiu gp, gp, lo; addu gp, gp, t9`.
+/// Decode an O32 PIC setup at a mapped function entry.
 pub fn verify_gp_from_prologue(image: &ElfImage, func_vaddr: u64) -> Option<u64> {
     if !image.is_mips() || image.is_64 {
         return None;
     }
     let bytes = &image.bytes[symbol_elf::mapped_file_range(image, func_vaddr)?];
-    let w0 = symbol_elf::read_u32(bytes, 0, image.little).ok()?;
-    let w1 = symbol_elf::read_u32(bytes, 4, image.little).ok()?;
-    let w2 = symbol_elf::read_u32(bytes, 8, image.little).ok()?;
-    decode_pic_prologue([w0, w1, w2], func_vaddr)
-}
-
-fn decode_pic_prologue(words: [u32; 3], func_vaddr: u64) -> Option<u64> {
-    let [w0, w1, w2] = words;
-    if (w0 >> 16) != 0x3c1c || (w1 >> 16) != 0x279c || w2 != 0x0399_e021 {
-        return None;
-    }
-    let hi = (w0 & 0xffff) << 16;
-    let lo = (w1 & 0xffff) as u16 as i16 as i32 as u32;
-    Some(hi.wrapping_add(lo).wrapping_add(func_vaddr as u32) as u64)
+    pic_prologue_gp(bytes, image.little, func_vaddr)
 }
 
 fn find_pic_prologue(image: &ElfImage, expected_gp: Option<u64>) -> Option<(u64, u64)> {
@@ -170,19 +159,9 @@ fn find_pic_prologue(image: &ElfImage, expected_gp: Option<u64>) -> Option<(u64,
         };
         let mut offset = 0usize;
         while offset + 12 <= bytes.len() {
-            let (Ok(w0), Ok(w1), Ok(w2)) = (
-                symbol_elf::read_u32(bytes, offset, image.little),
-                symbol_elf::read_u32(bytes, offset + 4, image.little),
-                symbol_elf::read_u32(bytes, offset + 8, image.little),
-            ) else {
-                break;
-            };
-            if (w0 >> 16) == 0x3c1c
-                && (w1 >> 16) == 0x279c
-                && w2 == 0x0399_e021
-                && let Some(vaddr) = section.addr.checked_add(offset as u64)
-                && let Some(gp) = decode_pic_prologue([w0, w1, w2], vaddr)
-                && expected_gp.is_none_or(|expected| expected == gp)
+            if let Some(vaddr) = section.addr.checked_add(offset as u64)
+                && let Some(gp) =
+                    matched_pic_prologue(&bytes[offset..], image.little, vaddr, expected_gp)
             {
                 return Some((vaddr, gp));
             }
