@@ -88,7 +88,7 @@ fat decompile --file ./usr/sbin/httpd --function 0x440b3c \
 
 Use `--at` for an address inside a function. An assembly window includes the selected instruction plus eight instructions on each side by default. Set `--before 0 --after 0` to show only that instruction. With `--both`, the pseudocode covers the enclosing function. JSON keeps the function entry in `function_address` and the selected instruction in `slice_address`.
 
-On MIPS32 ELF files, `--gp auto` tries nonzero definitions of `_gp_disp` and `_gp`, then `DT_PLTGOT + 0x7ff0` and `.got + 0x7ff0`, then a recognized PIC prologue. The header and JSON `loader_hints` identify the value and source. Use `--gp off` to omit the r2 setting or supply a hex value to override it.
+On MIPS32 ELF files, `--gp auto` (the default) tries nonzero definitions of `_gp_disp` and `_gp`, then `DT_PLTGOT + 0x7ff0` and `.got + 0x7ff0`, then a recognized PIC prologue. The header and JSON `loader_hints` identify the value and source. Use `--gp off` to omit the r2 setting or supply a hex value to override it.
 
 Only use trusted `--script` files. FAT runs their r2 commands after analysis and before `pdg`, so `afn`, `afvn` and `CC` can change names and comments in the output. Repeat `--script` to apply multiple files in order.
 
@@ -105,7 +105,7 @@ The next examples use a MIPS32 shared library named `demo.so` with a `total` fun
 
 ```bash
 fat xref-search --file demo.so --vaddr 0x10260 --json
-fat xref-search --file demo.so --string 'synthetic banner'
+fat xref-search --file demo.so --string-pattern 'synthetic banner'
 fat xref-search --file demo.so --symbol total --context 4
 ```
 
