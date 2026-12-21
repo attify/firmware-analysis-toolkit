@@ -2,7 +2,9 @@ use crate::elf_addr::{self, Endianness, PointerHit};
 use crate::elf_inspect::{ElfInspectReport, ElfProgramHeaderSummary};
 use crate::report::Report;
 use crate::terminal_text::escape_controls;
-use fat_analyze::mips_gp::{build_got_table, resolve_mips_gp, MipsGotTable};
+use fat_analyze::mips_gp::{
+    build_got_table, is_gp_alias, matched_pic_prologue, resolve_mips_gp, MipsGotTable,
+};
 use fat_analyze::symbol_elf::{self, ElfImage};
 use fat_taint::recon::r2::{R2OpenOptions, R2Session};
 use serde::Serialize;
@@ -176,12 +178,20 @@ pub fn search_with_options_and_session(
     } else {
         None
     };
+    let prologues = if is_mips32 {
+        find_mips_pic_prologues(
+            &elf_bytes,
+            &elf_report.program_headers,
+            endianness,
+            gp_info.as_ref().map(|info| info.gp),
+        )
+    } else {
+        Vec::new()
+    };
     let function_index = load_function_index(
         &elf_report,
-        &elf_bytes,
         image.as_ref(),
-        endianness,
-        is_mips32,
+        &prologues,
         active_session.as_deref_mut(),
     );
 
@@ -230,13 +240,14 @@ pub fn search_with_options_and_session(
             .iter()
             .any(|target| !target.code_hits.is_empty())
     {
-        let mips_context = is_mips32.then_some((
-            elf_bytes.as_slice(),
-            elf_report.program_headers.as_slice(),
-            endianness,
-        ));
         if let Some(active) = active_session {
-            attach_context_asm(active, &mut report, opts.context, mips_context)?;
+            attach_context_asm(
+                active,
+                &mut report,
+                opts.context,
+                &elf_report.program_headers,
+                &prologues,
+            )?;
         }
     }
 
@@ -525,18 +536,20 @@ struct FunctionRange {
 
 impl FunctionIndex {
     fn containing(&self, vaddr: u64) -> Option<&FunctionRange> {
-        self.functions
-            .iter()
-            .find(|function| vaddr >= function.start && vaddr < function.end)
+        // Normalized ranges are sorted and disjoint.
+        let end = self
+            .functions
+            .partition_point(|function| function.start <= vaddr);
+        self.functions[..end]
+            .last()
+            .filter(|function| vaddr < function.end)
     }
 }
 
 fn load_function_index(
     elf_report: &ElfInspectReport,
-    elf_bytes: &[u8],
     image: Option<&ElfImage>,
-    endianness: Endianness,
-    is_mips32: bool,
+    prologues: &[u64],
     session: Option<&mut R2Session>,
 ) -> FunctionIndex {
     // Pure-Rust callers (context == 0) pass no session and never spawn radare2.
@@ -559,14 +572,7 @@ fn load_function_index(
             .collect::<Vec<_>>(),
         None => Vec::new(),
     };
-    let mut index = assemble_function_index(
-        elf_report,
-        elf_bytes,
-        image,
-        endianness,
-        is_mips32,
-        r2_functions,
-    );
+    let mut index = assemble_function_index(elf_report, image, prologues, r2_functions);
     if index.functions.is_empty()
         && let Some(fallback) = entrypoint_function_range(elf_report)
     {
@@ -577,10 +583,8 @@ fn load_function_index(
 
 fn assemble_function_index(
     elf_report: &ElfInspectReport,
-    elf_bytes: &[u8],
     image: Option<&ElfImage>,
-    endianness: Endianness,
-    is_mips32: bool,
+    prologues: &[u64],
     mut r2_functions: Vec<FunctionRange>,
 ) -> FunctionIndex {
     r2_functions.sort_by(|left, right| {
@@ -591,12 +595,6 @@ fn assemble_function_index(
     r2_functions.dedup_by_key(|function| function.start);
 
     let mut functions = elf_symbol_functions(image);
-    let prologues = if is_mips32 {
-        find_mips_pic_prologues(elf_bytes, &elf_report.program_headers, endianness)
-    } else {
-        Vec::new()
-    };
-
     let mut boundaries = BTreeSet::new();
     for function in &functions {
         boundaries.insert(function.start);
@@ -604,11 +602,9 @@ fn assemble_function_index(
     for function in &r2_functions {
         boundaries.insert(function.start);
     }
-    for prologue in &prologues {
-        boundaries.insert(*prologue);
-    }
+    boundaries.extend(prologues);
 
-    for prologue in prologues {
+    for &prologue in prologues {
         if functions
             .iter()
             .any(|function| prologue >= function.start && prologue < function.end)
@@ -791,6 +787,7 @@ fn find_mips_pic_prologues(
     elf_bytes: &[u8],
     program_headers: &[ElfProgramHeaderSummary],
     endianness: Endianness,
+    expected_gp: Option<u64>,
 ) -> Vec<u64> {
     let mut prologues = Vec::new();
     for segment in executable_load_segments(program_headers) {
@@ -800,8 +797,14 @@ fn find_mips_pic_prologues(
         let align = usize::try_from(4 - (segment.virtual_address % 4)).unwrap_or_default() % 4;
         let mut offset = align;
         while offset + 12 <= region.len() {
-            if is_mips_pic_prologue_at(region, offset, endianness)
-                && let Some(vaddr) = segment.virtual_address.checked_add(offset as u64)
+            if let Some(vaddr) = segment.virtual_address.checked_add(offset as u64)
+                && matched_pic_prologue(
+                    &region[offset..],
+                    matches!(endianness, Endianness::Little),
+                    vaddr,
+                    expected_gp,
+                )
+                .is_some()
             {
                 prologues.push(vaddr);
             }
@@ -813,54 +816,18 @@ fn find_mips_pic_prologues(
     prologues
 }
 
-pub(crate) fn find_enclosing_mips_prologue(
-    elf_bytes: &[u8],
+fn find_enclosing_mips_prologue(
     program_headers: &[ElfProgramHeaderSummary],
-    endianness: Endianness,
+    prologues: &[u64],
     addr: u64,
 ) -> Option<u64> {
-    for segment in executable_load_segments(program_headers) {
-        let Some(segment_end) = segment.virtual_address.checked_add(segment.file_size) else {
-            continue;
-        };
-        if addr < segment.virtual_address || addr >= segment_end {
-            continue;
-        }
-        let Some(region) = executable_region(elf_bytes, segment) else {
-            continue;
-        };
-        let Ok(relative) = usize::try_from(addr - segment.virtual_address) else {
-            continue;
-        };
-        let align = usize::try_from(4 - (segment.virtual_address % 4)).unwrap_or_default() % 4;
-        let max = relative.min(region.len());
-        let Some(mut offset) = max.checked_sub(align).map(|delta| align + (delta / 4) * 4) else {
-            continue;
-        };
-        loop {
-            if offset + 12 <= region.len() && is_mips_pic_prologue_at(region, offset, endianness) {
-                return segment.virtual_address.checked_add(offset as u64);
-            }
-            if offset < 4 {
-                break;
-            }
-            offset -= 4;
-        }
-    }
-    None
-}
-
-fn is_mips_pic_prologue_at(region: &[u8], offset: usize, endianness: Endianness) -> bool {
-    let Some(first) = read_u32(region, offset, endianness) else {
-        return false;
-    };
-    let Some(second) = read_u32(region, offset + 4, endianness) else {
-        return false;
-    };
-    let Some(third) = read_u32(region, offset + 8, endianness) else {
-        return false;
-    };
-    (first >> 16) == 0x3c1c && (second >> 16) == 0x279c && third == 0x0399_e021
+    let end = prologues.partition_point(|pc| *pc <= addr);
+    let entry = *prologues[..end].last()?;
+    executable_load_segments(program_headers)
+        .any(|segment| {
+            segment.virtual_address <= entry && addr - segment.virtual_address < segment.file_size
+        })
+        .then_some(entry)
 }
 
 fn find_mips_direct_load_code_hits(
@@ -942,36 +909,48 @@ fn find_mips_pic_gp_code_hits(
         let Some(region) = executable_region(elf_bytes, segment) else {
             continue;
         };
-        let mut offset = 0usize;
-        while offset + 4 <= region.len() {
+        let align = (4 - segment.virtual_address % 4) as usize % 4;
+        for offset in (align..region.len()).step_by(4) {
             let Some(word) = read_u32(region, offset, endianness) else {
                 break;
             };
             if (word >> 26) != 0x23 {
-                offset += 4;
                 continue;
             }
             let rs = (word >> 21) & 0x1f;
             let rt = (word >> 16) & 0x1f;
-            if rs != 28 || rt == 0 {
-                offset += 4;
+            if rt == 0 || rs == 0 {
                 continue;
             }
             let imm16 = (word & 0xffff) as u16;
             let slot_vaddr = got.slot_vaddr_from_gp_offset(imm16);
             let lw_vaddr = segment.virtual_address + offset as u64;
+            let Some(base_val) = got.read_slot_value(slot_vaddr) else {
+                continue;
+            };
+            if rs != 28 {
+                let Some(function) = function_index.containing(lw_vaddr) else {
+                    continue;
+                };
+                let Some(start) = function.start.checked_sub(segment.virtual_address) else {
+                    continue;
+                };
+                if !is_gp_alias(
+                    &region[start as usize..offset],
+                    matches!(endianness, Endianness::Little),
+                    function.start,
+                    got.gp(),
+                    rs,
+                ) {
+                    continue;
+                }
+            }
 
             let symbol_match = target.symbol.as_deref().is_some_and(|symbol_name| {
                 got.slot_symbol(slot_vaddr)
                     .is_some_and(|entry| symbol_name_matches(&entry.name, symbol_name))
             });
-            let value_match =
-                target
-                    .match_vaddr
-                    .filter(|value| *value != 0)
-                    .is_some_and(|target_vaddr| {
-                        got.read_slot_value(slot_vaddr).map(u64::from) == Some(target_vaddr)
-                    });
+            let value_match = base_val != 0 && target.match_vaddr == Some(u64::from(base_val));
             if symbol_match || value_match {
                 push_mips_pic_gp_hit(
                     &mut hits,
@@ -984,7 +963,7 @@ fn find_mips_pic_gp_code_hits(
                 );
             }
 
-            if let Some(base_val) = got.read_slot_value(slot_vaddr) {
+            if target.match_vaddr.is_some() {
                 let mut lookahead = offset + 4;
                 let mut steps = 0usize;
                 while lookahead + 4 <= region.len() && steps < 10 {
@@ -1026,7 +1005,6 @@ fn find_mips_pic_gp_code_hits(
                     steps += 1;
                 }
             }
-            offset += 4;
         }
     }
 
@@ -1075,19 +1053,14 @@ fn attach_context_asm(
     session: &mut R2Session,
     report: &mut XrefSearchReport,
     context: usize,
-    mips: Option<(&[u8], &[ElfProgramHeaderSummary], Endianness)>,
+    program_headers: &[ElfProgramHeaderSummary],
+    prologues: &[u64],
 ) -> Result<(), String> {
     for target in &mut report.targets {
         for hit in &mut target.code_hits {
-            if hit.function_vaddr.is_none()
-                && let Some((elf_bytes, program_headers, endianness)) = mips
-            {
-                hit.function_vaddr = find_enclosing_mips_prologue(
-                    elf_bytes,
-                    program_headers,
-                    endianness,
-                    hit.instruction_vaddr,
-                );
+            if hit.function_vaddr.is_none() {
+                hit.function_vaddr =
+                    find_enclosing_mips_prologue(program_headers, prologues, hit.instruction_vaddr);
             }
             let _ = session.ensure_function(hit.instruction_vaddr, hit.function_vaddr)?;
             let asm = session.disasm_window_text(hit.instruction_vaddr, Some((context, 5)))?;
@@ -1515,13 +1488,16 @@ mod tests {
 
     fn fixture_function_index(fixture: &GpFixture) -> FunctionIndex {
         let report = crate::elf_inspect::parse_elf_bytes(&fixture.bytes).expect("inspect fixture");
-        assemble_function_index(
-            &report,
+        let prologues = fixture_prologues(fixture);
+        assemble_function_index(&report, Some(&fixture.image), &prologues, Vec::new())
+    }
+
+    fn fixture_prologues(fixture: &GpFixture) -> Vec<u64> {
+        find_mips_pic_prologues(
             &fixture.bytes,
-            Some(&fixture.image),
+            &fixture.program_headers,
             Endianness::Little,
-            true,
-            Vec::new(),
+            Some(fixture.got.gp()),
         )
     }
 
@@ -1615,9 +1591,8 @@ mod tests {
         let fixture = build_gp_fixture();
         assert_eq!(
             find_enclosing_mips_prologue(
-                &fixture.bytes,
                 &fixture.program_headers,
-                Endianness::Little,
+                &fixture_prologues(&fixture),
                 0x4480,
             ),
             Some(0x4280)
